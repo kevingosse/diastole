@@ -1,0 +1,25 @@
+# Temporary: one Mac that builds and tests what arrives on lab/<machine>, until nothing comes any more. All branches that
+# begin with "lab/" are deleted when the macOS version is done.
+name: lab session
+on:
+  push:
+    branches: ["lab/session-ubuntu-latest"]
+concurrency:
+  group: lab-session-ubuntu-latest
+  cancel-in-progress: true
+permissions:
+  contents: write
+jobs:
+  mac:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - env:
+          TOKEN: ${{ github.token }}
+          MACHINE: ubuntu-latest
+        shell: bash
+        run: |
+          git init -q --object-format=sha256 session && cd session
+          git fetch -q --depth 1 "https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git show FETCH_HEAD:session.sh > ../session.sh
+          cd .. && bash session.sh
