@@ -1,0 +1,297 @@
+/// Input that nobody would draw on purpose. Every function has to return something in reasonable time.
+namespace vector
+
+priv const WINDOW: Clip = Clip { x1: 200, y1: 200 }
+
+/// Numbers that break things: far too large or far too small.
+pub fn Dice.nasty(mut d: Dice) -> f32 {
+    let v = match d.below(16) {
+        0 => 0.0
+        1 => std.f32.MAX
+        2 => 1.1e38
+        3 => 1.0e-45
+        4 => 1.0e-38
+        5 => 1.0e30
+        6 => 1.0e15
+        7 => 1.0e9
+        8 => 16777216.0
+        9 => d.between(0.0, 0.001)
+        10 => d.between(0.0, 100000.0)
+        _ => d.between(0.0, 200.0)
+    }
+    if d.below(3) == 0 { -v } else { v }
+}
+
+/// Now and then no number at all. Most functions refuse those at once, so too many of them would hide everything else.
+priv fn Dice.worse(mut d: Dice) -> f32 {
+    match d.below(60) {
+        0 => std.f32.NAN
+        1 => std.f32.INFINITY
+        2 => std.f32.NEG_INFINITY
+        _ => d.nasty()
+    }
+}
+
+priv fn nasty_path(mut d: Dice) -> Path {
+    let p = Path {}
+    for _ in 0..1 + d.below(8) {
+        match d.below(14) {
+            0 | 1 => p.move_to(d.worse(), d.worse())
+            2 | 3 | 4 => p.line_to(d.worse(), d.worse())
+            5 => p.quad_to(d.worse(), d.worse(), d.worse(), d.worse())
+            6 | 7 => p.cubic_to(d.worse(), d.worse(), d.worse(), d.worse(), d.worse(), d.worse())
+            8 => p.ellipse(d.worse(), d.worse(), d.worse(), d.worse(), d.worse(), d.worse(), d.worse(), d.below(2) == 0)
+            9 => p.arc_to(d.worse(), d.worse(), d.worse(), d.worse(), d.worse())
+            10 => p.round_rect(d.worse(), d.worse(), d.worse(), d.worse(), [dom.Point { x: d.worse(), y: d.worse() }; 4])
+            11 | 12 => {
+                let x = d.nasty()
+                let y = d.nasty()
+                let near = d.below(2) == 0
+                let ex = if near { x + d.between(-50.0, 50.0) } else { d.nasty() }
+                let ey = if near { y + d.between(-50.0, 50.0) } else { d.nasty() }
+                p.append(Path.parse("M${x} ${y}A${d.nasty()} ${d.nasty()} ${d.nasty()} ${d.below(2)} ${d.below(2)} ${ex} ${ey}"), dom.Affine {})
+            }
+            _ => p.close()
+        }
+    }
+    p
+}
+
+priv fn nasty_matrix(mut d: Dice) -> dom.Affine {
+    match d.below(6) {
+        0 | 1 => dom.Affine {}
+        2 => dom.Affine { a: d.between(-3.0, 3.0), b: d.between(-3.0, 3.0), c: d.between(-3.0, 3.0), d: d.between(-3.0, 3.0), e: d.between(-99.0, 299.0), f: d.between(-99.0, 299.0) }
+        3 => {
+            let scale = d.nasty()
+            dom.Affine { a: scale, d: scale }
+        }
+        _ => dom.Affine { a: d.worse(), b: d.worse(), c: d.worse(), d: d.worse(), e: d.worse(), f: d.worse() }
+    }
+}
+
+priv fn nasty_pen(mut d: Dice) -> Stroke {
+    let s = Stroke {
+        width: d.worse(), miter_limit: d.worse(), dash_offset: if d.below(2) == 0 { d.worse() } else { 0.0 }, dots: d.below(2) == 0
+        cap: match d.below(3) { 0 => .Butt, 1 => .Round, _ => .Square }
+        join: match d.below(3) { 0 => .Miter, 1 => .Round, _ => .Bevel }
+    }
+    if d.below(2) == 0 { for _ in 0..1 + d.below(4) { s.dashes.push(if d.below(9) == 0 { d.worse() } else { d.nasty().abs() }) } }
+    s
+}
+
+/// Fails when a task took much longer than it should. The limit has to hold on a busy PC without optimisation too, so it's
+/// far above what is normal.
+priv fn in_time(what: str, since: u64) needs { std.sys.Stdio } {
+    let took = std.perf.now_ns() - since
+    std.sys.Stdio.eprintln("${what}: ${took / 1000000} ms")
+    assert took < 25_000_000_000
+}
+
+priv fn sound(m: Mask) -> bool { m.coverage.len() == m.w.to_u64() * m.h.to_u64() && (m.w > 0) == (m.h > 0) }
+
+@timeout(ms: 120000) test "extreme numbers everywhere" {
+    let dice = Dice { state: 3 }
+    let mask = Mask.new()
+    let outline = Path {}
+    for k in 0..5000u64 {
+        let p = nasty_path(mut dice)
+        let m = nasty_matrix(mut dice)
+        let pen = nasty_pen(mut dice)
+        fill(p, m, if k % 2 == 0 { .NonZero } else { .EvenOdd }, WINDOW, mut mask)
+        assert sound(mask)
+        assert mask.w <= 200 && mask.h <= 200
+        stroke(p, pen, m, WINDOW, mut mask)
+        assert sound(mask)
+        p.stroke_into(pen, dice.nasty(), mut outline)
+        fill(outline, m, .NonZero, WINDOW, mut mask)
+        assert sound(mask)
+        for v in outline.xs { assert v.is_finite() }
+        for v in outline.ys { assert v.is_finite() }
+        let box = p.bounds()
+        assert !(box.w < 0.0) && !(box.h < 0.0)
+        assert p.length() >= 0.0
+        if p.point_at(dice.nasty()) is .Some(at) { assert !at.x.is_nan() && !at.y.is_nan() && at.angle.is_finite() }
+        assert p.transform(m).xs.len() <= 6 * p.xs.len() + 6
+    }
+}
+
+test "path data of random bytes" {
+    let dice = Dice { state: 5 }
+    let letters: [u8] = "MmLlHhVvCcSsQqTtAaZz0123456789+-.,eE \n"
+    let p = Path {}
+    for k in 0..30000u64 {
+        let bytes: Vec<u8> = []
+        if k % 5 != 0 { bytes.push('M') }
+        for _ in 0..dice.below(60) { bytes.push(if k % 5 == 0 { dice.below(128).to_u8() } else { letters[dice.below(letters.len)] }) }
+        Path.parse_into(std.bytes.Bytes.from_vec(move bytes).into_str_lossy(), mut p)
+        for v in p.xs { assert v.is_finite() }
+        for v in p.ys { assert v.is_finite() }
+    }
+}
+
+test "endless path data" {
+    provide { std.sys.Host } {
+        let start = std.perf.now_ns()
+        let digits: Vec<u8> = ['M']
+        for _ in 0..3000000u64 { digits.push('1') }
+        assert Path.parse(std.bytes.Bytes.from_vec(move digits).into_str_lossy()).is_empty()
+        let small: Vec<u8> = ['M', '0', '.']
+        for _ in 0..3000000u64 { small.push('0') }
+        assert Path.parse("${std.bytes.Bytes.from_vec(move small).into_str_lossy()}1 7l1") == Path.parse("M0 7")
+        let arcs: Vec<u8> = ['M', '0', ' ', '0']
+        let one: [u8] = "a9 7 0 115 4"
+        for _ in 0..200000u64 { for b in one { arcs.push(b) } }
+        let p = Path.parse(std.bytes.Bytes.from_vec(move arcs).into_str_lossy())
+        assert p.ops.len() == 200001
+        in_time("reading 9 MB", start)
+    }
+}
+
+/// Draws a path in every way there is.
+priv fn draw_all(p: Path) needs { std.sys.Stdio } {
+    let mask = Mask.new()
+    let start = std.perf.now_ns()
+    fill(p, dom.Affine {}, .NonZero, WINDOW, mut mask)
+    assert sound(mask)
+    in_time("filled", start)
+    let start = std.perf.now_ns()
+    fill(p, dom.Affine { a: 0.7, b: 0.7, c: -0.7, d: 0.7, e: 100.0 }, .EvenOdd, WINDOW, mut mask)
+    assert sound(mask)
+    in_time("turned", start)
+    let start = std.perf.now_ns()
+    stroke(p, Stroke { width: 3.0, cap: .Round, join: .Round }, dom.Affine {}, WINDOW, mut mask)
+    assert sound(mask)
+    in_time("stroked", start)
+    let start = std.perf.now_ns()
+    stroke(p, Stroke { width: 2.0, cap: .Round, dashes: [3.0, 4.0] }, dom.Affine {}, WINDOW, mut mask)
+    assert sound(mask)
+    in_time("dashed", start)
+    let start = std.perf.now_ns()
+    let length = p.length()
+    assert length > 0.0 && p.point_at(length * 0.5) is .Some(_)
+    in_time("measured", start)
+}
+
+@timeout(ms: 120000) test "very many lines across" {
+    provide { std.sys.Host } {
+        let dice = Dice { state: 9 }
+        let p = Path {}
+        for _ in 0..20000u64 { p.line_to(dice.between(0.0, 200.0), dice.between(0.0, 200.0)) }
+        draw_all(p)
+    }
+}
+
+@timeout(ms: 120000) test "very many lines side by side" {
+    provide { std.sys.Host } {
+        let dice = Dice { state: 9 }
+        let p = Path {}
+        for k in 0..20000u64 { p.line_to(k.to_f32() * 0.01, dice.between(0.0, 200.0)) }
+        draw_all(p)
+    }
+}
+
+@timeout(ms: 120000) test "very many flat lines" {
+    provide { std.sys.Host } {
+        let dice = Dice { state: 9 }
+        let p = Path {}
+        for k in 0..20000u64 { p.line_to(dice.between(0.0, 200.0), k.to_f32() * 0.01) }
+        draw_all(p)
+    }
+}
+
+@timeout(ms: 120000) test "very many corners in one row" {
+    provide { std.sys.Host } {
+        let dice = Dice { state: 9 }
+        let p = Path {}
+        for k in 0..20000u64 { p.line_to(dice.between(10.0, 12.0), 0.1 + k.to_f32() * 0.00004) }
+        for k in 0..20000u64 { p.line_to(dice.between(11.0, 13.0), 0.9 - k.to_f32() * 0.00004) }
+        draw_all(p)
+    }
+}
+
+test "very many rays through one point" {
+    provide { std.sys.Host } {
+        let dice = Dice { state: 9 }
+        // The worst number is the largest one that is still computed exactly.
+        for n in [100u64, 200, 250, 300, 500, 1000] {
+            let p = Path {}
+            for _ in 0..n {
+                let (sin, cos) = dice.between(0.0, 7.0).sin_cos()
+                p.move_to(100.0 + 90.0 * cos, 100.0 + 90.0 * sin)
+                p.line_to(100.0 - 90.0 * cos, 100.0 - 90.0 * sin)
+                p.line_to(100.0 - 90.0 * cos + sin, 100.0 - 90.0 * sin - cos)
+            }
+            draw_all(p)
+        }
+    }
+}
+
+@timeout(ms: 120000) test "very many specks" {
+    provide { std.sys.Host } {
+        let dice = Dice { state: 9 }
+        let p = Path {}
+        for _ in 0..20000u64 { p.rect(dice.between(0.0, 200.0), dice.between(0.0, 200.0), 0.1, 0.1) }
+        draw_all(p)
+    }
+}
+
+@timeout(ms: 120000) test "very many curves" {
+    provide { std.sys.Host } {
+        let dice = Dice { state: 9 }
+        let p = Path {}
+        for _ in 0..5000u64 { p.cubic_to(dice.between(-100.0, 300.0), dice.between(-100.0, 300.0), dice.between(-100.0, 300.0), dice.between(-100.0, 300.0), dice.between(0.0, 200.0), dice.between(0.0, 200.0)) }
+        draw_all(p)
+    }
+}
+
+@timeout(ms: 120000) test "a million segments" {
+    provide { std.sys.Host } {
+        let dice = Dice { state: 9 }
+        let mask = Mask.new()
+        let p = Path {}
+        for k in 0..1000000u64 { p.line_to(dice.between(0.0, 200.0), k.to_f32() * 0.0002) }
+        let start = std.perf.now_ns()
+        fill(p, dom.Affine {}, .NonZero, WINDOW, mut mask)
+        assert sound(mask)
+        in_time("filled", start)
+    }
+}
+
+@timeout(ms: 120000) test "strokes that ask for too much" {
+    provide { std.sys.Host } {
+        let mask = Mask.new()
+        let circle = Path {}
+        circle.arc(100.0, 100.0, 80.0, 0.0, std.f32.TAU, false)
+        let far = Path {}
+        far.move_to(-10000000.0, 20.0)
+        far.line_to(10000000.0, 90.0)
+        far.quad_to(0.0, 9000000.0, -10000000.0, 30.0)
+        let paths = [circle, far]
+        for pen in [
+            Stroke { width: 3.0, dashes: [0.00001] }, Stroke { width: 3.0, dashes: [0.0001, 0.001], cap: .Round }, Stroke { width: 1.0, dashes: [1.0e-38, 1.0e-38] }
+            Stroke { width: 1000000.0, join: .Round, cap: .Round }, Stroke { width: 1.0e14, join: .Round }, Stroke { width: 1.0e-30, dashes: [2.0] }, Stroke { width: 50000.0, dashes: [1.0, 1.0], cap: .Round }
+            Stroke { width: 2.0, dashes: [5.0, 5.0], cap: .Round }, Stroke { width: 2.0, dashes: [5.0, 5.0], dash_offset: 1.0e30 }, Stroke { width: 2.0, dashes: [0.0, 3.0], dash_offset: -1.0e9, cap: .Square }
+        ] {
+            for p in paths {
+                let start = std.perf.now_ns()
+                stroke(p, pen, dom.Affine { a: 1.0, b: 0.1, c: -0.1, d: 1.0 }, WINDOW, mut mask)
+                assert sound(mask)
+                in_time("width ${pen.width} dashes ${pen.dashes}", start)
+            }
+        }
+    }
+}
+
+test "masks end at the clip, however large that is" {
+    let mask = Mask.new()
+    let p = Path {}
+    p.rect(-5.0, -5.0, 20.0, 20.0)
+    fill(p, dom.Affine {}, .NonZero, Clip { x0: std.i32.MIN, y0: std.i32.MIN, x1: std.i32.MAX, y1: std.i32.MAX }, mut mask)
+    assert sound(mask)
+    fill(p, dom.Affine {}, .NonZero, Clip { x0: 5, y0: 5, x1: 3, y1: 9 }, mut mask)
+    assert mask.w == 0 && mask.coverage.len() == 0
+    fill(p, dom.Affine {}, .NonZero, Clip { x0: std.i32.MAX - 9, y0: std.i32.MAX - 9, x1: std.i32.MAX, y1: std.i32.MAX }, mut mask)
+    assert mask.w == 0
+    fill(p, dom.Affine { a: 1000000.0, d: 1000000.0 }, .NonZero, Clip { x0: std.i32.MAX - 9, y0: 3, x1: std.i32.MAX, y1: 5 }, mut mask)
+    assert sound(mask)
+}

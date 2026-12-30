@@ -1,0 +1,11 @@
+/build/
+# Only the scripts belong here. toolchain/get.mjs downloads the rest.
+/toolchain/*
+!/toolchain/get.mjs
+!/toolchain/env.sh
+node_modules/
+.diastole/
+*.exe
+*.dll
+*.obj
+*.pdb

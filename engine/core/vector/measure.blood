@@ -1,0 +1,163 @@
+/// Where a path is and how long it is.
+namespace vector
+
+/// The exact box around the path: around its curves, not their control points. All zero for an empty path.
+pub fn Path.bounds(p: Path) -> dom.Rect {
+    if p.xs.len() == 0 { return dom.Rect {} }
+    let box = Bounds {}
+    let at: u64 = 0
+    // The end of the last segment.
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let curved = false
+    for i in 0..p.ops.len() {
+        let op = p.ops[i]
+        // A strange rule of Chromium: a move at the very end only counts if the path has curves or nothing else.
+        if op is .Move && i > 0 && i + 1 == p.ops.len() && !curved { break }
+        let n: u64 = match op {
+            .Move => 1
+            .Lines(n) => {
+                for k in at..at + n.to_u64() - 1 { include(mut box, p.xs[k], p.ys[k]) }
+                n.to_u64()
+            }
+            .Close => continue
+            .Quad => {
+                let (x0, x1) = quad_range(x, p.xs[at], p.xs[at + 1])
+                let (y0, y1) = quad_range(y, p.ys[at], p.ys[at + 1])
+                include(mut box, x0, y0)
+                include(mut box, x1, y1)
+                2
+            }
+            .Cubic => {
+                let (x0, x1) = cubic_range(x, p.xs[at], p.xs[at + 1], p.xs[at + 2])
+                let (y0, y1) = cubic_range(y, p.ys[at], p.ys[at + 1], p.ys[at + 2])
+                include(mut box, x0, y0)
+                include(mut box, x1, y1)
+                3
+            }
+            .Arc => {
+                let a = arc_at(p, at)
+                let (x0, x1) = arc_range(a.cx, a.ux, a.vx, a, x, p.xs[at + 4])
+                let (y0, y1) = arc_range(a.cy, a.uy, a.vy, a, y, p.ys[at + 4])
+                include(mut box, x0, y0)
+                include(mut box, x1, y1)
+                5
+            }
+        }
+        if n > 1 && !(op is .Lines(_)) { curved = true }
+        at += n
+        x = p.xs[at - 1]
+        y = p.ys[at - 1]
+        include(mut box, x, y)
+    }
+    dom.Rect { x: box.x0, y: box.y0, w: box.x1 - box.x0, h: box.y1 - box.y0 }
+}
+
+/// The smallest and largest value on one axis of a curve.
+priv fn quad_range(a: f32, b: f32, c: f32) -> (f32, f32) {
+    let lo = least(a, c)
+    let hi = most(a, c)
+    if b >= lo && b <= hi { return (lo, hi) }
+    let p = a.to_f64()
+    let q = b.to_f64()
+    let r = c.to_f64()
+    let t = (p - q) / (p - 2.0 * q + r)
+    let v = ((1.0 - t) * (1.0 - t) * p + 2.0 * t * (1.0 - t) * q + t * t * r).to_f32()
+    (least(lo, v), most(hi, v))
+}
+
+priv fn cubic_range(a: f32, b: f32, c: f32, d: f32) -> (f32, f32) {
+    let lo = least(a, d)
+    let hi = most(a, d)
+    if b >= lo && b <= hi && c >= lo && c <= hi { return (lo, hi) }
+    let p = a.to_f64()
+    let q = b.to_f64()
+    let r = c.to_f64()
+    let s = d.to_f64()
+    // The derivative is 3 * (i * t^2 + 2 * j * t + k).
+    let i = s - p + 3.0 * (q - r)
+    let j = p - 2.0 * q + r
+    let k = q - p
+    let root = j * j - i * k
+    if !(root > 0.0) { return (lo, hi) }
+    let far = -j - (if j < 0.0 { -root.sqrt() } else { root.sqrt() })
+    // One of them divides by 0 when the curve is a quadratic one.
+    for t in [far / i, k / far] {
+        if t > 0.0 && t < 1.0 {
+            let u = 1.0 - t
+            let v = (u * u * u * p + 3.0 * u * u * t * q + 3.0 * u * t * t * r + t * t * t * s).to_f32()
+            lo = least(lo, v)
+            hi = most(hi, v)
+        }
+    }
+    (lo, hi)
+}
+
+/// For c + u * cos(a) + v * sin(a), which runs from `from` to `to`.
+priv fn arc_range(c: f32, u: f32, v: f32, a: Arc, from: f32, to: f32) -> (f32, f32) {
+    let lo = least(from, to)
+    let hi = most(from, to)
+    let reach = (u.to_f64() * u.to_f64() + v.to_f64() * v.to_f64()).sqrt()
+    let peak = v.to_f64().atan2(u.to_f64())
+    if passes(a, peak) { hi = most(hi, (c.to_f64() + reach).to_f32()) }
+    if passes(a, peak + std.f64.PI) { lo = least(lo, (c.to_f64() - reach).to_f32()) }
+    (lo, hi)
+}
+
+/// Whether an arc comes through an angle.
+priv fn passes(a: Arc, angle: f64) -> bool {
+    let ahead = if a.sweep < 0.0 { a.start.to_f64() - angle } else { angle - a.start.to_f64() }
+    ahead - (ahead / std.f64.TAU).floor() * std.f64.TAU <= a.sweep.to_f64().abs()
+}
+
+/// A point on a path and the direction of the path there, as an angle in radians.
+@derive(Copy, Eq, Show) pub struct PathPoint { pub x: f32 = 0.0, pub y: f32 = 0.0, pub angle: f32 = 0.0 }
+
+/// The length of all segments together, including the lines that close subpaths.
+pub fn Path.length(p: Path) -> f32 { total_length(p).to_f32() }
+
+priv fn total_length(p: Path) -> f64 {
+    let way = Skeleton {}
+    let total: f64 = 0.0
+    let at: u64 = 0
+    let detail = measuring_detail(p)
+    for op in p.ops {
+        if op is .Move {
+            total += way.length
+            start_way(mut way, p.xs[at], p.ys[at])
+        }
+        at += add_segment(mut way, p, op, at, detail)
+    }
+    total + way.length
+}
+
+/// The point after going `distance` along the path, but not beyond its ends. None if the path is empty.
+pub fn Path.point_at(p: Path, distance: f32) -> Option<PathPoint> {
+    if p.xs.len() == 0 { return .None }
+    let left = if distance > 0.0 { distance.to_f64().min(total_length(p)) } else { 0.0 }
+    let way = Skeleton {}
+    let at: u64 = 0
+    let detail = measuring_detail(p)
+    for op in p.ops {
+        if op is .Move {
+            // A bit of room for rounding, or the end of the path could be on a subpath without length.
+            if way.length > 0.0 && left <= way.length * 1.000000001 { break }
+            left -= way.length
+            start_way(mut way, p.xs[at], p.ys[at])
+        }
+        at += add_segment(mut way, p, op, at, detail)
+    }
+    let k: u64 = 0
+    while k + 1 < way.nodes.len() && way.nodes[k + 1].at < left { k += 1 }
+    let spot = place_at(way, k, left.min(way.length))
+    .Some(PathPoint { x: spot.x.to_f32(), y: spot.y.to_f32(), angle: spot.uy.atan2(spot.ux).to_f32() })
+}
+
+/// Fine enough for lengths with a relative error of about a millionth.
+priv fn measuring_detail(p: Path) -> Detail {
+    let b = p.hull
+    let size = (b.x1.to_f64() - b.x0.to_f64()).max(b.y1.to_f64() - b.y0.to_f64())
+    // Far from the origin, the coordinates themselves are rough.
+    let far = most(most(b.x1, -b.x0), most(b.y1, -b.y0)).to_f64()
+    Detail { bulge: (size * 0.0002).max(far * 0.0000001).max(0.000000000001) }
+}

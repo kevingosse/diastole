@@ -1,0 +1,318 @@
+/// Finds the rules that can apply to an element, and the elements a change can affect.
+namespace css
+
+/// Features of an element: what selectors ask for, as one number each. Tags, ids, classes and attribute names are hashes.
+const TAGS: u64 = 0x3c6e_f372_fe94_f82b
+const IDS: u64 = 0xa54f_f53a_5f1d_36f1
+const CLASSES: u64 = 0x510e_527f_ade6_82d1
+const ATTRIBUTES: u64 = 0x9b05_688c_2b3e_6c1f
+/// Bits of `dom.Node.state`: STATES + the number of the bit.
+const STATES: u64 = 16
+/// The element's place among its siblings, or which siblings come before it.
+const PLACE: u64 = 1
+/// Whether it has children.
+const FILLED: u64 = 2
+/// Anything about the elements inside or after it.
+const INSIDE: u64 = 3
+
+/// Ranges under keys that are already well mixed.
+pub struct Table { priv keys: Vec<u64> = [], priv spans: Vec<Span> = [], priv mask: u64 = 0 }
+
+/// Puts the values of equal keys next to each other in `out` and remembers where.
+priv fn Table.build(mut pairs: Vec<(u64, u32)>, mut out: Vec<u32>) -> Table {
+    pairs.sort_by({ (a: (u64, u32), b: (u64, u32)) -> Ordering => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } })
+    let size: u64 = 16
+    while size < pairs.len() * 2 { size *= 2 }
+    let t = Table { keys: Vec.filled(size, 0u64), spans: Vec.filled(size, Span {}), mask: size - 1 }
+    let i: u64 = 0
+    while i < pairs.len() {
+        let key = pairs[i].0
+        let from = out.len().to_u32()
+        while i < pairs.len() && pairs[i].0 == key {
+            if out.len().to_u32() == from || out[out.len() - 1] != pairs[i].1 { out.push(pairs[i].1) }
+            i += 1
+        }
+        let at = key & t.mask
+        while t.keys[at] != 0 { at = (at + 1) & t.mask }
+        t.keys[at] = key
+        t.spans[at] = Span { from, to: out.len().to_u32() }
+    }
+    t
+}
+
+pub fn Table.find(t: Table, key: u64) -> Span {
+    if t.keys.len() == 0 { return Span {} }
+    let at = key & t.mask
+    while t.keys[at] != 0 {
+        if t.keys[at] == key { return t.spans[at] }
+        at = (at + 1) & t.mask
+    }
+    Span {}
+}
+
+/// Where the elements are that a change affects, seen from the changed one.
+const AT_SELF: u32 = 1
+const AT_BELOW: u32 = 2
+/// Following siblings, and what's below them.
+const AT_AFTER: u32 = 4
+const AT_AFTER_BELOW: u32 = 8
+/// All siblings and what's below them.
+const AT_AROUND: u32 = 16
+
+const ANY: u32 = 0xffff_ffff
+
+/// When a feature of an element changes, which other elements need their rules matched again. Compounds are indices
+/// into `Selectors.compounds`. Only their tags, ids and classes are held against an element.
+@derive(Copy, Eq) pub struct Reach {
+    /// `AT_*` bits.
+    pub at: u32
+    /// What the changed element itself has to be.
+    pub guard: u32
+    /// What the affected elements have to be.
+    pub subject: u32
+    /// For features inside of :has(): the element that has the :has(). It's above the changed one, and `at` counts from
+    /// there. ANY otherwise.
+    pub holder: u32 = 0xffff_ffff
+    /// The holder can be beside something above it, not only above.
+    pub beside: bool = false
+}
+
+/// Rules by the rarest feature of the element they are for, and those that have to be tried on every element.
+priv struct RuleFile { buckets: Table = Table {}, rules: Vec<u32> = [], everywhere: Vec<u32> = [] }
+
+pub struct RuleIndex {
+    /// The rules for parts have a file of their own, because few elements have any.
+    priv main: RuleFile = RuleFile {}, priv parts: RuleFile = RuleFile {}
+    /// Place of each rule in the cascade, weakest first, and the rule at each place.
+    pub rank: Vec<u32> = [], pub ranked: Vec<u32> = []
+    priv reaches: Table = Table {}, priv reach_ids: Vec<u32> = [], priv reach_list: Vec<Reach> = []
+    /// Hashes and names of the attributes selectors ask for.
+    pub attributes: Vec<u64> = [], pub attribute_names: Vec<str> = []
+    /// Whether there is any :has().
+    pub has: bool = false
+}
+
+pub fn RuleIndex.new(sheet: Sheet) -> RuleIndex {
+    let x = RuleIndex {}
+    let s = sheet.selectors
+    // How often each class is asked for: the scoping class of a component is on all of its elements.
+    let common: Map<u64, u32> = Map.new()
+    for r in sheet.rules {
+        let c = s.compounds[s.list[r.selector.to_u64()].from.to_u64()]
+        for i in c.from..c.to { if s.tests[i.to_u64()] is .Class(h) { common.insert(h, (common.get(h) ?? 0) + 1) } }
+    }
+    x.main = file_rules(sheet, common, false)
+    x.parts = file_rules(sheet, common, true)
+
+    for i in 0..sheet.rules.len() { x.ranked.push(i.to_u32()) }
+    x.ranked.sort_by({ (a: u32, b: u32) -> Ordering =>
+        let (r, q) = (sheet.rules[a.to_u64()], sheet.rules[b.to_u64()])
+        if r.author != q.author { return if q.author { .Less } else { .Greater } }
+        let (l, m) = (sheet.layers[r.layer.to_u64()].rank, sheet.layers[q.layer.to_u64()].rank)
+        if l != m { return l.cmp(m) }
+        let (v, w) = (s.list[r.selector.to_u64()].weight, s.list[q.selector.to_u64()].weight)
+        if v != w { v.cmp(w) } else { a.cmp(b) }
+    })
+    x.rank = Vec.filled(x.ranked.len(), 0u32)
+    for i in 0..x.ranked.len() { x.rank[x.ranked[i].to_u64()] = i.to_u32() }
+
+    for a in s.attrs { x.watch(a.name) }
+    for t in s.tests { for name in attributes_of(t) { x.watch(name) } }
+    let found: Vec<(u64, u32)> = []
+    for r in sheet.rules {
+        let one = s.list[r.selector.to_u64()]
+        note_reaches(mut x, s, one, AT_SELF, one.from, 0, mut found)
+    }
+    x.reaches = Table.build(mut found, mut x.reach_ids)
+    x
+}
+
+/// Notes that selectors ask for an attribute.
+priv fn RuleIndex.watch(mut x: RuleIndex, name: str) {
+    let h = hash(name)
+    if !x.attributes.contains(h) { x.attributes.push(h); x.attribute_names.push(name.clone()) }
+}
+
+/// The attributes a test looks at, besides those in `Selectors.attrs`.
+priv fn attributes_of(t: Test) -> Vec<str> {
+    match t {
+        .PlaceholderShown => ["placeholder"], .Link => ["href"], .Indeterminate => ["value"], .Required(_) => ["required", "type"]
+        .Editable(_) => ["readonly", "type", "contenteditable"], .Lang(_) => ["lang"], .RightToLeft(_) => ["dir"], _ => []
+    }
+}
+
+/// Files the rules for parts, or all others. Those that can't match anything are left out.
+priv fn file_rules(sheet: Sheet, common: Map<u64, u32>, parts: bool) -> RuleFile {
+    let s = sheet.selectors
+    let out = RuleFile {}
+    let pairs: Vec<(u64, u32)> = []
+    for i in 0..sheet.rules.len() {
+        let one = s.list[sheet.rules[i].selector.to_u64()]
+        if part_number(one.pseudo).is_some() != parts { continue }
+        let c = s.compounds[one.from.to_u64()]
+        let never = false
+        for k in c.from..c.to { if s.tests[k.to_u64()] is .Never { never = true } }
+        if never { continue }
+        let key = best_key(s, c, common, 0)
+        if key == 0 { out.everywhere.push(i.to_u32()) } else { pairs.push((key, i.to_u32())) }
+    }
+    out.buckets = Table.build(mut pairs, mut out.rules)
+    out
+}
+
+/// The feature to file a rule under, or 0.
+priv fn best_key(s: Selectors, c: Compound, common: Map<u64, u32>, depth: u32) -> u64 {
+    let best: u64 = 0
+    let uses: u32 = 0xffff_ffff
+    for i in c.from..c.to {
+        match s.tests[i.to_u64()] {
+            .Id(h) => return IDS ^ h
+            .Class(h) => {
+                let n = common.get(h) ?? 0
+                if n < uses { uses = n; best = CLASSES ^ h }
+            }
+            _ => {}
+        }
+    }
+    if best != 0 { return best }
+    for i in c.from..c.to { if s.tests[i.to_u64()] is .Tag(h) { return TAGS ^ h } }
+    // Svelte writes `:where(.svelte-abc)`.
+    for i in c.from..c.to {
+        if s.tests[i.to_u64()] is .Is(l) {
+            let list = s.lists[l.to_u64()]
+            if list.to == list.from + 1 && depth < 8 {
+                let key = best_key(s, s.compounds[s.list[list.from.to_u64()].from.to_u64()], common, depth + 1)
+                if key != 0 { return key }
+            }
+        }
+    }
+    0
+}
+
+/// Seen from the element on the left of a combinator, where is what was at `at` from the one on the right?
+priv fn step_left(at: u32, link: Link) -> u32 {
+    match link {
+        .Child | .Descendant => if at & AT_AROUND != 0 { AT_BELOW | AT_AROUND } else { AT_BELOW }
+        .Next | .Following => {
+            let out: u32 = at & AT_AROUND
+            if at & (AT_SELF | AT_AFTER) != 0 { out |= AT_AFTER }
+            if at & (AT_BELOW | AT_AFTER_BELOW) != 0 { out |= AT_AFTER_BELOW }
+            out
+        }
+        .None => at
+    }
+}
+
+/// Records what a change of each feature in a selector can do. `at` leads from the element the selector describes to
+/// the one whose rules it decides about.
+priv fn note_reaches(mut x: RuleIndex, s: Selectors, one: Selector, at: u32, subject: u32, depth: u32, mut out: Vec<(u64, u32)>) {
+    if depth > DEEPEST { return }
+    let here = at
+    for k in one.from..one.to {
+        let c = s.compounds[k.to_u64()]
+        let r = Reach { at: here, guard: k, subject }
+        if c.link is .Next | .Following { note_reach(mut x, PLACE, r, mut out) }
+        for i in c.from..c.to {
+            match s.tests[i.to_u64()] {
+                .Id(h) => note_reach(mut x, IDS ^ h, r, mut out)
+                .Class(h) => note_reach(mut x, CLASSES ^ h, r, mut out)
+                .Attr(a) => note_reach(mut x, ATTRIBUTES ^ hash(s.attrs[a.to_u64()].name), r, mut out)
+                .State(bits) => { for b in 0..32u32 { if (bits >> b) & 1 != 0 { note_reach(mut x, STATES + b.to_u64(), r, mut out) } } }
+                .Enabled | .Editable(_) | .PlaceholderShown | .Indeterminate | .Link | .Required(_) | .Lang(_) | .RightToLeft(_) => note_control(mut x, s.tests[i.to_u64()], r, mut out)
+                .Empty => note_reach(mut x, FILLED, r, mut out)
+                .Nth { of, .. } => {
+                    note_reach(mut x, PLACE, r, mut out)
+                    if of != 0 {
+                        let list = s.lists[of.to_u64() - 1]
+                        for j in list.from..list.to { note_reaches(mut x, s, s.list[j.to_u64()], AT_AROUND, subject, depth + 1, mut out) }
+                    }
+                }
+                .Is(l) | .Not(l) => {
+                    let list = s.lists[l.to_u64()]
+                    for j in list.from..list.to { note_reaches(mut x, s, s.list[j.to_u64()], here, subject, depth + 1, mut out) }
+                }
+                .Has(l) => {
+                    x.has = true
+                    let beside = false
+                    let list = s.lists[l.to_u64()]
+                    for j in list.from..list.to {
+                        let inner = s.list[j.to_u64()]
+                        let sideways = inner.to >= inner.from + 2 && s.compounds[inner.to.to_u64() - 2].link is .Next | .Following
+                        if sideways { beside = true }
+                        for q in inner.from..inner.to { note_inner(mut x, s, q, Reach { at: here, guard: q, subject, holder: k, beside: sideways }, depth + 1, mut out) }
+                    }
+                    note_reach(mut x, INSIDE, Reach { at: here, guard: ANY, subject, holder: k, beside }, mut out)
+                }
+                _ => {}
+            }
+        }
+        here = step_left(here, c.link)
+    }
+}
+
+/// The features of a test that looks at a state and at attributes.
+priv fn note_control(mut x: RuleIndex, t: Test, r: Reach, mut out: Vec<(u64, u32)>) {
+    let state: u32 = match t { .Enabled | .Editable(_) => dom.DISABLED, .PlaceholderShown => dom.EMPTY_VALUE, .Indeterminate => dom.INDETERMINATE, _ => 0 }
+    if state != 0 { note_reach(mut x, STATES + state.trailing_zeros().to_u64(), r, mut out) }
+    for name in attributes_of(t) {
+        let feature = ATTRIBUTES ^ hash(name)
+        if !(name is "lang" | "dir" | "contenteditable") { note_reach(mut x, feature, r, mut out); continue }
+        // These hold for everything inside as well.
+        note_reach(mut x, feature, Reach { guard: ANY, at: r.at | AT_BELOW, ..r }, mut out)
+        if r.holder != ANY { note_reach(mut x, feature, Reach { guard: ANY, subject: r.subject, at: AT_SELF | AT_BELOW | AT_AFTER | AT_AFTER_BELOW }, mut out) }
+    }
+}
+
+/// The features of one compound inside of :has(). Wherever the element is, the holder is found by going up, also the
+/// one of a :has() around this one.
+priv fn note_inner(mut x: RuleIndex, s: Selectors, k: u32, r: Reach, depth: u32, mut out: Vec<(u64, u32)>) {
+    if depth > DEEPEST { return }
+    let c = s.compounds[k.to_u64()]
+    if c.link is .Next | .Following { note_reach(mut x, PLACE, r, mut out) }
+    for i in c.from..c.to {
+        match s.tests[i.to_u64()] {
+            .Id(h) => note_reach(mut x, IDS ^ h, r, mut out)
+            .Class(h) => note_reach(mut x, CLASSES ^ h, r, mut out)
+            .Attr(a) => note_reach(mut x, ATTRIBUTES ^ hash(s.attrs[a.to_u64()].name), r, mut out)
+            .State(bits) => { for b in 0..32u32 { if (bits >> b) & 1 != 0 { note_reach(mut x, STATES + b.to_u64(), r, mut out) } } }
+            .Enabled | .Editable(_) | .PlaceholderShown | .Indeterminate | .Link | .Required(_) | .Lang(_) | .RightToLeft(_) => note_control(mut x, s.tests[i.to_u64()], r, mut out)
+            .Empty => note_reach(mut x, FILLED, r, mut out)
+            .Nth { of, .. } => {
+                note_reach(mut x, PLACE, r, mut out)
+                if of != 0 { note_inner_list(mut x, s, s.lists[of.to_u64() - 1], r, depth, mut out) }
+            }
+            .Is(l) | .Not(l) => note_inner_list(mut x, s, s.lists[l.to_u64()], r, depth, mut out)
+            .Has(l) => note_inner_list(mut x, s, s.lists[l.to_u64()], Reach { beside: true, ..r }, depth, mut out)
+            _ => {}
+        }
+    }
+}
+
+priv fn note_inner_list(mut x: RuleIndex, s: Selectors, list: Span, r: Reach, depth: u32, mut out: Vec<(u64, u32)>) {
+    for j in list.from..list.to {
+        let inner = s.list[j.to_u64()]
+        for q in inner.from..inner.to { note_inner(mut x, s, q, Reach { guard: q, ..r }, depth + 1, mut out) }
+    }
+}
+
+/// Selectors can be nested so that the same few features come back very often.
+const MOST_REACHES: u64 = 200000
+
+priv fn note_reach(mut x: RuleIndex, feature: u64, r: Reach, mut out: Vec<(u64, u32)>) {
+    if x.reach_list.len() >= MOST_REACHES { return }
+    // Lists of selectors often repeat what the one before said.
+    let n = x.reach_list.len()
+    if n > 0 && x.reach_list[n - 1] == r { out.push((feature, n.to_u32() - 1)); return }
+    x.reach_list.push(r)
+    out.push((feature, n.to_u32()))
+}
+
+/// Indices for `RuleIndex.reach`.
+pub fn RuleIndex.reaching(x: RuleIndex, feature: u64) -> Span { x.reaches.find(feature) }
+pub fn RuleIndex.reach(x: RuleIndex, i: u32) -> Reach { x.reach_list[x.reach_ids[i.to_u64()].to_u64()] }
+
+/// Indices for `RuleIndex.rule`: the rules filed under a feature.
+pub fn RuleIndex.under(x: RuleIndex, feature: u64, parts: bool) -> Span { if parts { x.parts.buckets.find(feature) } else { x.main.buckets.find(feature) } }
+pub fn RuleIndex.rule(x: RuleIndex, i: u32, parts: bool) -> u32 { if parts { x.parts.rules[i.to_u64()] } else { x.main.rules[i.to_u64()] } }
+/// The rules to try on every element.
+pub fn RuleIndex.everywhere(x: RuleIndex, parts: bool) -> [u32] { if parts { x.parts.everywhere } else { x.main.everywhere } }

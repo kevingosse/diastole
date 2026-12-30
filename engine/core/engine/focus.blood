@@ -1,0 +1,427 @@
+/// Keyboard focus, keys and clicks on controls. What usually happens waits for the script's answer if it listens.
+namespace engine
+
+struct FocusState {
+    node: u32 = 0
+    /// It shows that it has the focus: the user goes by keyboard, or can type there.
+    visible: bool = false
+    /// The same, if it's a text field.
+    field: u32 = 0
+    /// Bytes in the field's value. The selection lies between them.
+    anchor: u32 = 0, caret: u32 = 0
+    /// Where up and down are heading. Negative: nowhere yet.
+    column: f32 = -1.0
+    shown: bool = true, blink_at: f64 = 0.0
+    /// The value when the script last heard that it's final.
+    before: str = ""
+    /// What an input method is still working on.
+    unfinished_from: u32 = 0, unfinished_to: u32 = 0
+    undo: Vec<Edit> = [], undone: Vec<Edit> = []
+    /// The last change was typed, and what's typed next belongs to it.
+    typing: bool = false
+}
+
+/// What the user did.
+enum Input { Pointer(PointerInput, f64), Key(KeyInput), Text(str), Compose(str, u32) }
+/// `name` and `code` as in KeyboardEvent.
+struct KeyInput { up: bool = false, name: str = "", code: str = "", flags: u32 = 0, mods: u32 = 0 }
+
+@derive(Copy, Eq) enum Then { Down, Click, Wheel, Key }
+
+/// Something that happens unless the script objects.
+struct Pending {
+    number: u32 = 0, then: Then = .Key
+    node: u32 = 0
+    input: PointerInput = PointerInput {}, clicks: u32 = 0
+    /// Keys: the name, and the text it writes.
+    key: str = "", text: str = ""
+}
+
+/// Returns the number to ask the script with.
+fn Engine.wait_for(mut e: Engine, move w: Pending) -> u32 {
+    let number = e.events.ask()
+    w.number = number
+    e.pending.push(move w)
+    number
+}
+
+fn Engine.answered(mut e: Engine, number: u32, allowed: bool) needs { dom.Text } {
+    if e.pending.len() == 0 || e.pending[0].number != number { return }
+    let w = e.pending.remove(0) ?? return
+    if !allowed { return }
+    match w.then {
+        .Down => e.after_down(w)
+        .Click => e.after_click(w.node)
+        .Wheel => e.scroll_by(w.node, w.input.dx, w.input.dy, w.input.flags & TOUCH == 0)
+        .Key => {
+            e.after_key(w)
+            e.write(w.text)
+        }
+    }
+}
+
+/// Everything happens in order, so what comes while the script is being asked about something waits for its answer.
+fn Engine.take(mut e: Engine, move input: Input) needs { dom.Text } {
+    if e.pending.len() == 0 || e.later.len() == 0 && e.belongs_to_key(input) { e.act(move input); return }
+    // Of several movements only the last one counts.
+    let count = e.later.len()
+    if count != 0 && is_movement(input) && is_movement(e.later[count - 1]) { let _ = e.later.pop() ?? Input.Text("") }
+    e.later.push(move input)
+}
+
+/// Catches up with what has waited.
+fn Engine.catch_up(mut e: Engine) needs { dom.Text } {
+    while e.later.len() != 0 && (e.pending.len() == 0 || e.belongs_to_key(e.later[0])) {
+        let next = e.later.remove(0) ?? return
+        e.act(move next)
+    }
+}
+
+/// A script that stops a key also stops what it writes.
+fn Engine.belongs_to_key(e: Engine, input: Input) -> bool { input is .Text(_) && e.pending.len() != 0 && e.pending[0].then is .Key }
+
+fn is_movement(input: Input) -> bool { if input is .Pointer(p, _) { p.what == MOVE } else { false } }
+
+fn Engine.act(mut e: Engine, move input: Input) needs { dom.Text } {
+    match input {
+        .Pointer(p, now) => e.point(p, now)
+        .Key(k) => e.strike(k)
+        .Text(typed) => if e.pending.len() != 0 { e.pending[0].text.push(typed) } else { e.write(typed) }
+        .Compose(text, caret) => e.put_unfinished(text, caret)
+    }
+}
+
+// ---------------------------------------------------------------- focus
+
+fn is_kind(node: dom.Node, kind: str) -> bool { node.role is .Input && (node.attr("type") ?? "text") == kind }
+/// A checkbox or a radio button.
+fn is_tick(node: dom.Node) -> bool { is_kind(node, "checkbox") || is_kind(node, "radio") }
+fn is_slider(node: dom.Node) -> bool { is_kind(node, "range") }
+fn is_link(node: dom.Node) -> bool { node.tag == "a" && node.attr("href").is_some() }
+
+fn can_focus(d: dom.Doc, n: u32, by_tab: bool) -> bool {
+    let node = d.nodes[n.to_u64()]
+    if !(node.kind is .Element) || node.state & (dom.DISABLED | dom.INERT) != 0 { return false }
+    let wanted = match node.attr("tabindex") {
+        .Some(index) => !by_tab || !index.starts_with("-")
+        .None => node.role is .Button | .Input | .TextArea || is_link(node)
+    }
+    wanted && d.boxes[n.to_u64()].shown && d.styles[n.to_u64()].text.visible
+}
+
+fn Engine.set_focus(mut e: Engine, n: u32, visible: bool) {
+    let old = e.focus.node
+    if old == n {
+        if n != dom.NONE && visible {
+            e.focus.visible = true
+            if e.active { e.set_state(n, dom.FOCUS_VISIBLE, true) }
+        }
+        return
+    }
+    if old != dom.NONE {
+        e.finish_edit()
+        e.set_state(old, dom.FOCUS | dom.FOCUS_VISIBLE, false)
+    }
+    // While the window hasn't got the keyboard, nothing looks focused, and nobody hears of it. `set_active` makes up for it.
+    if e.active { e.move_state(old, n, dom.FOCUS_WITHIN) }
+    e.focus = FocusState { node: n, visible }
+    e.unpainted = true
+    if n != dom.NONE {
+        if e.active { e.set_state(n, if visible { dom.FOCUS | dom.FOCUS_VISIBLE } else { dom.FOCUS }, true) }
+        if e.doc.nodes[n.to_u64()].is_text_field() {
+            e.focus.field = n
+            e.focus.before = e.doc.nodes[n.to_u64()].text.clone()
+            e.focus.caret = e.focus.before.len().to_u32()
+            e.focus.anchor = e.focus.caret
+            e.show_caret_now()
+        }
+    }
+    if e.active && e.wants & G_FOCUS != 0 {
+        let target = e.name(n)
+        let from = e.name(old)
+        e.events.list.push(Event { kind: FOCUSED, target, from })
+    }
+}
+
+/// The element after `n` in the document, or the first one.
+fn after(d: dom.Doc, n: u32) -> u32 {
+    if n == dom.NONE { return dom.ROOT }
+    if d.nodes[n.to_u64()].first != dom.NONE { return d.nodes[n.to_u64()].first }
+    let at = n
+    while at != dom.NONE && d.nodes[at.to_u64()].next == dom.NONE { at = d.nodes[at.to_u64()].parent }
+    if at == dom.NONE { dom.ROOT } else { d.nodes[at.to_u64()].next }
+}
+/// The element before `n`, or the last one.
+fn before(d: dom.Doc, n: u32) -> u32 {
+    let at = n
+    if n != dom.NONE && n != dom.ROOT {
+        if d.nodes[n.to_u64()].prev == dom.NONE { return d.nodes[n.to_u64()].parent }
+        at = d.nodes[n.to_u64()].prev
+    } else { at = dom.ROOT }
+    while d.nodes[at.to_u64()].last != dom.NONE { at = d.nodes[at.to_u64()].last }
+    at
+}
+
+fn Engine.focus_next(mut e: Engine, back: bool) needs { dom.Text } {
+    e.settle()
+    let n = e.focus.node
+    for _ in 0..e.doc.nodes.len() * 2 {
+        n = if back { before(e.doc, n) } else { after(e.doc, n) }
+        if n == e.focus.node { return }
+        if !can_focus(e.doc, n, true) { continue }
+        // Of a group of radio buttons only the chosen one.
+        if is_kind(e.doc.nodes[n.to_u64()], "radio") && e.doc.nodes[n.to_u64()].state & dom.CHECKED == 0 && e.chosen_in_group(n) != dom.NONE { continue }
+        e.set_focus(n, true)
+        if e.focus.field == n { e.focus.anchor = 0 }
+        e.settle()
+        e.reveal(n, NEAREST, 0)
+        return
+    }
+}
+
+// ---------------------------------------------------------------- keys
+
+pub fn Engine.key(mut e: Engine, up: bool, name: str, code: str, flags: u32, mods: u32) needs { dom.Text } { e.take(.Key(KeyInput { up, name: name.clone(), code: code.clone(), flags, mods })) }
+
+/// Text that was typed or pasted, or that an input method has finished.
+pub fn Engine.text(mut e: Engine, typed: str) needs { dom.Text } { e.take(.Text(typed.clone())) }
+
+fn Engine.strike(mut e: Engine, k: KeyInput) needs { dom.Text } {
+    if !(k.name is "Shift" | "Control" | "Alt" | "Meta") { e.by_keyboard = true }
+    let w = Pending { then: .Key, node: e.focus.node, input: PointerInput { mods: k.mods, flags: k.flags }, key: k.name.clone() }
+    if e.wants & G_KEY == 0 {
+        if !k.up { e.after_key(w) }
+        return
+    }
+    let number = if k.up { 0 } else { e.wait_for(move w) }
+    let target = if e.focus.node == dom.NONE { 1 } else { e.name(e.focus.node) }
+    let (text, text_len) = e.events.say(k.name)
+    let (at, code_len) = e.events.say(k.code)
+    e.events.list.push(Event { kind: KEY, target, number, what: if k.up { 1 } else { 0 }, mods: k.mods, flags: k.flags & REPEAT, text, text_len, code: at, code_len })
+}
+
+fn Engine.after_key(mut e: Engine, w: Pending) needs { dom.Text } {
+    let mods = w.input.mods
+    if w.key == "Tab" && mods & (CTRL | ALT | META) == 0 {
+        e.focus_next(mods & SHIFT != 0)
+        return
+    }
+    if e.focus.field != dom.NONE && e.field_key(w.key, mods) { return }
+    let n = e.focus.node
+    if n != dom.NONE && mods & (CTRL | ALT | META) == 0 {
+        let role = e.doc.nodes[n.to_u64()].role
+        let link = is_link(e.doc.nodes[n.to_u64()])
+        let tick = is_tick(e.doc.nodes[n.to_u64()])
+        let arrow: i32 = match w.key { "ArrowRight" | "ArrowDown" => 1, "ArrowLeft" | "ArrowUp" => -1, _ => 0 }
+        if is_slider(e.doc.nodes[n.to_u64()]) {
+            if e.slider_key(n, w.key) { return }
+        } else if arrow != 0 && is_kind(e.doc.nodes[n.to_u64()], "radio") {
+            e.choose_next(n, arrow)
+            return
+        }
+        let again = w.input.flags & REPEAT != 0
+        if w.key == "Enter" {
+            if role is .Button || link {
+                if !again { e.press(n) }
+                return
+            }
+            if role is .Input {
+                e.submit(n)
+                return
+            }
+        }
+        if w.key == " " && (role is .Button || tick) {
+            if !again { e.press(n) }
+            return
+        }
+    }
+    if mods & (CTRL | ALT | META) != 0 { return }
+    let from = if n != dom.NONE { n } else { e.pointer.over }
+    if from == dom.NONE { return }
+    let page = e.doc.height * 0.875
+    let at = from
+    while at != dom.NONE {
+        if can_move(e.doc.styles[at.to_u64()].overflow_y, true) { page = e.port(at).1 * 0.875; break }
+        at = e.doc.nodes[at.to_u64()].parent
+    }
+    let far: f32 = 100000000.0
+    match w.key {
+        "ArrowDown" => e.scroll_by(from, 0.0, 40.0, true)
+        "ArrowUp" => e.scroll_by(from, 0.0, -40.0, true)
+        "ArrowRight" => e.scroll_by(from, 40.0, 0.0, true)
+        "ArrowLeft" => e.scroll_by(from, -40.0, 0.0, true)
+        "PageDown" => e.scroll_by(from, 0.0, page, true)
+        "PageUp" => e.scroll_by(from, 0.0, -page, true)
+        " " => e.scroll_by(from, 0.0, if mods & SHIFT != 0 { -page } else { page }, true)
+        "End" => e.scroll_by(from, 0.0, far, true)
+        "Home" => e.scroll_by(from, 0.0, -far, true)
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------- clicks on controls
+
+/// Enter or space on a control: the same as a click.
+fn Engine.press(mut e: Engine, n: u32) needs { dom.Text } {
+    let target = e.name(n)
+    e.events.list.push(Event { kind: PRESS, target })
+    if e.click_does_something(n) { e.after_click(n) }
+}
+
+/// Whether clicking there changes a control, apart from what the script does.
+fn Engine.click_does_something(e: Engine, n: u32) -> bool {
+    let at = n
+    while at != dom.NONE {
+        let node = e.doc.nodes[at.to_u64()]
+        if node.state & dom.DISABLED != 0 { return false }
+        if node.role is .Button { return node.tag != "select" && (node.attr("type") ?? "submit") == "submit" && e.form_of(at) != dom.NONE }
+        if is_tick(node) || node.tag == "label" { return true }
+        if node.role is .Input | .TextArea { return false }
+        at = node.parent
+    }
+    false
+}
+
+fn Engine.after_click(mut e: Engine, n: u32) needs { dom.Text } {
+    let at = n
+    while at != dom.NONE {
+        let node = e.doc.nodes[at.to_u64()]
+        if node.state & dom.DISABLED != 0 || node.role is .TextArea { return }
+        if node.role is .Button {
+            e.submit(at)
+            return
+        }
+        if is_tick(node) {
+            e.toggle(at)
+            return
+        }
+        if node.role is .Input { return }
+        if node.tag == "label" {
+            let field = e.labelled(at)
+            if field == dom.NONE || !can_focus(e.doc, field, false) { return }
+            e.set_focus(field, e.doc.nodes[field.to_u64()].is_text_field())
+            if is_tick(e.doc.nodes[field.to_u64()]) { e.press(field) }
+            return
+        }
+        at = node.parent
+    }
+}
+
+/// The control a label belongs to.
+fn Engine.labelled(e: Engine, label: u32) -> u32 {
+    let wanted = e.doc.nodes[label.to_u64()].attr("for")
+    let n = label
+    loop {
+        n = after(e.doc, n)
+        if wanted is .Some(id) {
+            if n == label { return dom.NONE }
+            if e.doc.nodes[n.to_u64()].kind is .Element && e.doc.nodes[n.to_u64()].id == id { return n }
+        } else {
+            if !e.is_inside(n, label) || n == label { return dom.NONE }
+            if e.doc.nodes[n.to_u64()].role is .Input | .TextArea | .Button { return n }
+        }
+    }
+}
+
+fn Engine.form_of(e: Engine, n: u32) -> u32 {
+    let at = n
+    while at != dom.NONE && e.doc.nodes[at.to_u64()].tag != "form" { at = e.doc.nodes[at.to_u64()].parent }
+    at
+}
+
+fn Engine.submit(mut e: Engine, n: u32) {
+    if e.form_of(n) == dom.NONE { return }
+    let target = e.name(n)
+    e.events.list.push(Event { kind: SUBMIT, target })
+}
+
+fn Engine.toggle(mut e: Engine, n: u32) {
+    let on = e.doc.nodes[n.to_u64()].state & dom.CHECKED != 0
+    if is_kind(e.doc.nodes[n.to_u64()], "radio") {
+        if on { return }
+        let old = e.chosen_in_group(n)
+        if old != dom.NONE { e.set_state(old, dom.CHECKED, false) }
+        on = false
+    }
+    e.set_state(n, dom.CHECKED, !on)
+    e.set_state(n, dom.INDETERMINATE, false)
+    e.tell_edited(n, "", false)
+    e.tell_edited(n, "", true)
+}
+
+fn Engine.same_group(e: Engine, a: u32, b: u32) -> bool {
+    let x = e.doc.nodes[a.to_u64()]
+    let y = e.doc.nodes[b.to_u64()]
+    if a == b { return true }
+    is_kind(y, "radio") && x.attr("name").is_some() && x.attr("name") == y.attr("name") && e.form_of(a) == e.form_of(b)
+}
+
+/// The radio button that is on, among those with the same name.
+fn Engine.chosen_in_group(e: Engine, n: u32) -> u32 {
+    let at = after(e.doc, dom.ROOT)
+    while at != dom.ROOT {
+        if e.doc.nodes[at.to_u64()].state & dom.CHECKED != 0 && e.same_group(n, at) { return at }
+        at = after(e.doc, at)
+    }
+    dom.NONE
+}
+
+fn Engine.choose_next(mut e: Engine, n: u32, by: i32) needs { dom.Text } {
+    let at = n
+    for _ in 0..e.doc.nodes.len() * 2 {
+        at = if by > 0 { after(e.doc, at) } else { before(e.doc, at) }
+        if at == n { return }
+        if e.same_group(n, at) && can_focus(e.doc, at, false) {
+            e.set_focus(at, true)
+            e.press(at)
+            return
+        }
+    }
+}
+
+// ---------------------------------------------------------------- sliders
+
+fn Engine.slider_key(mut e: Engine, n: u32, key: str) -> bool {
+    let s = paint.slider(e.doc.nodes[n.to_u64()])
+    let step = if s.step > 0.0 { s.step } else { (s.high - s.low) / 100.0 }
+    let page = std.f64.max((s.high - s.low) / 10.0, step)
+    let to = match key {
+        "ArrowRight" | "ArrowUp" => s.value + step
+        "ArrowLeft" | "ArrowDown" => s.value - step
+        "PageUp" => s.value + page
+        "PageDown" => s.value - page
+        "Home" => s.low
+        "End" => s.high
+        _ => return false
+    }
+    e.set_slider(n, to)
+    e.tell_edited(n, "", true)
+    true
+}
+
+fn Engine.set_slider(mut e: Engine, n: u32, to: f64) {
+    let s = paint.slider(e.doc.nodes[n.to_u64()])
+    let steps = if s.step > 0.0 { ((to - s.low) / s.step).round() } else { 0.0 }
+    let value = if s.step > 0.0 { std.f64.min(s.low + steps * s.step, s.low + ((s.high - s.low) / s.step + 0.000001).floor() * s.step) } else { to }
+    let text = number_text(std.f64.clamp(value, s.low, std.f64.max(s.high, s.low)))
+    if e.doc.nodes[n.to_u64()].text == text { return }
+    e.doc.nodes[n.to_u64()].text = move text
+    e.mark(n, dom.DIRTY_PAINT)
+    e.tell_edited(n, "", false)
+}
+
+/// The way JavaScript writes it, for numbers that people choose.
+fn number_text(x: f64) -> str {
+    let scaled = (x.abs() * 1000000.0).round()
+    if scaled > 9000000000000000.0 { return "0" }
+    let whole = (scaled / 1000000.0).floor()
+    let rest = (scaled - whole * 1000000.0).to_u64()
+    let out = if x < 0.0 && scaled > 0.0 { "-${whole.to_u64()}" } else { "${whole.to_u64()}" }
+    if rest == 0 { return out }
+    let digits = "${1000000 + rest}"
+    let end = digits.len()
+    while end > 2 && std.text.byte(digits, end - 1) == '0' { end -= 1 }
+    out.push(".")
+    out.push(digits[1..end])
+    out
+}

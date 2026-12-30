@@ -1,0 +1,41 @@
+player Diastole                60 fps (95 %  16.7 ms, longest  16.7)  CPU      6 %  compositor   1.5 %    27.9 MB  1 processes  GPU   2.6 %, compositor     0 %  rest of the PC 5.8 %  2400x1600
+player NSH                     60 fps (95 %  16.7 ms, longest  16.7)  CPU   17.6 %  compositor  13.1 %    79.8 MB  1 processes  GPU   3.3 %, compositor   1.1 %  rest of the PC 9.5 %  2400x1600
+player web view                60 fps (95 %  16.7 ms, longest  16.7)  CPU   16.4 %  compositor   2.5 %   196.6 MB  7 processes  GPU   1.3 %, compositor   0.1 %  rest of the PC 8.2 %  2400x1600
+player Electron                60 fps (95 %  16.7 ms, longest    25)  CPU   16.7 %  compositor   0.3 %   204.1 MB  4 processes  GPU   0.9 %, compositor   0.1 %  rest of the PC 5.4 %  2400x1600
+cards Diastole                 60 fps (95 %  16.7 ms, longest  16.7)  CPU    8.3 %  compositor   6.6 %    29.6 MB  1 processes  GPU     4 %, compositor     0 %  rest of the PC 9.5 %  2400x1600
+cards Diastole naive           60 fps (95 %  16.7 ms, longest  16.7)  CPU    8.1 %  compositor   4.3 %    27.6 MB  1 processes  GPU   3.3 %, compositor   0.1 %  rest of the PC 6.5 %  2400x1600
+cards NSH                      55 fps (95 %  33.3 ms, longest  33.3)  CPU     71 %  compositor   6.8 %    44.6 MB  1 processes  GPU  36.5 %, compositor   1.1 %  rest of the PC 10.4 %  2400x1600
+cards web view                 60 fps (95 %    25 ms, longest    25)  CPU   46.3 %  compositor   4.3 %   126.4 MB  7 processes  GPU   1.6 %, compositor     0 %  rest of the PC 7.7 %  2400x1600
+cards Electron                 60 fps (95 %  16.7 ms, longest    25)  CPU   81.1 %  compositor     1 %   185.2 MB  4 processes  GPU   1.5 %, compositor   0.1 %  rest of the PC 5.7 %  2400x1600
+cards Electron naive         23.4 fps (95 %    50 ms, longest  66.7)  CPU  144.4 %  compositor   6.8 %   242.7 MB  4 processes  GPU     6 %, compositor   0.1 %  rest of the PC 7 %  2400x1600
+cards Electron naive         22.9 fps (95 %  66.7 ms, longest  66.7)  CPU  149.5 %  compositor   6.3 %   236.2 MB  4 processes  GPU   6.3 %, compositor   0.1 %  rest of the PC 8.4 %  2400x1600
+cards Electron                 60 fps (95 %  16.7 ms, longest  16.7)  CPU   79.2 %  compositor     2 %   184.1 MB  4 processes  GPU   1.5 %, compositor   0.1 %  rest of the PC 7.4 %  2400x1600
+cards web view                 60 fps (95 %  16.7 ms, longest    25)  CPU   43.3 %  compositor     5 %     125 MB  7 processes  GPU   1.6 %, compositor     0 %  rest of the PC 7.9 %  2400x1600
+cards NSH                      57 fps (95 %  33.3 ms, longest  33.3)  CPU   67.1 %  compositor   5.3 %    43.7 MB  1 processes  GPU  36.7 %, compositor   1.2 %  rest of the PC 6.5 %  2400x1600
+cards Diastole naive           60 fps (95 %  16.7 ms, longest  16.7)  CPU    9.6 %  compositor   3.5 %    27.9 MB  1 processes  GPU   3.3 %, compositor   0.2 %  rest of the PC 11.6 %  2400x1600
+cards Diastole                 60 fps (95 %  16.7 ms, longest  16.7)  CPU    6.1 %  compositor   5.1 %    29.6 MB  1 processes  GPU     4 %, compositor     0 %  rest of the PC 6.8 %  2400x1600
+player Electron                60 fps (95 %  16.7 ms, longest  16.7)  CPU   17.9 %  compositor   0.5 %   232.6 MB  4 processes  GPU   0.8 %, compositor   0.1 %  rest of the PC 6.2 %  2400x1600
+player web view                60 fps (95 %  16.7 ms, longest  16.7)  CPU   16.9 %  compositor   0.8 %     237 MB  7 processes  GPU   1.2 %, compositor     0 %  rest of the PC 5.8 %  2400x1600
+player NSH                     60 fps (95 %  16.7 ms, longest  16.7)  CPU   12.9 %  compositor   9.8 %    81.3 MB  1 processes  GPU   3.4 %, compositor   1.2 %  rest of the PC 5.5 %  2400x1600
+player Diastole                60 fps (95 %  16.7 ms, longest  16.7)  CPU    4.6 %  compositor     1 %      27 MB  1 processes  GPU   3.1 %, compositor   0.1 %  rest of the PC 7 %  2400x1600
+player Diastole                60 fps (95 %  16.7 ms, longest  16.7)  CPU    7.6 %  compositor   0.8 %    28.3 MB  1 processes  GPU   2.7 %, compositor   0.1 %  rest of the PC 5.9 %  2400x1600
+player NSH                     60 fps (95 %  16.7 ms, longest  16.7)  CPU   14.4 %  compositor   7.6 %    82.5 MB  1 processes  GPU   3.4 %, compositor   1.1 %  rest of the PC 6.9 %  2400x1600
+player web view                60 fps (95 %  16.7 ms, longest  16.7)  CPU   16.9 %  compositor   1.3 %   231.8 MB  7 processes  GPU   1.1 %, compositor     0 %  rest of the PC 6.4 %  2400x1600
+player Electron              59.7 fps (95 %  16.7 ms, longest    25)  CPU   19.4 %  compositor   0.5 %   232.1 MB  4 processes  GPU   0.8 %, compositor   0.1 %  rest of the PC 6.7 %  2400x1600
+cards Diastole                 60 fps (95 %  16.7 ms, longest  16.7)  CPU    4.3 %  compositor   1.5 %    29.5 MB  1 processes  GPU     4 %, compositor   0.1 %  rest of the PC 6.1 %  2400x1600
+cards Diastole naive           60 fps (95 %  16.7 ms, longest  16.7)  CPU    7.1 %  compositor   0.8 %    28.3 MB  1 processes  GPU   3.1 %, compositor     0 %  rest of the PC 6.3 %  2400x1600
+cards NSH                    53.7 fps (95 %  33.3 ms, longest  33.3)  CPU   61.2 %  compositor   5.8 %    45.1 MB  1 processes  GPU  36.7 %, compositor   1.1 %  rest of the PC 6.8 %  2400x1600
+cards web view               59.8 fps (95 %    25 ms, longest    25)  CPU   39.2 %  compositor   4.3 %   126.1 MB  7 processes  GPU   1.6 %, compositor   0.1 %  rest of the PC 5.9 %  2400x1600
+cards Electron                 60 fps (95 %  16.7 ms, longest  16.7)  CPU   76.1 %  compositor   1.3 %   189.9 MB  4 processes  GPU   1.4 %, compositor   0.1 %  rest of the PC 5.7 %  2400x1600
+cards Electron naive           23 fps (95 %  66.7 ms, longest  66.7)  CPU  150.6 %  compositor   5.3 %   232.6 MB  4 processes  GPU   6.1 %, compositor   0.1 %  rest of the PC 7 %  2400x1600
+
+cards Diastole             median of 3:     60 fps  CPU    6.1 % (4.3 to 8.3)  memory   29.6 MB  GPU     4 %
+cards Diastole naive       median of 3:     60 fps  CPU    8.1 % (7.1 to 9.6)  memory   27.9 MB  GPU   3.3 %
+cards Electron             median of 3:     60 fps  CPU   79.2 % (76.1 to 81.1)  memory  185.2 MB  GPU   1.5 %
+cards Electron naive       median of 3:     23 fps  CPU  149.5 % (144.4 to 150.6)  memory  236.2 MB  GPU   6.1 %
+cards NSH                  median of 3:     55 fps  CPU   67.1 % (61.2 to 71)  memory   44.6 MB  GPU  36.7 %
+cards web view             median of 3:     60 fps  CPU   43.3 % (39.2 to 46.3)  memory  126.1 MB  GPU   1.6 %
+player Diastole            median of 3:     60 fps  CPU      6 % (4.6 to 7.6)  memory   27.9 MB  GPU   2.7 %
+player Electron            median of 3:     60 fps  CPU   17.9 % (16.7 to 19.4)  memory  232.1 MB  GPU   0.8 %
+player NSH                 median of 3:     60 fps  CPU   14.4 % (12.9 to 17.6)  memory   81.3 MB  GPU   3.4 %
+player web view            median of 3:     60 fps  CPU   16.9 % (16.4 to 16.9)  memory  231.8 MB  GPU   1.2 %

@@ -1,0 +1,259 @@
+namespace layout
+
+// What the rest of the engine relies on in `Doc.boxes` and `Doc.lines`. Whether the numbers are right is the business of
+// the fixtures; the ones here were read off Chromium too.
+
+/// A document from an indented list: the computed CSS of an element, or text in quotes.
+fn page(w: f32, h: f32, list: str) -> dom.Doc {
+    let d = dom.Doc.new(w, h, 1.0)
+    d.styles[1] = read_style("display:block")
+    let path: Vec<u32> = [dom.ROOT]
+    for line in std.text.split(list, "\n") {
+        let text = std.text.trim(line)
+        if text.len() == 0 { continue }
+        let depth: u64 = 0
+        while std.text.byte(line, depth) == 32 { depth += 1 }
+        path.truncate(depth / 2 + 1)
+        let node = if std.text.byte(text, 0) == 34 { dom.Node { kind: .Text, text: text[1..text.len() - 1].clone() } } else { dom.Node { kind: .Element, tag: "div" } }
+        let is_text = node.kind is .Text
+        let id = d.add(move node)
+        d.styles[id.to_u64()] = read_style(if is_text { "" } else { text })
+        d.insert(path[path.len() - 1], id, dom.NONE)
+        path.push(id)
+    }
+    d
+}
+
+fn laid_out(w: f32, h: f32, list: str) -> dom.Doc needs { dom.Text } {
+    let d = page(w, h, list)
+    let l = Layout.new()
+    l.run(mut d)
+    d
+}
+
+fn same_rect(got: [f32], want: [f32]) -> bool {
+    if got.len != want.len { return false }
+    for k in 0..got.len { if !near(got[k], want[k]) { return false } }
+    true
+}
+
+test "a bordered inline element that wraps" {
+    provide { dom.Text.Ahem } {
+        // 2 is the block, 3 its text, 4 the element with the border, 5 what's in it.
+        let d = laid_out(100.0, 100.0, "
+display:block
+  \"aa \"
+  display:inline;border-top-width:1px;border-right-width:2px;border-bottom-width:3px;border-left-width:4px;padding-top:5px;padding-right:6px;padding-bottom:7px;padding-left:8px
+    \"bb bb\"
+")
+        let box = d.boxes[4]
+        assert box.shown && box.holder == 2
+        assert box.border == dom.Edges { top: 1.0, right: 2.0, bottom: 3.0, left: 4.0 }
+        assert box.padding == dom.Edges { top: 5.0, right: 6.0, bottom: 7.0, left: 8.0 }
+        assert same_rect([box.x, box.y, box.w, box.h], [0.0, -6.0, 92.0, 48.0])
+        let pieces: Vec<dom.Piece> = []
+        for p in d.lines[2].pieces { if p.node == 4 { pieces.push(p) } }
+        assert pieces.len() == 2
+        assert pieces[0].starts && !pieces[0].ends && pieces[0].line == 0
+        assert !pieces[1].starts && pieces[1].ends && pieces[1].line == 1
+        assert same_rect([pieces[0].x, pieces[0].y, pieces[0].w, pieces[0].h], [48.0, -6.0, 44.0, 32.0])
+        assert same_rect([pieces[1].x, pieces[1].y, pieces[1].w, pieces[1].h], [0.0, 10.0, 40.0, 32.0])
+    }
+}
+
+test "an element that keeps its children in 3D holds absolute and fixed boxes" {
+    provide { dom.Text.Ahem } {
+        // 2 is positioned, 3 may hold 4 (absolute) and 5 (fixed), which stand in the bottom right corner.
+        let d = page(400.0, 300.0, "
+display:block;position:relative;width:200px;height:100px
+  display:block;width:50px;height:30px;backface-visibility:hidden
+    display:block;position:absolute;right:0px;bottom:0px;width:10px;height:10px
+    display:block;position:fixed;right:0px;bottom:0px;width:10px;height:10px
+")
+        let l = Layout.new()
+        l.run(mut d)
+        assert d.boxes[4].holder == 2 && d.boxes[4].x == 190.0 && d.boxes[4].y == 90.0
+        assert d.boxes[5].holder == dom.ROOT && d.boxes[5].x == 390.0 && d.boxes[5].y == 290.0
+
+        d.styles[3].keeps_3d = true
+        d.mark(3, dom.DIRTY_LAYOUT)
+        l.run(mut d)
+        for n in [4u64, 5] { assert d.boxes[n].holder == 3 && d.boxes[n].x == 40.0 && d.boxes[n].y == 20.0 }
+    }
+}
+
+test "a slider follows the height of its parts" {
+    provide { dom.Text.Ahem } {
+        // The heights for other parts are in the fixtures. 2 holds the slider 3.
+        let d = page(200.0, 200.0, "
+display:block
+  display:block
+")
+        d.nodes[3].role = .Input
+        d.nodes[3].attrs.push(dom.Attr { name: "type", value: "range" })
+        let track = d.add_part(3, "slider-track")
+        d.styles[track.to_u64()] = read_style("display:block;box-sizing:border-box;height:6px")
+        let l = Layout.new()
+        l.run(mut d)
+        assert d.boxes[3].h == 6.0 && d.boxes[2].h == 6.0
+
+        // `css` marks the input when a part changes its size.
+        d.styles[track.to_u64()].height = .Fixed(dom.Len { px: 20.0 })
+        d.mark(3, dom.DIRTY_LAYOUT)
+        l.run(mut d)
+        assert d.boxes[3].h == 20.0 && d.boxes[2].h == 20.0
+    }
+}
+
+test "text fields have room for so many letters" {
+    // Content width in Chromium at 2 device pixels per px: `cols` 8 and 20 of a text area, `size` 8 and 20 of an input.
+    let segoe = dom.FontMetrics { average: 0.458984, widest: 2.571777 }
+    let consolas = dom.FontMetrics { average: 0.549805, widest: 1.109375 }
+    let georgia = dom.FontMetrics { average: 0.504883, widest: 1.339844 }
+    for (font, size, widths) in [(segoe, 12.0f32, [44.5f32, 110.5, 70.0, 136.0]), (segoe, 14.0, [52.0, 130.0, 81.5, 159.5]), (consolas, 16.0, [72.0, 180.0, 81.0, 189.0]), (georgia, 13.0, [53.0, 131.5, 63.5, 142.5])] {
+        for (k, letters) in [(0u64, 8u32), (1, 20), (2, 8), (3, 20)] { assert room_for_letters(font, size, 2.0, letters, k > 1) == widths[k] }
+    }
+}
+
+test "a field that follows its text grows with it" {
+    provide { dom.Text.Ahem } {
+        // 2 holds the input 3 and the text area 4.
+        let d = page(200.0, 200.0, "
+display:block;font-size:10px
+  display:inline-block;font-size:10px;field-sizing:content
+  display:inline-block;font-size:10px;field-sizing:content;overflow-x:auto;overflow-y:auto
+")
+        d.nodes[3].role = .Input
+        d.nodes[4].role = .TextArea
+        d.nodes[4].attrs.push(dom.Attr { name: "placeholder", value: "aaaa bbbb" })
+        add_placeholder(mut d, 4)
+        let l = Layout.new()
+        l.run(mut d)
+        assert d.boxes[3].w == 1.0 && d.boxes[3].h == 10.0
+        assert d.boxes[4].w == 90.0 && d.boxes[4].h == 10.0
+
+        for (n, text) in [(3u32, "abc"), (4, "a\nbb")] {
+            d.nodes[n.to_u64()].text = text.clone()
+            d.mark(n, dom.DIRTY_LAYOUT)
+        }
+        l.run(mut d)
+        assert d.boxes[3].w == 30.0 && d.boxes[3].h == 10.0
+        assert d.boxes[4].w == 20.0 && d.boxes[4].h == 20.0
+    }
+}
+
+test "a soft hyphen is only seen at the end of a line" {
+    provide { dom.Text.Ahem } {
+        // 2 is the block, 3 its text.
+        let d = laid_out(50.0, 100.0, "
+display:block;font-size:10px
+  \"aaaa\u{AD}bb cc\"
+")
+        let lines = d.lines[2]
+        assert lines.count == 2
+        assert lines.pieces[0].w == 40.0 && lines.pieces[1].w == 10.0
+        assert lines.text[lines.pieces[1].text_from.to_u64()..lines.pieces[1].text_to.to_u64()] == "\u{2010}"
+        // Where both parts fit, nothing takes its place.
+        d.width = 200.0
+        d.mark(dom.ROOT, dom.DIRTY_LAYOUT)
+        let l = Layout.new()
+        l.run(mut d)
+        assert d.lines[2].count == 1 && d.lines[2].pieces[0].w == 90.0
+    }
+}
+
+test "scrollbars are as thick as the style says" {
+    provide { dom.Text.Ahem } {
+        // 3 is wider and higher than what scrolls it.
+        let d = page(200.0, 200.0, "
+display:block;width:100px;height:50px;overflow-x:auto;overflow-y:auto;--bar-w:15px;--bar-h:6px
+  display:block;width:120px;height:80px
+")
+        let l = Layout.new()
+        l.run(mut d)
+        assert d.boxes[2].bar_w == 15.0 && d.boxes[2].bar_h == 6.0
+        assert d.boxes[2].scroll_w == 120.0 && d.boxes[2].scroll_h == 80.0
+
+        // A change takes effect when `css` marks the element, like that of any other property.
+        d.styles[2].scrollbar_w = 0.0
+        d.styles[2].scrollbar_h = 12.0
+        d.mark(2, dom.DIRTY_LAYOUT)
+        l.run(mut d)
+        assert d.boxes[2].bar_w == 0.0 && d.boxes[2].bar_h == 12.0
+        // It can still be scrolled.
+        assert d.boxes[2].scroll_h == 80.0
+        assert d.nodes[2].dirty & dom.DIRTY_PAINT != 0
+    }
+}
+
+test "the width of a scrollbar decides whether text wraps" {
+    provide { dom.Text.Ahem } {
+        // 102 px hold "aaaa bbbb" next to a bar of 10 px, but not next to one of 15 px.
+        let d = page(200.0, 200.0, "
+display:block;width:102px;height:15px;overflow-x:auto;overflow-y:auto;font-size:10px
+  \"aaaa bbbb cccc dddd\"
+")
+        let l = Layout.new()
+        l.run(mut d)
+        assert d.boxes[2].bar_w == 10.0 && d.lines[2].count == 2
+        d.styles[2].scrollbar_w = 15.0
+        d.mark(2, dom.DIRTY_LAYOUT)
+        l.run(mut d)
+        assert d.boxes[2].bar_w == 15.0 && d.lines[2].count == 4 && d.boxes[2].scroll_h == 40.0
+    }
+}
+
+/// A closed select in a line: 2 is the block, 3 the select, 4 a mark on the baseline. 5 to 8 are the labels and their texts.
+fn page_with_select(scale: f32, css: str) -> dom.Doc {
+    let edge = if scale == 1.5 { "0.666667px" } else { "1px" }
+    let d = page(800.0, 600.0, "
+display:block;font-size:16px
+  display:inline-block;box-sizing:border-box;border-top-width:${edge};border-right-width:${edge};border-bottom-width:${edge};border-left-width:${edge};${css}
+  display:inline-block;width:0px;height:0px
+")
+    d.scale = scale
+    d.nodes[3].role = .Button
+    d.nodes[3].tag = "select"
+    d.nodes[3].attrs.push(dom.Attr { name: "labels", value: "Four\nTwo of\nLongest one" })
+    d.nodes[3].attrs.push(dom.Attr { name: "chosen", value: "0" })
+    add_labels(mut d, 3)
+    d
+}
+
+/// Whether the select comes to this size, with its baseline so far below its top.
+fn select_comes_to(scale: f32, css: str, w: f32, h: f32, baseline: f32) -> bool needs { dom.Text } {
+    let d = page_with_select(scale, css)
+    let l = Layout.new()
+    l.run(mut d)
+    let b = d.boxes[3]
+    same_rect([b.w, b.h, d.boxes[4].y - b.y], [w, h, baseline])
+}
+
+test "a closed select has room for its widest label" {
+    provide { dom.Text.Ahem } {
+        assert select_comes_to(1.0, "font-size:16px;appearance:auto", 198.0, 20.0, 15.0)
+        assert select_comes_to(1.0, "font-size:16px;appearance:auto;height:50px", 198.0, 50.0, 30.0)
+        // What doesn't fit starts at the top.
+        assert select_comes_to(1.0, "font-size:16px;appearance:auto;height:10px", 198.0, 10.0, 15.0)
+        assert select_comes_to(1.0, "font-size:16px;line-height:24px;appearance:none;padding-top:6px;padding-right:12px;padding-bottom:6px;padding-left:12px", 202.0, 38.0, 24.0)
+        // Its room and its width are whole device pixels.
+        assert select_comes_to(1.5, "font-size:16px;appearance:auto", 197.3333, 18.6667, 14.0)
+        assert select_comes_to(1.5, "font-size:16px;appearance:auto;height:50px", 197.3333, 50.0, 29.6667)
+        assert select_comes_to(2.0, "font-size:13.3px;appearance:auto", 168.5, 17.0, 12.5)
+        assert select_comes_to(2.0, "font-size:13.3px;appearance:auto;field-sizing:content", 75.2031, 17.0, 12.5)
+    }
+}
+
+test "a select with field-sizing: content follows the chosen label" {
+    provide { dom.Text.Ahem } {
+        let d = page_with_select(1.0, "font-size:16px;appearance:auto;field-sizing:content")
+        let l = Layout.new()
+        l.run(mut d)
+        assert d.boxes[3].w == 86.0
+        assert d.boxes[3].padding == dom.Edges { top: 1.0, right: 16.0, bottom: 1.0, left: 4.0 }
+        d.nodes[8].text = "Two of"
+        d.mark(8, dom.DIRTY_LAYOUT)
+        l.run(mut d)
+        assert d.boxes[3].w == 118.0
+    }
+}

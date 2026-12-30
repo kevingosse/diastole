@@ -1,0 +1,133 @@
+/// Questions about places that don't need a finished frame.
+namespace paint
+
+/// From CSS px in the corner of a border box to CSS px in the window, with every transform and scroll position between.
+/// Sticky boxes count as if they weren't stuck.
+pub fn box_in_window(d: dom.Doc, n: u32) -> Tilt { Tilt.of(matrix_in_window(d, n)) }
+
+fn matrix_in_window(d: dom.Doc, n: u32) -> Mat4 {
+    let m = Mat4 {}
+    let at = n
+    while at != dom.NONE && at != dom.ROOT {
+        let box = box_of(d, at)
+        let s = style_of(d, at)
+        if enters_space(d, at) { m = own_space(s, box.w, box.h, 1.0).mul(m) } else if has_transform(s) { m = Mat4.lift(own_transform(s, box.w, box.h, 1.0)).mul(m) }
+        let up = box.holder
+        let scrolled = if up == dom.NONE { dom.Point {} } else { dom.Point { x: node_of(d, up).scroll_x, y: node_of(d, up).scroll_y } }
+        m = Mat4.shift(box.x - scrolled.x, box.y - scrolled.y, 0.0).mul(m)
+        if perspective_of(d, up, at, 0.0, 0.0, 1.0) is .Some(v) { m = v.mul(m) }
+        if up != dom.NONE && !keeps_space(style_of(d, up)) { m = m.flat() }
+        at = up
+    }
+    m
+}
+
+/// The point of a border box, in CSS px from its corner, that appears at a point of the window. None behind the viewer.
+pub fn point_in_box(d: dom.Doc, n: u32, x: f32, y: f32) -> Option<dom.Point> { box_in_window(d, n).back()?.at(dom.Point { x, y }) }
+
+/// The upright rectangle around an element in the window: getBoundingClientRect.
+pub fn rect_in_window(d: dom.Doc, n: u32) -> dom.Rect needs { dom.Text } {
+    let r = dom.Rect { w: box_of(d, n).w, h: box_of(d, n).h }
+    let m = Tilt {}
+    if node_of(d, n).role is .SvgChild {
+        let (svg, v) = view_of(d, n)
+        if svg == dom.NONE { return dom.Rect {} }
+        r = outline_box(d, n, v, false)
+        m = Tilt.of(matrix_in_window(d, svg).mul(Mat4.lift(v.m)))
+    } else { m = box_in_window(d, n) }
+    let b = m.around_all(Bounds { x0: r.x, y0: r.y, x1: r.x + r.w, y1: r.y + r.h })
+    dom.Rect { x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0 }
+}
+
+/// The picture a shape belongs to, and the coordinates that the shape is given in.
+fn view_of(d: dom.Doc, n: u32) -> (u32, View) needs { dom.Text } {
+    let path: Vec<u32> = []
+    let at = n
+    while at != dom.NONE && node_of(d, at).role is .SvgChild {
+        path.push(at)
+        at = node_of(d, at).parent
+    }
+    if at == dom.NONE { return (dom.NONE, View {}) }
+    let b = box_of(d, at)
+    let left = b.border.left + b.padding.left
+    let top = b.border.top + b.padding.top
+    let v = fit(node_of(d, at), left, top, b.w - left - b.border.right - b.padding.right, b.h - top - b.border.bottom - b.padding.bottom, View {})
+    for i in 0..path.len() {
+        let c = path[path.len() - 1 - i]
+        v = View { m: v.m.mul(shape_transform(d, c, v)), ..v }
+        if c != n { v = inside_of(d, c, v) }
+    }
+    (at, v)
+}
+
+/// getTotalLength
+pub fn shape_length(d: dom.Doc, n: u32) -> f32 needs { dom.Text } {
+    if !(node_of(d, n).role is .SvgChild) { return 0.0 }
+    let (_, v) = view_of(d, n)
+    outline_path(d, n, v).length()
+}
+
+/// measureText: advance, and how far the ink reaches above and below the baseline.
+pub fn text_extent(font: CanvasFont, text: str) -> (f32, f32, f32) needs { Atlas, dom.Text } {
+    let glyphs: Vec<dom.Glyph> = []
+    let width = shape_canvas_text(font, text, mut glyphs)
+    let up: f32 = 0.0
+    let down: f32 = 0.0
+    let any = false
+    for g in glyphs {
+        let one = vector.Path.new()
+        Atlas.outline(g.font, g.id, mut one)
+        let r = one.bounds()
+        if r.w <= 0.0 && r.h <= 0.0 { continue }
+        up = if any { most(up, -r.y) } else { -r.y }
+        down = if any { most(down, r.y + r.h) } else { r.y + r.h }
+        any = true
+    }
+    (width, up * font.size, down * font.size)
+}
+
+/// Counts things a user could see: text, pictures, painted boxes. 0 means a blank window. Stops at `enough`. The same
+/// rules as countMarks in kit/web/view.js.
+pub fn count_marks(d: dom.Doc, enough: u32) -> u32 needs { dom.Text } {
+    let count: u32 = 0
+    let n = node_of(d, dom.ROOT).first
+    while n != dom.NONE && count < enough {
+        let inside = false
+        if node_of(d, n).kind is .Element {
+            let s = style_of(d, n)
+            let tag = node_of(d, n).tag
+            inside = !(s.display is .None) && s.opacity > 0.0
+            if inside && s.text.visible {
+                let r = rect_in_window(d, n)
+                if r.w >= 1.0 && r.h >= 1.0 && r.x + r.w > 0.0 && r.y + r.h > 0.0 && r.x < d.width && r.y < d.height {
+                    if tag == "svg" || tag == "canvas" || tag == "img" || tag == "input" || tag == "textarea" || paints_box(d, n) { count += 1 }
+                    if has_own_text(d, n) { count += 1 }
+                }
+            }
+            // A picture counts as one thing.
+            if tag == "svg" { inside = false }
+        }
+        n = next_in_order(d, n, inside)
+    }
+    count
+}
+
+fn has_own_text(d: dom.Doc, n: u32) -> bool {
+    let c = node_of(d, n).first
+    while c != dom.NONE {
+        if node_of(d, c).kind is .Text && node_of(d, c).text.trim().len() != 0 { return true }
+        c = node_of(d, c).next
+    }
+    false
+}
+
+/// The node after `n` in the document, or after everything inside of it. NONE at the end.
+fn next_in_order(d: dom.Doc, n: u32, inside: bool) -> u32 {
+    if inside && node_of(d, n).first != dom.NONE { return node_of(d, n).first }
+    let at = n
+    while at != dom.ROOT && at != dom.NONE {
+        if node_of(d, at).next != dom.NONE { return node_of(d, at).next }
+        at = node_of(d, at).parent
+    }
+    dom.NONE
+}

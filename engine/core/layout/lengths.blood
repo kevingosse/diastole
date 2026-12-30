@@ -1,0 +1,84 @@
+namespace layout
+
+/// Whether the value changes with the size it refers to. `0%` counts: `css` writes it as a tiny percentage.
+fn relative(s: dom.Style, l: dom.Len) -> bool {
+    if l.expr == 0 { l.pct != 0.0 } else { relative_expr(s.exprs, l.expr) }
+}
+
+fn relative_expr(exprs: [dom.Expr], at: u32) -> bool {
+    match exprs[at.to_u64() - 1] {
+        .Leaf(l) => l.pct != 0.0
+        .Add(a, b) => relative_expr(exprs, a) || relative_expr(exprs, b)
+        .Scale(a, _) => relative_expr(exprs, a)
+        .Min(a, b) => relative_expr(exprs, a) || relative_expr(exprs, b)
+        .Max(a, b) => relative_expr(exprs, a) || relative_expr(exprs, b)
+    }
+}
+
+/// A length in px, cut to what layout can handle. An unknown base counts as 0.
+fn px(s: dom.Style, l: dom.Len, base: f32) -> f32 {
+    let v = if l.expr == 0 && l.pct == 0.0 { l.px } else { s.resolve(l, if known(base) { base } else { 0.0 }) }
+    snap(within_limits(v))
+}
+
+/// Written so that NaN becomes 0.
+fn within_limits(v: f32) -> f32 { if v >= 0.0 { min(v, LIMIT) } else if v < 0.0 { max(v, -LIMIT) } else { 0.0 } }
+
+/// Like `px`, but UNKNOWN when a percentage has nothing to refer to.
+fn px_known(s: dom.Style, l: dom.Len, base: f32) -> f32 {
+    if !known(base) && relative(s, l) { UNKNOWN } else { px(s, l, base) }
+}
+
+/// A `width` or `height` value as a border box length. `edges` is border plus padding on that axis.
+/// UNKNOWN for keywords and for percentages of something unknown.
+fn border_box(s: dom.Style, size: dom.Size, base: f32, edges: f32) -> f32 {
+    match size {
+        .Fixed(l) => {
+            let v = px_known(s, l, base)
+            if !known(v) { UNKNOWN } else if s.border_box { max(v, edges) } else { max(v, 0.0) + edges }
+        }
+        .Auto | .None | .MinContent | .MaxContent | .FitContent | .Stretch => UNKNOWN
+    }
+}
+
+/// `min-width` or `min-height`: percentages of something unknown count as 0, the rest of the sum stays.
+fn least_box(s: dom.Style, size: dom.Size, base: f32, edges: f32) -> f32 { max(border_box(s, size, if known(base) { base } else { 0.0 }, edges), edges) }
+
+fn is_auto(size: dom.Size) -> bool { size is .Auto }
+/// The keywords that ask for the size of the content.
+fn is_content(size: dom.Size) -> bool { size is .MinContent | .MaxContent | .FitContent }
+
+/// A margin in px; `auto` counts as 0.
+fn margin(s: dom.Style, size: dom.Size, base: f32) -> f32 {
+    match size {
+        .Fixed(l) => px(s, l, base)
+        .Auto | .None | .MinContent | .MaxContent | .FitContent | .Stretch => 0.0
+    }
+}
+
+/// All four margins; percentages refer to the width of the containing block, on every side.
+fn margins(s: dom.Style, base_w: f32) -> dom.Edges {
+    dom.Edges {
+        top: margin(s, s.margin_top, base_w), right: margin(s, s.margin_right, base_w)
+        bottom: margin(s, s.margin_bottom, base_w), left: margin(s, s.margin_left, base_w)
+    }
+}
+
+fn paddings(s: dom.Style, base_w: f32) -> dom.Edges {
+    dom.Edges {
+        top: max(px(s, s.padding_top, base_w), 0.0), right: max(px(s, s.padding_right, base_w), 0.0)
+        bottom: max(px(s, s.padding_bottom, base_w), 0.0), left: max(px(s, s.padding_left, base_w), 0.0)
+    }
+}
+
+fn border_width(b: dom.Border) -> f32 {
+    if b.style is .None || !(b.width > 0.0) { 0.0 } else { snap(min(b.width, LIMIT)) }
+}
+
+fn borders(s: dom.Style) -> dom.Edges {
+    dom.Edges { top: border_width(s.border_top), right: border_width(s.border_right), bottom: border_width(s.border_bottom), left: border_width(s.border_left) }
+}
+
+@inline fn plus(a: dom.Edges, b: dom.Edges) -> dom.Edges {
+    dom.Edges { top: a.top + b.top, right: a.right + b.right, bottom: a.bottom + b.bottom, left: a.left + b.left }
+}

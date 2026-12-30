@@ -1,0 +1,282 @@
+namespace layout
+
+// Compares with Chromium. A fixture holds trees of computed styles and where Chromium put every box and line of them.
+// `reference/make.js` writes them; the text is in the Ahem font, whose characters are squares.
+
+struct Expected {
+    kind: str = "", box: Vec<f32> = [], lines: Vec<f32> = [], scroll: Vec<f32> = []
+}
+struct Case { name: str = "", doc: dom.Doc = dom.Doc {}, expected: Vec<Expected> = [] }
+
+fn numbers(c: std.json.Cursor, key: str) -> Vec<f32> fails { std.json.Bad } {
+    let out: Vec<f32> = []
+    if c.opt_field(key)? is .Some(list) {
+        let at = list
+        while at.next_elem()? is .Some(v) { out.push(v.as_f64()?.to_f32()) }
+    }
+    out
+}
+
+fn read_fixture(file: str) -> Vec<Case> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let data = std.sys.Fs.read_regular_bounded(file, 1 << 28)?
+    let top = std.json.Cursor.new(data)
+    let styles: Vec<dom.Style> = [read_style("")]
+    let css = top.field("css")?
+    while css.next_elem()? is .Some(text) { styles.push(read_style(text.as_str()?)) }
+    let out: Vec<Case> = []
+    let cases = top.field("cases")?
+    while cases.next_elem()? is .Some(c) {
+        let doc = dom.Doc.new(c.f64_or("w", 0.0)?.to_f32(), c.f64_or("h", 0.0)?.to_f32(), c.f64_or("scale", 1.0)?.to_f32())
+        doc.styles[1] = read_style("display:block")
+        let expected: Vec<Expected> = [Expected {}, Expected {}]
+        let nodes = c.field("nodes")?
+        while nodes.next_elem()? is .Some(n) {
+            let tag = n.str_or("tag", "div")?
+            let node = dom.Node { kind: if tag == "#text" { .Text } else { .Element }, tag: tag.clone(), text: n.str_or("text", "")? }
+            node.role = if tag == "br" { .Break } else if tag is "button" | "select" { .Button } else if tag == "input" { .Input } else if tag == "textarea" { .TextArea } else if tag == "canvas" { .Canvas } else if tag == "svg" { .Svg } else { .Plain }
+            let natural = numbers(n, "nat")?
+            if natural.len() == 2 { node.natural_w = natural[0]; node.natural_h = natural[1]; node.role = .Image }
+            if n.opt_field("attrs")? is .Some(attrs) {
+                let at = attrs
+                while at.next_elem()? is .Some(a) {
+                    let text = a.as_str()?
+                    let cut: u64 = 0
+                    while cut < text.len() && std.text.byte(text, cut) != 61 { cut += 1 }
+                    node.attrs.push(dom.Attr { name: text[0..cut].clone(), value: text[std.num.min(cut + 1, text.len())..text.len()].clone() })
+                }
+            }
+            if node.role is .Svg { node.natural_w = size_attribute(node, "width"); node.natural_h = size_attribute(node, "height") }
+            let id = doc.add(move node)
+            doc.styles[id.to_u64()] = styles[n.u64_or("css", 0)?].clone()
+            doc.insert((n.u64_or("up", 0)? + 1).to_u32(), id, dom.NONE)
+            expected.push(Expected { kind: tag, box: numbers(n, "box")?, lines: numbers(n, "lines")?, scroll: numbers(n, "scroll")? })
+        }
+        // Behind all others, so that nodes keep the numbers they have in the fixture.
+        for id in 2..expected.len() { add_slider_parts(mut doc, id.to_u32()); add_placeholder(mut doc, id.to_u32()); add_labels(mut doc, id.to_u32()) }
+        out.push(Case { name: c.str_or("name", "")?, doc, expected })
+    }
+    out
+}
+
+/// Like in the engine: px, or 0.
+fn size_attribute(node: dom.Node, name: str) -> f32 {
+    let text = node.attr(name) ?? return 0.0
+    if std.text.contains(text, "%") { 0.0 } else { max(number_in(text), 0.0) }
+}
+
+/// `data-track` and `data-thumb` hold the CSS of a slider's parts.
+fn add_slider_parts(mut d: dom.Doc, input: u32) {
+    for (from, tag) in [("data-track", "slider-track"), ("data-thumb", "slider-thumb")] {
+        let css = d.nodes[input.to_u64()].attr(from) ?? ""
+        if css == "" { continue }
+        let style = read_style("display:block;box-sizing:border-box;appearance:auto;${css}")
+        let part = d.add_part(input, tag)
+        d.styles[part.to_u64()] = move style
+    }
+}
+
+/// What the engine's script puts into a <select>: all labels, for the width, and the chosen one.
+fn add_labels(mut d: dom.Doc, select: u32) {
+    if !is_select(d, select) { return }
+    let labels = (d.nodes[select.to_u64()].attr("labels") ?? "").to_owned()
+    let wanted = d.nodes[select.to_u64()].attr("chosen") ?? "0"
+    let chosen = ""
+    let k: u64 = 0
+    for label in std.text.split(labels, "\n") { if "${k}" == wanted { chosen = label.clone() }; k += 1 }
+    for (tag, text) in [("dia-widths", labels), ("dia-label", chosen)] {
+        let style = dom.Style { display: .Block, overflow_x: .Hidden, overflow_y: .Hidden, text: d.styles[select.to_u64()].text.clone(), ellipsis: d.styles[select.to_u64()].ellipsis }
+        style.text.white_space = .Pre
+        if tag == "dia-widths" { style.height = .Fixed(dom.Len {}) }
+        let block = d.add(dom.Node { kind: .Element, tag: tag.clone() })
+        d.styles[block.to_u64()] = move style
+        d.insert(select, block, dom.NONE)
+        let inside = d.add(dom.Node { kind: .Text, text: text.clone() })
+        d.styles[inside.to_u64()] = dom.Style { text: d.styles[block.to_u64()].text.clone() }
+        d.insert(block, inside, dom.NONE)
+    }
+}
+
+/// The ::placeholder with the style that the browser gives it.
+fn add_placeholder(mut d: dom.Doc, field: u32) {
+    let text = d.nodes[field.to_u64()].attr("placeholder") ?? ""
+    if text == "" { return }
+    let style = dom.Style { display: .Block, text: d.styles[field.to_u64()].text.clone() }
+    if d.nodes[field.to_u64()].role is .Input {
+        style.text.white_space = .Pre
+        style.overflow_x = .Hidden
+        style.overflow_y = .Hidden
+    }
+    let id = d.add(dom.Node { kind: .Pseudo, tag: "placeholder", text: text.to_owned() })
+    d.styles[id.to_u64()] = move style
+    d.insert(field, id, dom.NONE)
+}
+
+/// Top left corner of a box in the window.
+fn corner(d: dom.Doc, n: u32) -> dom.Point {
+    let p = dom.Point {}
+    let at = n
+    let steps: u32 = 0
+    while at != dom.NONE && steps < 10000 {
+        p.x += d.boxes[at.to_u64()].x
+        p.y += d.boxes[at.to_u64()].y
+        at = d.boxes[at.to_u64()].holder
+        steps += 1
+    }
+    p
+}
+
+/// The pieces of each node as rectangles in the window: x, y, w, h, one after the other.
+fn piece_rects(d: dom.Doc) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = []
+    for _ in 0..d.nodes.len() { out.push([]) }
+    for i in 0..d.lines.len() {
+        if d.lines[i].pieces.len() == 0 { continue }
+        let o = corner(d, i.to_u32())
+        for p in d.lines[i].pieces {
+            // An ellipsis belongs to the block.
+            if p.node.to_u64() == i && !(d.nodes[i].role is .Input | .TextArea) { continue }
+            for v in [o.x + p.x, o.y + p.y, p.w, p.h] { out[p.node.to_u64()].push(v) }
+        }
+    }
+    out
+}
+
+fn near(a: f32, b: f32) -> bool { a - b < 0.1 && b - a < 0.1 }
+
+/// Without empty rectangles, and with neighbours in one line joined: Chromium reports hanging spaces separately.
+fn joined(rects: Vec<f32>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let k: u64 = 0
+    while k + 3 < rects.len() {
+        let n = out.len()
+        if near(rects[k + 2], 0.0) || near(rects[k + 3], 0.0) { k += 4; continue }
+        if n > 0 && near(out[n - 3], rects[k + 1]) && near(out[n - 1], rects[k + 3]) && near(out[n - 4] + out[n - 2], rects[k]) { out[n - 2] += rects[k + 2] }
+        else { for v in rects[k..k + 4] { out.push(v) } }
+        k += 4
+    }
+    out
+}
+
+fn has_block(d: dom.Doc, n: u32) -> bool {
+    let c = d.nodes[n.to_u64()].first
+    while c != dom.NONE {
+        let s = d.styles[c.to_u64()]
+        if d.nodes[c.to_u64()].kind is .Element && !(s.position is .Absolute | .Fixed) && s.display is .Block | .Flex | .Grid | .FlowRoot { return true }
+        if s.display is .Inline && has_block(d, c) { return true }
+        c = d.nodes[c.to_u64()].next
+    }
+    false
+}
+
+/// Whether an ellipsis or a line clamp may have cut something of it away.
+fn cuts_text(d: dom.Doc, n: u32) -> bool {
+    let at = d.nodes[n.to_u64()].parent
+    while at != dom.NONE {
+        if d.styles[at.to_u64()].ellipsis || d.styles[at.to_u64()].line_clamp > 0 { return true }
+        at = d.nodes[at.to_u64()].parent
+    }
+    false
+}
+
+/// For each rectangle of `some` the first one of `all` that begins there and is as long.
+fn only_like(all: Vec<f32>, some: Vec<f32>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let j: u64 = 0
+    while j + 3 < some.len() {
+        let k: u64 = 0
+        while k + 3 < all.len() {
+            if near(all[k], some[j]) && near(all[k + 1], some[j + 1]) && near(all[k + 2], some[j + 2]) { for v in all[k..k + 4] { out.push(v) }; break }
+            k += 4
+        }
+        j += 4
+    }
+    out
+}
+
+/// `most`: how many problems of one case to report.
+struct Score { most: u64 = 3, cases: u64 = 0, right_cases: u64 = 0, boxes: u64 = 0, right_boxes: u64 = 0, lines: u64 = 0, right_lines: u64 = 0, report: str = "" }
+
+fn say(v: [f32]) -> str {
+    let out = ""
+    for x in v { if out.len() > 0 { out.push(" ") }; std.text.push_f64_trimmed(mut out, x.to_f64(), 3) }
+    out
+}
+
+/// Compares one laid out case with what Chromium did.
+fn compare_case(c: Case, mut score: Score) {
+    let rects = piece_rects(c.doc)
+    let wrong: u64 = 0
+    for i in 2..c.expected.len() {
+        let e = c.expected[i]
+        if e.kind == "br" || e.kind == "wbr" { continue }
+        let problem = ""
+        // Where an inline element without any height is, nobody can see.
+        let nowhere = e.kind == "div" && e.lines.len() > 0 && e.box[3] == 0.0
+        if e.box.len() == 4 && !nowhere {
+            let b = c.doc.boxes[i]
+            let o = corner(c.doc, i.to_u32())
+            let ours = [o.x, o.y, b.w, b.h]
+            score.boxes += 1
+            // Chromium also reports what an ellipsis or a line clamp has removed.
+            let cut = cuts_text(c.doc, i.to_u32())
+            let narrower = cut && e.lines.len() > 0 && ours[2] < e.box[2]
+            if (b.shown || cut) && near(ours[0], e.box[0]) && near(ours[1], e.box[1]) && (narrower || near(ours[2], e.box[2]) && near(ours[3], e.box[3])) { score.right_boxes += 1 }
+            else { problem = "box ${say(ours)} instead of ${say(e.box)}" }
+            if problem == "" && e.scroll.len() == 4 && c.doc.nodes[i].role is .Plain && (scrolls(c.doc.styles[i].overflow_x) || scrolls(c.doc.styles[i].overflow_y)) {
+                // Chromium reports whole numbers here.
+                let s = [b.scroll_w, b.scroll_h, b.w - b.border.left - b.border.right - b.bar_w, b.h - b.border.top - b.border.bottom - b.bar_h]
+                for k in 0..4u64 { if (s[k] - e.scroll[k]).abs() > 0.6 && problem == "" { problem = "scroll ${say(s)} instead of ${say(e.scroll)}" } }
+            }
+        }
+        else if !nowhere && c.doc.boxes[i].shown { problem = "shown" }
+        // For most inline elements Chromium lists what's in them instead of the pieces they are painted with.
+        if e.lines.len() > 0 && !(e.kind is "button" | "select") && !(e.kind != "#text" && !(e.lines.len() == 4 && !has_block(c.doc, i.to_u32()) && has_own_box(c.doc.styles[i]))) {
+            let theirs = joined(e.lines)
+            let ours = joined(rects[i])
+            if cuts_text(c.doc, i.to_u32()) { theirs = only_like(theirs, ours) }
+            score.lines += theirs.len() / 4
+            let same: u64 = 0
+            for k in 0..std.num.min(theirs.len(), ours.len()) / 4 {
+                let ok = true
+                for j in 0..4u64 { if !near(theirs[k * 4 + j], ours[k * 4 + j]) { ok = false } }
+                if ok { same += 1 }
+            }
+            score.right_lines += same
+            if problem == "" && (same < theirs.len() / 4 || ours.len() != theirs.len()) { problem = "lines ${say(ours)} instead of ${say(theirs)}" }
+        }
+        if problem != "" {
+            wrong += 1
+            if wrong <= score.most {
+                if wrong == 1 { score.report.push("\n${c.name}\n") }
+                score.report.push("  ${i} ${e.kind}: ${problem}\n")
+            }
+        }
+    }
+    score.cases += 1
+    if wrong == 0 { score.right_cases += 1 }
+}
+
+fn compare_file(file: str, only: str) -> Score needs { std.sys.Fs, std.sys.Env, dom.Text } fails { std.sys.IoError, std.json.Bad } {
+    let score = Score { most: if std.sys.Env.var_non_empty("MOST") is .Some(_) { 1000 } else { 3 } }
+    let cases = read_fixture(file)?
+    for k in 0..cases.len() {
+        if only != "" && !std.text.contains(cases[k].name, only) { continue }
+        let l = Layout.new()
+        l.run(mut cases[k].doc)
+        compare_case(cases[k], mut score)
+    }
+    score
+}
+
+/// Prints how much of a fixture we get right. FIXTURE names the file, CASE a part of the names of the cases to look at.
+test "fixture" {
+    provide { std.sys.Host, dom.Text.Ahem } {
+        let only = std.sys.Env.var_non_empty("CASE") ?? ""
+        for name in std.text.split(std.sys.Env.var_non_empty("FIXTURE") ?? "cases", ",") {
+            let file = if std.text.contains(name, "/") { name } else { "layout/fixtures/${name}.json" }
+            let s = compare_file(file, only)?
+            std.sys.Stdio.eprintln("${name}: ${s.right_cases} of ${s.cases} cases, ${s.right_boxes} of ${s.boxes} boxes, ${s.right_lines} of ${s.lines} lines")
+            if std.sys.Env.var_non_empty("QUIET") is .None { std.sys.Stdio.eprintln(s.report) }
+        }
+    }
+}

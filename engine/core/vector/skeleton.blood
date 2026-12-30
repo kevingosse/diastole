@@ -1,0 +1,493 @@
+/// A subpath as a chain of short straight steps that still knows the exact directions and lengths of its curves.
+/// Strokes, dashes and measurements are made from it. All of this is in the path's own units.
+namespace vector
+
+@derive(Copy, Eq) priv enum Turn {
+    /// Inside of a curve. It leaves in the direction in which it arrives.
+    Smooth
+    /// Between two segments, where strokes have joins.
+    Corner
+    /// Where a curve turns round on the spot. Strokes are always round there.
+    Tip
+}
+
+@derive(Copy) priv struct Node {
+    priv x: f64 = 0.0, priv y: f64 = 0.0
+    /// Unit vectors: the directions of arriving and leaving.
+    priv in_x: f64 = 0.0, priv in_y: f64 = 0.0, priv out_x: f64 = 0.0, priv out_y: f64 = 0.0
+    /// The length of the way from the start of the subpath.
+    priv at: f64 = 0.0
+    priv turn: Turn = .Corner
+    /// For dashes: which of `Skeleton.curves` leads here. NONE for lines.
+    priv curve: u32 = NONE
+}
+
+priv struct Skeleton {
+    /// If it is closed, the way goes on from the last node to the first.
+    priv nodes: Vec<Node> = []
+    priv closed: bool = false
+    priv length: f64 = 0.0
+    /// It had segments, even if they had no length.
+    priv drawn: bool = false
+    /// For dashes: the curves, and what Chromium measures them with. See `Chord`.
+    priv curves: Vec<Measured> = []
+    priv chords: Vec<Chord> = []
+    /// Steps of curves so far, over all subpaths. See `MAX_STEPPING`.
+    priv stepped: u64 = 0
+}
+
+/// How fine the steps have to be.
+@derive(Copy) priv struct Detail {
+    /// How far a curve may bulge out over a step.
+    priv bulge: f64
+    /// The same has to hold for lines at this distance on both sides.
+    priv half: f64 = 0.0
+    /// Segments that don't get further than this count as points: their directions are only noise.
+    priv tiny: f64 = 0.0
+    /// What is outside of this box may be missing. Lengths are only right then if `chord` isn't 0.
+    priv visible: Option<Area> = .None
+    /// 0 for true lengths. Otherwise lengths are the ones of chords that may be that far from the curve.
+    priv chord: f64 = 0.0
+}
+
+@derive(Copy) priv struct Area { priv x0: f64, priv y0: f64, priv x1: f64, priv y1: f64 }
+
+/// After this many steps, every further curve is just one. Only hostile input gets this far.
+priv const MAX_STEPPING: u64 = 1_000_000
+
+@inline priv fn hypot64(x: f64, y: f64) -> f64 { (x * x + y * y).sqrt() }
+
+priv fn start_way(mut s: Skeleton, x: f32, y: f32) {
+    s.nodes.clear()
+    s.curves.clear()
+    s.chords.clear()
+    s.nodes.push(Node { x: x.to_f64(), y: y.to_f64() })
+    s.closed = false
+    s.drawn = false
+    s.length = 0.0
+}
+
+priv fn Skeleton.line(mut s: Skeleton, x: f64, y: f64, tiny: f64) {
+    let last = s.nodes.len() - 1
+    s.drawn = true
+    let dx = x - s.nodes[last].x
+    let dy = y - s.nodes[last].y
+    if dx.abs() <= tiny && dy.abs() <= tiny { return }
+    let length = hypot64(dx, dy)
+    let ux = dx / length
+    let uy = dy / length
+    s.nodes[last].out_x = ux
+    s.nodes[last].out_y = uy
+    s.length += length
+    s.nodes.push(Node { x, y, in_x: ux, in_y: uy, out_x: ux, out_y: uy, at: s.length })
+}
+
+/// Ends the subpath with a way back to its start.
+priv fn Skeleton.close(mut s: Skeleton, tiny: f64) {
+    let x = s.nodes[0].x
+    let y = s.nodes[0].y
+    s.line(x, y, tiny)
+    let last = s.nodes.len() - 1
+    if last == 0 { return }
+    s.closed = true
+    s.nodes[0].in_x = s.nodes[last].in_x
+    s.nodes[0].in_y = s.nodes[last].in_y
+    s.nodes[0].curve = s.nodes[last].curve
+    s.nodes.truncate(last)
+}
+
+/// A curve over t from 0 to 1.
+@derive(Copy) priv enum Curve {
+    /// a * t^3 + b * t^2 + c * t + d on each axis.
+    Cubic { ax: f64, bx: f64, cx: f64, dx: f64, ay: f64, by: f64, cy: f64, dy: f64 }
+    /// c + u * cos(start + t * sweep) + v * sin(..)
+    Arc { cx: f64, cy: f64, ux: f64, uy: f64, vx: f64, vy: f64, start: f64, sweep: f64 }
+}
+
+/// A place on a curve and its direction there, as a unit vector.
+@derive(Copy) priv struct Spot { priv x: f64, priv y: f64, priv ux: f64, priv uy: f64 }
+
+/// Where the curve stands still, it has no direction: then it's (0, 0).
+@inline priv fn Curve.at(c: Curve, t: f64) -> Spot {
+    match c {
+        .Cubic { ax, bx, cx, dx, ay, by, cy, dy } => {
+            let ux = (3.0 * ax * t + 2.0 * bx) * t + cx
+            let uy = (3.0 * ay * t + 2.0 * by) * t + cy
+            unit_spot(((ax * t + bx) * t + cx) * t + dx, ((ay * t + by) * t + cy) * t + dy, ux, uy)
+        }
+        .Arc { cx, cy, ux, uy, vx, vy, start, sweep } => {
+            let (sin, cos) = (start + t * sweep).sin_cos()
+            arc_spot(cx, cy, ux, uy, vx, vy, Turning { sin, cos, side: if sweep < 0.0 { -1.0 } else { 1.0 } })
+        }
+    }
+}
+
+/// An angle on an arc, as its sine and cosine, and the step to the next one. `side` is -1 when it turns backwards.
+@derive(Copy) priv struct Turning { priv sin: f64 = 0.0, priv cos: f64 = 1.0, priv step_sin: f64 = 0.0, priv step_cos: f64 = 1.0, priv side: f64 = 1.0 }
+
+/// The place `t` on an arc, to go on from there in steps of `share`.
+@inline priv fn Curve.turning(c: Curve, t: f64, share: f64) -> Turning {
+    let .Arc { start, sweep, .. } = c else { return Turning {} }
+    let (sin, cos) = (start + t * sweep).sin_cos()
+    let (step_sin, step_cos) = (sweep * share).sin_cos()
+    Turning { sin, cos, step_sin, step_cos, side: if sweep < 0.0 { -1.0 } else { 1.0 } }
+}
+
+@inline priv fn Turning.go_on(mut t: Turning) {
+    let sin = t.sin * t.step_cos + t.cos * t.step_sin
+    t.cos = t.cos * t.step_cos - t.sin * t.step_sin
+    t.sin = sin
+}
+
+@inline priv fn arc_spot(cx: f64, cy: f64, ux: f64, uy: f64, vx: f64, vy: f64, t: Turning) -> Spot {
+    unit_spot(cx + ux * t.cos + vx * t.sin, cy + uy * t.cos + vy * t.sin, (vx * t.cos - ux * t.sin) * t.side, (vy * t.cos - uy * t.sin) * t.side)
+}
+
+@inline priv fn unit_spot(x: f64, y: f64, dx: f64, dy: f64) -> Spot {
+    let length = hypot64(dx, dy)
+    if length == 0.0 { return Spot { x, y, ux: 0.0, uy: 0.0 } }
+    Spot { x, y, ux: dx / length, uy: dy / length }
+}
+
+priv fn Skeleton.quad(mut s: Skeleton, x1: f64, y1: f64, x2: f64, y2: f64, d: Detail) {
+    let x0 = s.nodes[s.nodes.len() - 1].x
+    let y0 = s.nodes[s.nodes.len() - 1].y
+    let bx = x0 - 2.0 * x1 + x2
+    let by = y0 - 2.0 * y1 + y2
+    let c = Curve.Cubic { ax: 0.0, bx, cx: 2.0 * (x1 - x0), dx: x0, ay: 0.0, by, cy: 2.0 * (y1 - y0), dy: y0 }
+    let area = Area { x0: x0.min(x1).min(x2), y0: y0.min(y1).min(y2), x1: x0.max(x1).max(x2), y1: y0.max(y1).max(y2) }
+    let bend = 2.0 * hypot64(bx, by)
+    s.curve(c, bend, area, towards(x0, y0, [x1, x2, x2], [y1, y2, y2], d.tiny), towards(x2, y2, [x1, x0, x0], [y1, y0, y0], d.tiny).back(), x2, y2, d)
+}
+
+priv fn Skeleton.cubic(mut s: Skeleton, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64, d: Detail) {
+    let x0 = s.nodes[s.nodes.len() - 1].x
+    let y0 = s.nodes[s.nodes.len() - 1].y
+    let ux = x0 - 2.0 * x1 + x2
+    let uy = y0 - 2.0 * y1 + y2
+    let vx = x1 - 2.0 * x2 + x3
+    let vy = y1 - 2.0 * y2 + y3
+    let c = Curve.Cubic { ax: vx - ux, bx: 3.0 * ux, cx: 3.0 * (x1 - x0), dx: x0, ay: vy - uy, by: 3.0 * uy, cy: 3.0 * (y1 - y0), dy: y0 }
+    let area = Area {
+        x0: x0.min(x1).min(x2.min(x3)), y0: y0.min(y1).min(y2.min(y3))
+        x1: x0.max(x1).max(x2.max(x3)), y1: y0.max(y1).max(y2.max(y3))
+    }
+    let bend = 6.0 * hypot64(ux, uy).max(hypot64(vx, vy))
+    s.curve(c, bend, area, towards(x0, y0, [x1, x2, x3], [y1, y2, y3], d.tiny), towards(x3, y3, [x2, x1, x0], [y2, y1, y0], d.tiny).back(), x3, y3, d)
+}
+
+/// The direction from a point to the first of three others that is somewhere else.
+priv fn towards(x: f64, y: f64, xs: [f64; 3], ys: [f64; 3], tiny: f64) -> Spot {
+    for k in 0..3u64 {
+        if (xs[k] - x).abs() > tiny || (ys[k] - y).abs() > tiny { return unit_spot(x, y, xs[k] - x, ys[k] - y) }
+    }
+    Spot { x, y, ux: 0.0, uy: 0.0 }
+}
+
+priv fn Spot.back(s: Spot) -> Spot { Spot { x: s.x, y: s.y, ux: -s.ux, uy: -s.uy } }
+
+/// Adds a curve that lies in `area` and has second derivatives up to `bend`.
+priv fn Skeleton.curve(mut s: Skeleton, c: Curve, bend: f64, area: Area, start: Spot, end: Spot, x: f64, y: f64, detail: Detail) {
+    s.drawn = true
+    // Without a direction there is no length either.
+    if start.ux == 0.0 && start.uy == 0.0 { return }
+    let first = s.nodes.len()
+    let before = s.length
+    let d = detail
+    let hidden = s.stepped > MAX_STEPPING
+    if detail.visible is .Some(v) {
+        hidden = hidden || area.x1 < v.x0 || area.x0 > v.x1 || area.y1 < v.y0 || area.y0 > v.y1
+        if area.x0 >= v.x0 && area.x1 <= v.x1 && area.y0 >= v.y0 && area.y1 <= v.y1 { d.visible = .None }
+    }
+    if hidden {
+        s.skip(1.0, Spot { x, y, ux: end.ux, uy: end.uy }, d)
+    } else {
+        // So many equal steps stay close enough to the curve.
+        let n = (bend / (8.0 * d.bulge)).sqrt().min(if d.visible is .None { 1024.0 } else { 1.0e12 })
+        // Even a dot needs corners.
+        if c is .Arc { sweep, .. } { n = n.max(sweep.abs() * 1.2) }
+        s.nodes[first - 1].out_x = start.ux
+        s.nodes[first - 1].out_y = start.uy
+        s.stretch(c, 0.0, Spot { x: s.nodes[first - 1].x, y: s.nodes[first - 1].y, ux: start.ux, uy: start.uy }, 1.0, Spot { x, y, ux: end.ux, uy: end.uy }, n, d)
+        s.nodes[s.nodes.len() - 1].turn = .Corner
+    }
+    if d.chord > 0.0 { s.measure_again(c, first, before, d.chord) }
+}
+
+/// Adds the piece of a curve from t0 to t1 in `n` equal steps, or more where it turns quickly. Parts that can't be seen
+/// are left out. Returns where it ends.
+priv fn Skeleton.stretch(mut s: Skeleton, c: Curve, t0: f64, from: Spot, t1: f64, to: Spot, n: f64, d: Detail) -> Spot {
+    if n > 8.0 && d.visible is .Some(area) {
+        // One step may bulge out by `d.bulge`, and one that is n times as long by n * n times as much.
+        if are_beside(area, from, to, n * n * d.bulge) || s.stepped > MAX_STEPPING { return s.skip(t1, to, d) }
+        let middle = 0.5 * (t0 + t1)
+        let mid = s.stretch(c, t0, from, middle, c.at(middle), 0.5 * n, d)
+        return s.stretch(c, middle, mid, t1, to, 0.5 * n, d)
+    }
+    let count = n.max(1.0).ceil()
+    let share = (t1 - t0) / count
+    let turning = c.turning(t0, share)
+    let last = from
+    let t = t0
+    for k in 1..count.to_u64() {
+        let next = t0 + k.to_f64() * share
+        let spot = if c is .Arc { cx, cy, ux, uy, vx, vy, .. } {
+            turning.go_on()
+            arc_spot(cx, cy, ux, uy, vx, vy, turning)
+        } else {
+            c.at(next)
+        }
+        last = s.steps(c, t, last, next, spot, d, 12)
+        t = next
+    }
+    s.steps(c, t, last, t1, to, d, 12)
+}
+
+/// Whether two points and everything up to `far` around them and the line between them is outside of `v`.
+@inline priv fn are_beside(v: Area, a: Spot, b: Spot, far: f64) -> bool {
+    a.x.max(b.x) + far < v.x0 || a.x.min(b.x) - far > v.x1 || a.y.max(b.y) + far < v.y0 || a.y.min(b.y) - far > v.y1
+}
+
+/// Goes straight to where a piece of a curve ends. The corners on both sides of it are as invisible as the piece.
+priv fn Skeleton.skip(mut s: Skeleton, t1: f64, to: Spot, d: Detail) -> Spot {
+    let last = s.nodes.len() - 1
+    let straight = unit_spot(to.x, to.y, to.x - s.nodes[last].x, to.y - s.nodes[last].y)
+    s.length += hypot64(to.x - s.nodes[last].x, to.y - s.nodes[last].y)
+    s.nodes[last].out_x = straight.ux
+    s.nodes[last].out_y = straight.uy
+    s.nodes[last].turn = .Corner
+    // Also when it ends where it starts, like a full turn: it still has a length.
+    s.nodes.push(Node { x: to.x, y: to.y, in_x: straight.ux, in_y: straight.uy, out_x: to.ux, out_y: to.uy, at: if d.chord > 0.0 { t1 } else { s.length } })
+    to
+}
+
+/// Adds the piece of a curve from t0 to t1, and halves it until it is flat enough. Returns where it ends.
+priv fn Skeleton.steps(mut s: Skeleton, c: Curve, t0: f64, from: Spot, t1: f64, end: Spot, d: Detail, depth: u32) -> Spot {
+    let to = end
+    if to.ux == 0.0 && to.uy == 0.0 {
+        to.ux = from.ux
+        to.uy = from.uy
+    }
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let length = hypot64(dx, dy)
+    let cos = from.ux * to.ux + from.uy * to.uy
+    let sin = from.ux * to.uy - from.uy * to.ux
+    // Good up to a quarter turn. Beyond that it's too much anyway.
+    let turn = if cos > 0.0 { sin.abs() } else { 1.6 }
+    // Pens so wide that even smaller turns would matter reach far beyond any screen.
+    let across = if turn > 0.002 { d.half * turn } else { 0.0 }
+    if (length + across) * turn > 8.0 * d.bulge && depth > 0 && s.stepped < MAX_STEPPING {
+        if d.visible is .Some(area) && are_beside(area, from, to, d.bulge) { return s.skip(t1, to, d) }
+        let mid = 0.5 * (t0 + t1)
+        let half = s.steps(c, t0, from, mid, c.at(mid), d, depth - 1)
+        return s.steps(c, mid, half, t1, to, d, depth - 1)
+    }
+    if depth == 0 && cos < 0.9 {
+        // It turns round on the spot.
+        let last = s.nodes.len() - 1
+        s.nodes[last].out_x = to.ux
+        s.nodes[last].out_y = to.uy
+        if s.nodes[last].turn is .Smooth { s.nodes[last].turn = .Tip }
+        return Spot { x: from.x, y: from.y, ux: to.ux, uy: to.uy }
+    }
+    if length > 0.0 {
+        s.length += length * curved(dx / length, dy / length, from, to)
+        // With chords, `at` is the parameter for now.
+        let at = if d.chord > 0.0 { t1 } else { s.length }
+        s.nodes.push(Node { x: to.x, y: to.y, in_x: to.ux, in_y: to.uy, out_x: to.ux, out_y: to.uy, at, turn: .Smooth })
+        s.stepped += 1
+    }
+    to
+}
+
+/// How much longer a gently curved piece is than the straight line between its ends, whose direction is (`x`, `y`).
+@inline priv fn curved(x: f64, y: f64, from: Spot, to: Spot) -> f64 {
+    let a = x * from.uy - y * from.ux
+    let b = x * to.uy - y * to.ux
+    1.0 + (2.0 * a * a - a * b + 2.0 * b * b) / 30.0
+}
+
+priv fn Skeleton.arc(mut s: Skeleton, a: Arc, x: f64, y: f64, d: Detail) {
+    let ux = a.ux.to_f64()
+    let uy = a.uy.to_f64()
+    let vx = a.vx.to_f64()
+    let vy = a.vy.to_f64()
+    let sweep = a.sweep.to_f64()
+    let c = Curve.Arc { cx: a.cx.to_f64(), cy: a.cy.to_f64(), ux, uy, vx, vy, start: a.start.to_f64(), sweep }
+    let wide = hypot64(ux, vx)
+    let high = hypot64(uy, vy)
+    let area = Area { x0: a.cx.to_f64() - wide, y0: a.cy.to_f64() - high, x1: a.cx.to_f64() + wide, y1: a.cy.to_f64() + high }
+    let radius = hypot64(ux, uy).max(hypot64(vx, vy))
+    let end = c.at(1.0)
+    s.curve(c, (radius + d.half) * sweep * sweep, area, c.at(0.0), Spot { x, y, ux: end.ux, uy: end.uy }, x, y, d)
+}
+
+/// Adds the segment of `p` whose points start at `at`, and returns how many points it has. Moves are up to the caller.
+priv fn add_segment(mut s: Skeleton, p: Path, op: Op, at: u64, d: Detail) -> u64 {
+    match op {
+        .Move => 1
+        .Lines(n) => {
+            for k in at..at + n.to_u64() { s.line(p.xs[k].to_f64(), p.ys[k].to_f64(), d.tiny) }
+            n.to_u64()
+        }
+        .Quad => {
+            s.quad(p.xs[at].to_f64(), p.ys[at].to_f64(), p.xs[at + 1].to_f64(), p.ys[at + 1].to_f64(), d)
+            2
+        }
+        .Cubic => {
+            s.cubic(p.xs[at].to_f64(), p.ys[at].to_f64(), p.xs[at + 1].to_f64(), p.ys[at + 1].to_f64(), p.xs[at + 2].to_f64(), p.ys[at + 2].to_f64(), d)
+            3
+        }
+        .Arc => {
+            s.arc(arc_at(p, at), p.xs[at + 4].to_f64(), p.ys[at + 4].to_f64(), d)
+            5
+        }
+        .Close => {
+            s.close(d.tiny)
+            0
+        }
+    }
+}
+
+/// The length of the way between two neighbouring nodes.
+@inline priv fn way_between(s: Skeleton, from: u64, to: u64) -> f64 { (if to == 0 { s.length } else { s.nodes[to].at }) - s.nodes[from].at }
+
+/// The place at a distance from the start, between the nodes `k` and `k + 1`.
+priv fn place_at(s: Skeleton, k: u64, distance: f64) -> Spot {
+    let a = s.nodes[k]
+    let next = if k + 1 < s.nodes.len() { k + 1 } else { 0u64 }
+    let b = s.nodes[next]
+    if b.curve != NONE {
+        let spot = place_on(s, s.curves[b.curve.to_u64()], distance)
+        if spot.ux != 0.0 || spot.uy != 0.0 { return spot }
+    }
+    let length = (if next == 0 { s.length } else { b.at }) - a.at
+    let t = if length > 0.0 { ((distance - a.at) / length).clamp(0.0, 1.0) } else { 0.0 }
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let speed = hypot64(dx, dy)
+    // The cubic with the right directions at both ends.
+    let r = 1.0 - t
+    let h0 = r * r * (1.0 + 2.0 * t)
+    let h1 = t * t * (1.0 + 2.0 * r)
+    let g0 = r * r * t * speed
+    let g1 = -t * t * r * speed
+    let slope = 6.0 * t * r
+    let e0 = r * (1.0 - 3.0 * t) * speed
+    let e1 = t * (3.0 * t - 2.0) * speed
+    unit_spot(
+        h0 * a.x + g0 * a.out_x + g1 * b.in_x + h1 * b.x, h0 * a.y + g0 * a.out_y + g1 * b.in_y + h1 * b.y
+        slope * dx + e0 * a.out_x + e1 * b.in_x, slope * dy + e0 * a.out_y + e1 * b.in_y
+    )
+}
+
+// How Chromium measures curves for dashes: it takes the lengths of a few chords and spreads them evenly over the
+// parameter of the curve. This comes out up to 1 % short. A ring that is one long dash ends a pixel later because of it,
+// or closes although the dash is a bit too short. So dashes have to be measured in the same way.
+
+/// Where a chord ends: the parameter for `Curve.at`, and the length of the whole way up to there.
+@derive(Copy) priv struct Chord { priv to: f64, priv length: f64 }
+
+/// A curve, its chords `first..end`, and the length of the way before it.
+@derive(Copy) priv struct Measured { priv curve: Curve, priv first: u64, priv end: u64, priv before: f64 }
+
+/// How many equal pieces Chromium makes of an arc, each a rational curve: quarters if it can, otherwise as few as
+/// possible of up to a third of a turn.
+priv fn arc_pieces(sweep: f64) -> f64 {
+    let quarters = sweep.abs() / (std.f64.PI * 0.5)
+    if (quarters - quarters.round()).abs() < 0.0001 && quarters > 0.5 { quarters.round() } else { (quarters * 0.75).ceil().max(1.0) }
+}
+
+/// Halves a curve until each piece is within `tolerance` of its chord, but not more than `depth` times.
+priv fn Skeleton.find_chords(mut s: Skeleton, c: Curve, tolerance: f64, depth: u32) {
+    // For arcs, one unit of Chromium's parameter is one piece.
+    let pieces: f64 = if c is .Arc { sweep, .. } { arc_pieces(sweep) } else { 1.0 }
+    let from = c.at(0.0)
+    let k: f64 = 0.0
+    while k < pieces {
+        let to = c.at(c.parameter(k + 1.0))
+        s.add_chords(c, k, from, k + 1.0, to, tolerance, depth)
+        from = to
+        k += 1.0
+    }
+}
+
+priv fn Skeleton.add_chords(mut s: Skeleton, c: Curve, t0: f64, a: Spot, t1: f64, b: Spot, tolerance: f64, depth: u32) {
+    let middle = 0.5 * (t0 + t1)
+    let mid = c.at(c.parameter(middle))
+    if depth > 0 && c.leaves_chord(t0, a, mid, t1, b, tolerance) {
+        s.add_chords(c, t0, a, middle, mid, tolerance, depth - 1)
+        s.add_chords(c, middle, mid, t1, b, tolerance, depth - 1)
+        return
+    }
+    s.length += hypot64(b.x - a.x, b.y - a.y)
+    s.chords.push(Chord { to: c.parameter(t1), length: s.length })
+}
+
+/// From a parameter as Chromium counts it to one for `Curve.at`: the pieces of its arcs don't turn evenly.
+priv fn Curve.parameter(c: Curve, t: f64) -> f64 {
+    let .Arc { sweep, .. } = c else { return t }
+    let pieces = arc_pieces(sweep)
+    let turn = sweep.abs() / pieces
+    let whole = (t.ceil() - 1.0).max(0.0)
+    let u = t - whole
+    let (sin, cos) = (turn * 0.5).sin_cos()
+    let both = 2.0 * u * (1.0 - u)
+    let angle = turn * 0.5 + (sin * (2.0 * u - 1.0)).atan2(cos * (1.0 - both) + both)
+    (whole + angle / turn) / pieces
+}
+
+/// Whether the piece from t0 to t1 is too far from the line between its ends `a` and `b`.
+priv fn Curve.leaves_chord(c: Curve, t0: f64, a: Spot, mid: Spot, t1: f64, b: Spot, tolerance: f64) -> bool {
+    if c is .Cubic { ax, bx, cx, ay, by, cy, .. } && (ax != 0.0 || ay != 0.0) {
+        // Looks at the control points, which should be at the thirds of the chord.
+        let far = 0.0
+        for t in [t0, t1] {
+            let x = ((3.0 * ax * t + 2.0 * bx) * t + cx) * (t1 - t0) - (b.x - a.x)
+            let y = ((3.0 * ay * t + 2.0 * by) * t + cy) * (t1 - t0) - (b.y - a.y)
+            far = x.abs().max(y.abs()).max(far)
+        }
+        return far > 3.0 * tolerance
+    }
+    (mid.x - 0.5 * (a.x + b.x)).abs().max((mid.y - 0.5 * (a.y + b.y)).abs()) > tolerance
+}
+
+/// Changes the lengths of a curve that was just added, from the node `first` on, to the ones Chromium measures.
+/// `before` is the length up to its start.
+priv fn Skeleton.measure_again(mut s: Skeleton, c: Curve, first: u64, before: f64, tolerance: f64) {
+    let from = s.chords.len()
+    s.length = before
+    s.find_chords(c, tolerance, if s.stepped > MAX_STEPPING { 0 } else { 14 })
+    let end = s.chords.len()
+    s.stepped += end - from
+    let chord = Chord { to: 0.0, length: before }
+    let k = from
+    for i in first..s.nodes.len() {
+        let t = s.nodes[i].at
+        while k + 1 < end && s.chords[k].to < t {
+            chord = s.chords[k]
+            k += 1
+        }
+        let next = s.chords[k]
+        s.nodes[i].at = chord.length + (next.length - chord.length) * ((t - chord.to) / (next.to - chord.to)).clamp(0.0, 1.0)
+        s.nodes[i].curve = s.curves.len().to_u32()
+    }
+    s.curves.push(Measured { curve: c, first: from, end, before })
+    if s.nodes.len() > first { s.nodes[s.nodes.len() - 1].at = s.length }
+}
+
+/// The place on a measured curve at a distance from the start of the way.
+priv fn place_on(s: Skeleton, m: Measured, distance: f64) -> Spot {
+    // The first chord that ends there or later.
+    let k = m.first
+    let last = m.end - 1
+    while k < last {
+        let middle = (k + last) / 2
+        if s.chords[middle].length < distance { k = middle + 1 } else { last = middle }
+    }
+    let end = s.chords[k]
+    let start = if k > m.first { s.chords[k - 1] } else { Chord { to: 0.0, length: m.before } }
+    let share = if end.length > start.length { ((distance - start.length) / (end.length - start.length)).clamp(0.0, 1.0) } else { 0.0 }
+    m.curve.at(start.to + (end.to - start.to) * share)
+}

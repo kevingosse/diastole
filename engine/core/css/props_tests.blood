@@ -1,0 +1,24 @@
+namespace css
+
+test "properties are found by their CSS names" {
+    assert prop_named("border-top-left-radius") == Option.Some(Prop.BorderTopLeftRadius)
+    assert prop_named("-webkit-line-clamp") == Option.Some(Prop.LineClamp)
+    assert prop_named("border_top_width").is_none()
+    assert prop_named("nonsense").is_none()
+    assert Prop.GridTemplateColumns.css() == "grid-template-columns"
+    assert Prop.count() <= 256
+}
+
+test "sets hand out properties in order" {
+    let s = Set {}
+    s.add(.Opacity)
+    s.add(.Color)
+    s.add(.ColorScheme)
+    assert s.holds(.Color) && !s.holds(.Width)
+    assert s.pull() == Option.Some(Prop.ColorScheme)
+    assert s.pull() == Option.Some(Prop.Color)
+    assert s.pull() == Option.Some(Prop.Opacity)
+    assert s.pull().is_none() && s.is_empty()
+    assert INHERITED.holds(.TextAnchor) && !INHERITED.holds(.Display)
+    assert STYLED.holds(.Scale) && !STYLED.holds(.Content)
+}

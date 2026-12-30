@@ -1,0 +1,816 @@
+/// SVG pictures. An <svg> element is one drawing that contains all its shapes.
+///
+/// Rectangles, circles, lines and arcs go straight to the renderer, which draws them exactly under any transform.
+/// Everything else becomes a mask. Masks are kept per shape, so a picture with one moving part stays cheap.
+namespace paint
+
+/// What is kept about shapes between two drawings.
+pub struct Shapes {
+    /// Per node, 0 when it has none.
+    of: Vec<u32> = []
+    all: Vec<Shape> = []
+}
+
+struct Shape {
+    /// The path data that `path` was made from.
+    data: str = "", path: vector.Path = vector.Path.new()
+    fill: KeptMask = KeptMask {}, stroke: KeptMask = KeptMask {}
+    /// What it's cut to.
+    cut: KeptMask = KeptMask {}
+}
+
+/// A mask in the texture, and everything it depends on.
+@derive(Copy) struct KeptMask { key: u64 = 0, slot: Slot = Slot {}, x: f32 = 0.0, y: f32 = 0.0 }
+
+fn Shapes.shape(mut s: Shapes, n: u32) -> u64 {
+    if s.all.len() == 0 { s.all.push(Shape {}) }
+    while s.of.len() <= n.to_u64() { s.of.push(0) }
+    if s.of[n.to_u64()] == 0 {
+        s.of[n.to_u64()] = s.all.len().to_u32()
+        s.all.push(Shape {})
+    }
+    s.of[n.to_u64()].to_u64()
+}
+
+fn Shapes.forget(mut s: Shapes, n: u32) {
+    if n.to_u64() < s.of.len() && s.of[n.to_u64()] != 0 { s.all[s.of[n.to_u64()].to_u64()] = Shape {} }
+}
+
+@derive(Copy) struct View {
+    /// From user units to the drawing's pixels.
+    m: dom.Affine = dom.Affine {}
+    /// The size of the picture in user units, for percentages.
+    w: f32 = 0.0, h: f32 = 0.0
+    opacity: f32 = 1.0
+    /// The picture changes in every frame: its masks aren't worth keeping.
+    hot: bool = false
+    depth: u32 = 0
+}
+
+fn draw_svg(mut shapes: Shapes, d: dom.Doc, n: u32, onto: Onto, hot: bool, mut out: Drawing) needs { Atlas, dom.Text } {
+    out.on_screen = true
+    if !style_of(d, n).text.visible { return }
+    let b = box_of(d, n)
+    let x = b.border.left + b.padding.left
+    let y = b.border.top + b.padding.top
+    let view = fit(node_of(d, n), x, y, b.w - x - b.border.right - b.padding.right, b.h - y - b.border.bottom - b.padding.bottom, View { m: onto.matrix().mul(dom.Affine.scale(onto.k, onto.k)), hot })
+    draw_inside(mut shapes, d, n, view, mut out)
+    out.settle_all()
+}
+
+/// Applies viewBox and preserveAspectRatio for a picture placed at (x, y) with size w by h.
+fn fit(n: dom.Node, x: f32, y: f32, w: f32, h: f32, v: View) -> View {
+    let box: Vec<f32> = []
+    if n.attr("viewBox") is .Some(text) { read_numbers(text, mut box) }
+    if box.len() != 4 || box[2] <= 0.0 || box[3] <= 0.0 { return View { m: v.m.mul(dom.Affine.translate(x, y)), w, h, ..v } }
+    let sx = w / box[2]
+    let sy = h / box[3]
+    let align = n.attr("preserveAspectRatio") ?? "xMidYMid meet"
+    if !align.contains("none") {
+        let s = if align.contains("slice") { most(sx, sy) } else { least(sx, sy) }
+        sx = s
+        sy = s
+    }
+    let ax: f32 = if align.contains("xMin") { 0.0 } else if align.contains("xMax") { 1.0 } else { 0.5 }
+    let ay: f32 = if align.contains("YMin") { 0.0 } else if align.contains("YMax") { 1.0 } else { 0.5 }
+    let m = dom.Affine { a: sx, d: sy, e: x + (w - box[2] * sx) * ax - box[0] * sx, f: y + (h - box[3] * sy) * ay - box[1] * sy }
+    View { m: v.m.mul(m), w: box[2], h: box[3], ..v }
+}
+
+fn draw_inside(mut shapes: Shapes, d: dom.Doc, n: u32, v: View, mut out: Drawing) needs { Atlas, dom.Text } {
+    let c = node_of(d, n).first
+    while c != dom.NONE {
+        if node_of(d, c).kind is .Element { draw_element(mut shapes, d, c, v, mut out) }
+        c = node_of(d, c).next
+    }
+}
+
+/// The transform property of an element inside a picture.
+fn shape_transform(d: dom.Doc, n: u32, v: View) -> dom.Affine needs { dom.Text } {
+    let s = style_of(d, n)
+    if !has_transform(s) { return dom.Affine {} }
+    // Percentages and the origin refer to the picture, or to the shape itself with transform-box: fill-box.
+    let r = if s.fill_box { outline_box(d, n, v, false) } else { dom.Rect { w: v.w, h: v.h } }
+    let t = transform_around(s, r.w, r.h, s.resolve(s.origin_x, r.w), s.resolve(s.origin_y, r.h), 1.0)
+    dom.Affine.translate(r.x, r.y).mul(t).mul(dom.Affine.translate(-r.x, -r.y))
+}
+
+fn draw_element(mut shapes: Shapes, d: dom.Doc, n: u32, outside: View, mut out: Drawing) needs { Atlas, dom.Text } {
+    let node = node_of(d, n)
+    let s = style_of(d, n)
+    if s.display is .None || s.opacity <= 0.0 || outside.depth > 40 { return }
+    let many = node.tag is "g" | "a" | "svg" | "use" | "symbol"
+    if many {
+        // Only its copies are drawn.
+        if node.tag == "symbol" && node_of(d, node.parent).tag != "use" { return }
+    } else if !(node.tag is "text" | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon") || !s.text.visible { return }
+    let v = View { depth: outside.depth + 1, m: outside.m.mul(shape_transform(d, n, outside)), ..outside }
+
+    let blend = blend_number(s.blend)
+    let mask = linked_by(d, n, "mask")
+    let as_one = mask != dom.NONE || s.filters.len() != 0 || blend != BLEND_NORMAL
+        || (if many { s.opacity < 1.0 || ((has_transform(s) || s.isolate) && blends_inside(d, n)) } else { s.opacity < 1.0 && !(s.text.fill is .None) && !(s.text.stroke is .None) })
+    let cut: u32 = 0
+    if is_cut(d, n) {
+        cut = shapes.cut(d, n, v, mut out)
+        if cut == 0 { return }
+    }
+    let insts = out.insts.len()
+    let clips = out.clips.len()
+    let from = if as_one { out.open_group() } else { 0 }
+    let inner = if as_one || many { v } else { View { opacity: v.opacity * s.opacity, ..v } }
+    if many { draw_inside(mut shapes, d, n, inside_of(d, n, inner), mut out) } else if node.tag == "text" { draw_svg_text(d, n, inner, mut out) } else { draw_shape(mut shapes, d, n, inner, mut out) }
+    if !as_one {
+        if cut != 0 { out.cut_since(insts, clips, cut) }
+        return
+    }
+    if mask != dom.NONE { draw_mask(mut shapes, d, n, mask, v, insts, mut out) }
+    let first = out.filters.len()
+    let reach = add_filters(s.filters, size_of(v.m), mut out.filters)
+    out.finish_group(from, Finish { opacity: s.opacity, blend, clip: cut, first, count: (out.filters.len() - first).to_u32(), reach })
+}
+
+/// Whether something in here uses mix-blend-mode, up to the next element that isolates its own content.
+fn blends_inside(d: dom.Doc, n: u32) -> bool {
+    let c = node_of(d, n).first
+    while c != dom.NONE {
+        if node_of(d, c).kind is .Element {
+            let s = style_of(d, c)
+            if !(s.blend is .Normal) { return true }
+            if s.opacity >= 1.0 && !has_transform(s) && !s.isolate && blends_inside(d, c) { return true }
+        }
+        c = node_of(d, c).next
+    }
+    false
+}
+
+/// The coordinates for what is inside of an element: a picture in the picture and a copy have their own.
+fn inside_of(d: dom.Doc, n: u32, v: View) -> View {
+    let node = node_of(d, n)
+    match node.tag {
+        "use" => View { m: v.m.mul(dom.Affine.translate(length_attr(node, "x", v.w, 0.0), length_attr(node, "y", v.h, 0.0))), ..v }
+        "svg" | "symbol" => {
+            // The <use> says how large its copy is.
+            let user = node_of(d, node.parent)
+            let copied = user.tag == "use"
+            let w = if copied { length_attr(user, "width", v.w, -1.0) } else { -1.0 }
+            let h = if copied { length_attr(user, "height", v.h, -1.0) } else { -1.0 }
+            if w < 0.0 { w = length_attr(node, "width", v.w, v.w) }
+            if h < 0.0 { h = length_attr(node, "height", v.h, v.h) }
+            fit(node, length_attr(node, "x", v.w, 0.0), length_attr(node, "y", v.h, 0.0), w, h, v)
+        }
+        _ => v
+    }
+}
+
+// ---------------------------------------------------------------- shapes
+
+/// In user units.
+@derive(Copy) enum Geometry {
+    Nothing
+    /// x, y, width, height and corner radii.
+    Rect(f32, f32, f32, f32, f32, f32)
+    /// Centre and radii.
+    Ellipse(f32, f32, f32, f32)
+    /// From, to.
+    Line(f32, f32, f32, f32)
+    Path
+}
+
+fn geometry(n: dom.Node, v: View) -> Geometry {
+    let diagonal = ((v.w * v.w + v.h * v.h) * 0.5).sqrt()
+    match n.tag {
+        "rect" => {
+            let w = length_attr(n, "width", v.w, 0.0)
+            let h = length_attr(n, "height", v.h, 0.0)
+            if w <= 0.0 || h <= 0.0 { return .Nothing }
+            let rx = length_attr(n, "rx", v.w, -1.0)
+            let ry = length_attr(n, "ry", v.h, -1.0)
+            if rx < 0.0 { rx = most(ry, 0.0) }
+            if ry < 0.0 { ry = rx }
+            .Rect(length_attr(n, "x", v.w, 0.0), length_attr(n, "y", v.h, 0.0), w, h, least(rx, w * 0.5), least(ry, h * 0.5))
+        }
+        "circle" => {
+            let r = length_attr(n, "r", diagonal, 0.0)
+            if r <= 0.0 { .Nothing } else { .Ellipse(length_attr(n, "cx", v.w, 0.0), length_attr(n, "cy", v.h, 0.0), r, r) }
+        }
+        "ellipse" => {
+            let rx = length_attr(n, "rx", v.w, 0.0)
+            let ry = length_attr(n, "ry", v.h, 0.0)
+            if rx <= 0.0 || ry <= 0.0 { .Nothing } else { .Ellipse(length_attr(n, "cx", v.w, 0.0), length_attr(n, "cy", v.h, 0.0), rx, ry) }
+        }
+        "line" => .Line(length_attr(n, "x1", v.w, 0.0), length_attr(n, "y1", v.h, 0.0), length_attr(n, "x2", v.w, 0.0), length_attr(n, "y2", v.h, 0.0))
+        _ => .Path
+    }
+}
+
+/// Makes sure that the kept path of a <path>, <polyline> or <polygon> is up to date, and returns the shape's number.
+fn Shapes.with_path(mut shapes: Shapes, d: dom.Doc, n: u32) -> u64 {
+    let at = shapes.shape(n)
+    let node = node_of(d, n)
+    let name = if node.tag == "path" { "d" } else { "points" }
+    let data = node.attr(name) ?? ""
+    if shapes.all[at].data == data { return at }
+    shapes.all[at].data = data.to_owned()
+    if node.tag == "path" {
+        vector.Path.parse_into(data, mut shapes.all[at].path)
+        return at
+    }
+    shapes.all[at].path.clear()
+    let points: Vec<f32> = []
+    read_numbers(data, mut points)
+    let i: u64 = 0
+    while i + 1 < points.len() {
+        if i == 0 { shapes.all[at].path.move_to(points[0], points[1]) } else { shapes.all[at].path.line_to(points[i], points[i + 1]) }
+        i += 2
+    }
+    if node.tag == "polygon" { shapes.all[at].path.close() }
+    at
+}
+
+/// The box around a shape or a group in its own user units. Its stroke counts only when asked for.
+fn outline_box(d: dom.Doc, n: u32, v: View, stroked: bool) -> dom.Rect needs { dom.Text } {
+    let node = node_of(d, n)
+    if node.tag == "text" { return text_box(d, n, v) }
+    if node.tag is "g" | "a" | "svg" | "use" | "symbol" | "pattern" {
+        let inside = inside_of(d, n, View { m: dom.Affine {}, ..v })
+        let all = NOTHING
+        let c = node.first
+        while c != dom.NONE {
+            if node_of(d, c).kind is .Element {
+                let r = outline_box(d, c, inside, stroked)
+                let m = inside.m.mul(shape_transform(d, c, inside))
+                if r.w > 0.0 || r.h > 0.0 { all = all.around(Bounds { x0: r.x, y0: r.y, x1: r.x + r.w, y1: r.y + r.h }.through(m)) }
+            }
+            c = node_of(d, c).next
+        }
+        return if all.x1 < all.x0 { dom.Rect {} } else { dom.Rect { x: all.x0, y: all.y0, w: all.x1 - all.x0, h: all.y1 - all.y0 } }
+    }
+    let s = style_of(d, n)
+    if stroked && !(s.text.stroke is .None) {
+        let pen = stroke_of(s, v, 1.0)
+        pen.dashes.clear()
+        if pen.width > 0.0 { return outline_path(d, n, v).stroke(pen, 1.0).bounds() }
+    }
+    match geometry(node, v) {
+        .Rect(x, y, w, h, _, _) => dom.Rect { x, y, w, h }
+        .Ellipse(cx, cy, rx, ry) => dom.Rect { x: cx - rx, y: cy - ry, w: rx * 2.0, h: ry * 2.0 }
+        .Line(x0, y0, x1, y1) => dom.Rect { x: least(x0, x1), y: least(y0, y1), w: (x1 - x0).abs(), h: (y1 - y0).abs() }
+        .Path => outline_path(d, n, v).bounds()
+        .Nothing => dom.Rect {}
+    }
+}
+
+/// The outline of a shape in its own user units.
+fn outline_path(d: dom.Doc, n: u32, v: View) -> vector.Path {
+    let path = vector.Path.new()
+    match geometry(node_of(d, n), v) {
+        .Nothing => {}
+        .Rect(x, y, w, h, rx, ry) => { let r = dom.Point { x: rx, y: ry }; path.round_rect(x, y, w, h, [r, r, r, r]) }
+        .Ellipse(cx, cy, rx, ry) => path.ellipse(cx, cy, rx, ry, 0.0, 0.0, std.f32.TAU, false)
+        .Line(x0, y0, x1, y1) => {
+            path.move_to(x0, y0)
+            path.line_to(x1, y1)
+        }
+        .Path => {
+            let kept = Shapes {}
+            let i = kept.with_path(d, n)
+            path.append(kept.all[i].path, dom.Affine {})
+        }
+    }
+    path
+}
+
+/// The pen for a shape's stroke, in user units, `size` device pixels long each. Without dashes, the list is empty.
+fn stroke_of(s: dom.Style, v: View, size: f32) -> vector.Stroke {
+    let diagonal = ((v.w * v.w + v.h * v.h) * 0.5).sqrt()
+    let width = s.resolve(s.text.stroke_width, diagonal)
+    if s.vector_effect_fixed && size > 0.0 { width = width / size }
+    let dashes: Vec<f32> = []
+    let total: f32 = 0.0
+    for l in s.text.dashes {
+        dashes.push(most(s.resolve(l, diagonal), 0.0))
+        total += dashes[dashes.len() - 1]
+    }
+    if total <= 0.0 { dashes.clear() }
+    if dashes.len() % 2 == 1 { for i in 0..dashes.len() { dashes.push(dashes[i]) } }
+    vector.Stroke { width, cap: s.text.cap, join: s.text.join, miter_limit: s.text.miter_limit, dashes: move dashes, dash_offset: s.resolve(s.text.dash_offset, diagonal) }
+}
+
+fn draw_shape(mut shapes: Shapes, d: dom.Doc, n: u32, v: View, mut out: Drawing) needs { Atlas, dom.Text } {
+    let shape = geometry(node_of(d, n), v)
+    if shape is .Nothing { return }
+    let at: u64 = 0
+    if shape is .Path {
+        at = shapes.with_path(d, n)
+        if shapes.all[at].path.is_empty() { return }
+    }
+    let s = style_of(d, n)
+    for filling in fill_order(s) {
+        if filling && shape is .Line(_, _, _, _) { continue }
+        let pattern = if filling { pattern_of(d, n) } else { dom.NONE }
+        if pattern != dom.NONE {
+            draw_pattern(mut shapes, d, n, pattern, v, mut out)
+            continue
+        }
+        let (color, paint) = ink(d, n, filling, v, mut out)
+        if color.a <= 0.0 { continue }
+        if filling { fill_shape(mut shapes, at, shape, s.text.fill_rule, color, paint, v, mut out) } else { stroke_shape(mut shapes, at, shape, s, color, paint, v, mut out) }
+    }
+}
+
+/// paint-order: whether the fill comes first and then the stroke.
+fn fill_order(s: dom.Style) -> [bool; 2] { [!s.text.stroke_first, s.text.stroke_first] }
+
+/// The colour or gradient of a fill or stroke. The gradient's coordinates are the drawing's pixels.
+fn ink(d: dom.Doc, n: u32, fill: bool, v: View, mut out: Drawing) -> (dom.Color, u32) needs { dom.Text } { ink_for(d, n, n, fill, v, mut out) }
+
+/// The same for a part of `whole`, which gradients span.
+fn ink_for(d: dom.Doc, n: u32, whole: u32, fill: bool, v: View, mut out: Drawing) -> (dom.Color, u32) needs { dom.Text } {
+    let s = style_of(d, n)
+    let alpha = v.opacity * (if fill { s.text.fill_opacity } else { s.text.stroke_opacity })
+    match (if fill { s.text.fill } else { s.text.stroke }) {
+        .None => (dom.Color {}, 0)
+        .Color(c) => (dom.Color { a: c.a * alpha, ..c }, 0)
+        .Url(link) => {
+            let paint = add_svg_gradient(d, d.linked(link), whole, v, mut out)
+            (dom.Color { a: if paint == 0 { 0.0 } else { alpha } }, paint)
+        }
+    }
+}
+
+/// Points a gradient at an instance: one with a transform of its own needs the gradient in its own coordinates.
+fn set_paint(mut i: Inst, paint: u32, mut out: Drawing) {
+    i.paint = paint
+    if paint == 0 || i.xform == 0 { return }
+    let back = out.xforms[(i.xform - 1).to_u64()].inverse() ?? dom.Affine {}
+    move_paint(mut out.paints[(paint - 1).to_u64()], back)
+    out.paints[(paint - 1).to_u64()].pad0 = 1.0
+}
+
+fn is_straight(m: dom.Affine) -> bool { m.b.abs() < 0.00001 && m.c.abs() < 0.00001 }
+/// Circles stay circles.
+fn is_even(m: dom.Affine) -> bool {
+    let area = (m.a * m.d - m.b * m.c).abs()
+    (m.a * m.a + m.b * m.b - m.c * m.c - m.d * m.d).abs() <= 0.0001 * area && (m.a * m.c + m.b * m.d).abs() <= 0.0001 * area
+}
+/// How much longer `m` makes things, on average.
+fn size_of(m: dom.Affine) -> f32 { (m.a * m.d - m.b * m.c).abs().sqrt() }
+
+/// A box in user units as an instance. Upright ones need no transform of their own.
+fn box_shape(x: f32, y: f32, w: f32, h: f32, rx: f32, ry: f32, m: dom.Affine, mut out: Drawing) -> (Inst, Bounds) {
+    let b = Bounds { x0: x, y0: y, x1: x + w, y1: y + h }
+    let seen = b.through(m)
+    if is_straight(m) {
+        let i = filled(seen, Radii { x: all(rx * m.a.abs()), y: all(ry * m.d.abs()) }, dom.Color {})
+        i.kind = BOX
+        return (i, seen)
+    }
+    out.xforms.push(m)
+    let i = filled(b, Radii { x: all(rx), y: all(ry) }, dom.Color {})
+    i.kind = BOX
+    i.xform = out.xforms.len().to_u32()
+    (i, seen)
+}
+
+fn fill_shape(mut shapes: Shapes, at: u64, shape: Geometry, rule: dom.FillRule, color: dom.Color, paint: u32, v: View, mut out: Drawing) needs { Atlas } {
+    let (i, seen) = match shape {
+        .Rect(x, y, w, h, rx, ry) => box_shape(x, y, w, h, rx, ry, v.m, mut out)
+        .Ellipse(cx, cy, rx, ry) => box_shape(cx - rx, cy - ry, rx * 2.0, ry * 2.0, rx, ry, v.m, mut out)
+        _ => {
+            let key = mask_key(v.m, if rule is .EvenOdd { 2 } else { 1 }, Atlas.generation())
+            draw_kept(mut shapes.all[at], true, key, v.m, rule, color, paint, v.hot, mut out)
+            return
+        }
+    }
+    i.color = half_color(color)
+    set_paint(mut i, paint, mut out)
+    out.add(i, seen)
+}
+
+fn mask_key(m: dom.Affine, look: u64, generation: u32) -> u64 { mix_in(mix_affine(look, dom.Affine { e: m.e - m.e.floor(), f: m.f - m.f.floor(), ..m }), generation.to_u64()) }
+
+/// Draws the kept path, or `stroked` as its outline, as a mask.
+fn draw_kept(mut s: Shape, filling: bool, key: u64, m: dom.Affine, rule: dom.FillRule, color: dom.Color, paint: u32, hot: bool, mut out: Drawing) needs { Atlas } {
+    let kept = if filling { s.fill } else { s.stroke }
+    if kept.key != key {
+        let mask = vector.Mask.new()
+        vector.fill(s.path, dom.Affine { e: m.e - m.e.floor(), f: m.f - m.f.floor(), ..m }, rule, FAR, mut mask)
+        kept = keep_mask(mask, key, hot, mut out)
+        if filling { s.fill = kept } else { s.stroke = kept }
+    }
+    place_mask(kept, m, color, paint, mut out)
+}
+
+/// Shapes are cut off here at the latest.
+const FAR: vector.Clip = vector.Clip { x0: -4096, y0: -4096, x1: 8192, y1: 8192 }
+
+fn keep_mask(mask: vector.Mask, key: u64, hot: bool, mut out: Drawing) -> KeptMask needs { Atlas } {
+    if mask.w == 0 || mask.h == 0 { return KeptMask { key } }
+    if hot { out.transient = true }
+    // One that lasts only for this frame must not be found again.
+    KeptMask { key: if hot { 0 } else { key }, slot: Atlas.mask(mask.w, mask.h, mask.coverage, !hot), x: mask.x.to_f32(), y: mask.y.to_f32() }
+}
+
+fn place_mask(k: KeptMask, m: dom.Affine, color: dom.Color, paint: u32, mut out: Drawing) {
+    if k.slot.valid == 0 { return }
+    let x = k.x + m.e.floor()
+    let y = k.y + m.f.floor()
+    let w = k.slot.w.to_f32()
+    let h = k.slot.h.to_f32()
+    let i = Inst { kind: MASK, rect: f4(x, y, w, h), a: f4(k.slot.x.to_f32(), k.slot.y.to_f32(), w, h), color: half_color(color), paint }
+    out.add(i, Bounds { x0: x, y0: y, x1: x + w, y1: y + h })
+}
+
+// ---------------------------------------------------------------- strokes
+
+fn cap_number(c: dom.Cap) -> f32 { match c { .Butt => 0.0, .Round => 1.0, .Square => 2.0 } }
+
+fn stroke_shape(mut shapes: Shapes, at: u64, shape: Geometry, s: dom.Style, color: dom.Color, paint: u32, v: View, mut out: Drawing) needs { Atlas } {
+    let m = v.m
+    let size = size_of(m)
+    let stroke = stroke_of(s, v, size)
+    let width = stroke.width
+    let offset = stroke.dash_offset
+    if width <= 0.0 { return }
+    let even = is_even(m)
+
+    match shape {
+        .Rect(x, y, w, h, rx, ry) => {
+            if stroke.dashes.len() == 0 && paint == 0 && !(s.text.join is .Bevel) && (even || is_straight(m)) {
+                stroke_box(x, y, w, h, rx, ry, width, s.text.join, color, m, mut out)
+                return
+            }
+        }
+        .Ellipse(cx, cy, rx, ry) => {
+            if rx == ry && even {
+                stroke_arc(cx, cy, rx, 0.0, std.f32.TAU, Pen { width, cap: s.text.cap, size, offset }, stroke.dashes, color, paint, m, mut out)
+                return
+            }
+        }
+        .Line(x0, y0, x1, y1) => {
+            if even {
+                stroke_line(x0, y0, x1, y1, Pen { width, cap: s.text.cap, size, offset }, stroke.dashes, color, paint, m, mut out)
+                return
+            }
+        }
+        _ => {}
+    }
+
+    let look = mix_f32(mix_f32(mix_f32(3, width), offset), s.text.miter_limit)
+    look = mix_in(look, cap_number(s.text.cap).to_u64() * 3 + (match s.text.join { .Miter => 0, .Round => 1, .Bevel => 2 }))
+    for l in stroke.dashes { look = mix_f32(look, l) }
+    let key = mask_key(m, look, Atlas.generation())
+    let shifted = dom.Affine { e: m.e - m.e.floor(), f: m.f - m.f.floor(), ..m }
+    if shape is .Path {
+        if shapes.all[at].stroke.key != key {
+            let mask = vector.Mask.new()
+            vector.stroke(shapes.all[at].path, stroke, shifted, FAR, mut mask)
+            shapes.all[at].stroke = keep_mask(mask, key, v.hot, mut out)
+            // Even one that lasts only for this frame has to be drawn now.
+            place_mask(shapes.all[at].stroke, m, color, paint, mut out)
+            return
+        }
+        place_mask(shapes.all[at].stroke, m, color, paint, mut out)
+        return
+    }
+    // Rare: shapes under a distorting transform, or with dashes.
+    let path = vector.Path.new()
+    match shape {
+        .Rect(x, y, w, h, rx, ry) => {
+            let r = dom.Point { x: rx, y: ry }
+            path.round_rect(x, y, w, h, [r, r, r, r])
+        }
+        .Ellipse(cx, cy, rx, ry) => path.ellipse(cx, cy, rx, ry, 0.0, 0.0, std.f32.TAU, false)
+        .Line(x0, y0, x1, y1) => {
+            path.move_to(x0, y0)
+            path.line_to(x1, y1)
+        }
+        _ => {}
+    }
+    let mask = vector.Mask.new()
+    vector.stroke(path, stroke, shifted, FAR, mut mask)
+    place_mask(keep_mask(mask, key, v.hot, mut out), m, color, paint, mut out)
+}
+
+/// Lengths are in user units. `size`: device pixels per unit.
+@derive(Copy) struct Pen { width: f32 = 1.0, cap: dom.Cap = .Butt, size: f32 = 1.0, offset: f32 = 0.0 }
+
+fn stroke_box(x: f32, y: f32, w: f32, h: f32, rx: f32, ry: f32, width: f32, join: dom.Join, color: dom.Color, m: dom.Affine, mut out: Drawing) {
+    let half = width * 0.5
+    let round_x = if rx > 0.0 { rx + half } else if join is .Round { half } else { 0.0 }
+    let round_y = if ry > 0.0 { ry + half } else if join is .Round { half } else { 0.0 }
+    let (i, seen) = box_shape(x - half, y - half, w + width, h + width, round_x, round_y, m, mut out)
+    i.kind |= NO_FILL
+    i.a = if i.xform == 0 { f4(width * m.d.abs(), width * m.a.abs(), width * m.d.abs(), width * m.a.abs()) } else { all(width) }
+    i.color2 = half_color(color)
+    out.add(i, seen)
+}
+
+/// Part of a circle, from angle `from` in radians, clockwise when `sweep` is positive. Each dash is an arc of its own.
+fn stroke_arc(cx: f32, cy: f32, r: f32, from: f32, sweep: f32, pen: Pen, dashes: [f32], color: dom.Color, paint: u32, m: dom.Affine, mut out: Drawing) {
+    let p = m.at(dom.Point { x: cx, y: cy })
+    // Where angle 0 goes, and whether the transform turns the circle over.
+    let turn = m.b.atan2(m.a)
+    let way = if m.a * m.d - m.b * m.c < 0.0 { -1.0 } else { 1.0 }
+    let radius = r * pen.size
+    let half = pen.width * pen.size * 0.5
+    let far = radius + half * 1.5 + 1.0
+    let seen = Bounds { x0: p.x - far, y0: p.y - far, x1: p.x + far, y1: p.y + far }
+    let i = Inst { kind: ARC, rect: f4(p.x, p.y, 0.0, 0.0), color: half_color(color), paint }
+    let whole = sweep.abs() >= std.f32.TAU
+    if dashes.len == 0 {
+        i.a = f4(radius, half, turn + way * (from + sweep * 0.5), if whole { std.f32.PI } else { sweep.abs() * 0.5 })
+        i.b = f4(if whole { 0.0 } else { cap_number(pen.cap) }, 0.0, 0.0, 0.0)
+        out.add(i, seen)
+        return
+    }
+    if r <= 0.0 { return }
+    i.b = f4(cap_number(pen.cap), 0.0, 0.0, 0.0)
+    let direction = if sweep < 0.0 { -1.0 } else { 1.0 }
+    for dash in dash_ranges(sweep.abs() * r, dashes, pen.offset) {
+        let middle = (dash.0 + dash.1) * 0.5 / r
+        i.a = f4(radius, half, turn + way * (from + direction * middle), (dash.1 - dash.0) * 0.5 / r)
+        out.add(i, seen)
+    }
+}
+
+fn stroke_line(x0: f32, y0: f32, x1: f32, y1: f32, pen: Pen, dashes: [f32], color: dom.Color, paint: u32, m: dom.Affine, mut out: Drawing) {
+    let half = pen.width * pen.size * 0.5
+    let a = m.at(dom.Point { x: x0, y: y0 })
+    let b = m.at(dom.Point { x: x1, y: y1 })
+    if dashes.len == 0 {
+        one_line(a, b, half, pen.cap, color, paint, mut out)
+        return
+    }
+    let length = ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).sqrt()
+    if length <= 0.0 { return }
+    for dash in dash_ranges(length, dashes, pen.offset) {
+        let f = dash.0 / length
+        let t = dash.1 / length
+        one_line(dom.Point { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f }, dom.Point { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }, half, pen.cap, color, paint, mut out)
+    }
+}
+
+fn one_line(a: dom.Point, b: dom.Point, half: f32, cap: dom.Cap, color: dom.Color, paint: u32, mut out: Drawing) {
+    let far = half * 1.5 + 1.0
+    out.add(Inst { kind: LINE, rect: f4(a.x, a.y, b.x, b.y), a: f4(half, 0.0, 0.0, 0.0), b: f4(cap_number(cap), 0.0, 0.0, 0.0), color: half_color(color), paint }
+        Bounds { x0: least(a.x, b.x) - far, y0: least(a.y, b.y) - far, x1: most(a.x, b.x) + far, y1: most(a.y, b.y) + far })
+}
+
+/// The parts of a line of this length that dashes cover. `dashes` has an even number of entries and a positive sum.
+fn dash_ranges(length: f32, dashes: [f32], offset: f32) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    let period: f32 = 0.0
+    for v in dashes { period += v }
+    let at = -(offset.rem_euclid(period))
+    let i: u64 = 0
+    while at < length && out.len() < 2000 {
+        let end = at + dashes[i]
+        if i % 2 == 0 && end >= 0.0 && (end > 0.0 || dashes[i] == 0.0) { out.push((most(at, 0.0), least(end, length))) }
+        at = end
+        i = (i + 1) % dashes.len
+    }
+    out
+}
+
+// ---------------------------------------------------------------- gradients
+
+/// Adds <linearGradient> or <radialGradient> `g` for shape `n`, in the drawing's pixels. 0 if there is no such thing.
+fn add_svg_gradient(d: dom.Doc, g: u32, n: u32, v: View, mut out: Drawing) -> u32 needs { dom.Text } {
+    if g == dom.NONE { return 0 }
+    let node = node_of(d, g)
+    let radial = node.tag == "radialGradient"
+    if !radial && node.tag != "linearGradient" { return 0 }
+    // Stops, and attributes that are missing, may come from another gradient.
+    let stops_from = g
+    let base = d.linked(node.attr("href") ?? node.attr("xlink:href") ?? "")
+    if node.first == dom.NONE && base != dom.NONE { stops_from = base }
+    let first = out.stops.len().to_u32()
+    let c = node_of(d, stops_from).first
+    let last: f32 = 0.0
+    while c != dom.NONE {
+        let stop = node_of(d, c)
+        if stop.tag == "stop" {
+            let color = style_of(d, c).stop_color
+            last = std.f32.clamp(length_attr(stop, "offset", 1.0, 0.0), last, 1.0)
+            out.stops.push(ColorStop { color: f4(color.r * color.a, color.g * color.a, color.b * color.a, color.a), at: last })
+        }
+        c = stop.next
+    }
+    let count = out.stops.len().to_u32() - first
+    if count == 0 { return 0 }
+    let user = (node.attr("gradientUnits") ?? "") == "userSpaceOnUse"
+    let m = v.m
+    if !user {
+        let r = outline_box(d, n, v, false)
+        if r.w <= 0.0 || r.h <= 0.0 { return 0 }
+        m = m.mul(dom.Affine { a: r.w, d: r.h, e: r.x, f: r.y })
+    }
+    if node.attr("gradientTransform") is .Some(text) { m = m.mul(read_transform(text)) }
+    let w = if user { v.w } else { 1.0 }
+    let h = if user { v.h } else { 1.0 }
+    let flags = if (node.attr("spreadMethod") ?? "pad") == "pad" { 0 } else { REPEATING }
+    let q = GradientPaint { kind: LINEAR, flags, first, count }
+    if radial {
+        let r = length_attr(node, "r", ((w * w + h * h) * 0.5).sqrt(), ((w * w + h * h) * 0.5).sqrt() * 0.5)
+        q.kind = RADIAL
+        q.p = f4(length_attr(node, "cx", w, w * 0.5), length_attr(node, "cy", h, h * 0.5), most(r, 0.0001), most(r, 0.0001))
+    } else {
+        q.p = f4(length_attr(node, "x1", w, 0.0), length_attr(node, "y1", h, 0.0), length_attr(node, "x2", w, w), length_attr(node, "y2", h, 0.0))
+    }
+    move_paint(mut q, m)
+    out.paints.push(q)
+    out.paints.len().to_u32()
+}
+
+/// The transform attribute's syntax, as in gradientTransform.
+fn read_transform(text: str) -> dom.Affine {
+    let m = dom.Affine {}
+    for part in text.split(")") {
+        let part = part.replace(",", " ")
+        let open = part.find("(") ?? continue
+        let name = part[..open].trim()
+        let v: Vec<f32> = []
+        read_numbers(part[open..], mut v)
+        if v.len() == 0 { continue }
+        let second = if v.len() > 1 { v[1] } else { 0.0 }
+        let step = match name {
+            "translate" => dom.Affine.translate(v[0], second)
+            "scale" => dom.Affine.scale(v[0], if v.len() > 1 { second } else { v[0] })
+            "rotate" => if v.len() > 2 { dom.Affine.translate(v[1], v[2]).mul(turned(v[0])).mul(dom.Affine.translate(-v[1], -v[2])) } else { turned(v[0]) }
+            "skewX" => dom.Affine { c: (v[0].to_f64() * std.f64.PI / 180.0).tan().to_f32() }
+            "skewY" => dom.Affine { b: (v[0].to_f64() * std.f64.PI / 180.0).tan().to_f32() }
+            "matrix" => if v.len() == 6 { dom.Affine { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] } } else { dom.Affine {} }
+            _ => dom.Affine {}
+        }
+        m = m.mul(step)
+    }
+    m
+}
+
+// ---------------------------------------------------------------- text
+
+/// Part of a <text>: glyphs of one style that follow each other.
+@derive(Copy) struct TextPart {
+    node: u32 = 0, from: u64 = 0, to: u64 = 0
+    /// Where it starts, on the baseline. On a path, x is how far along.
+    x: f32 = 0.0, y: f32 = 0.0, width: f32 = 0.0, chunk: u32 = 0
+    /// The shape it follows, or NONE.
+    along: u32 = 0
+}
+
+/// The parts of a <text> in their final places, and all their glyphs.
+fn text_parts(d: dom.Doc, n: u32, v: View, mut glyphs: Vec<dom.Glyph>) -> Vec<TextPart> needs { dom.Text } {
+    let parts: Vec<TextPart> = []
+    let node = node_of(d, n)
+    let pen = dom.Point { x: length_attr(node, "x", v.w, 0.0) + length_attr(node, "dx", v.w, 0.0), y: length_attr(node, "y", v.h, 0.0) + length_attr(node, "dy", v.h, 0.0) }
+    let chunk: u32 = 0
+    collect_text(d, n, v, mut pen, mut chunk, mut glyphs, mut parts)
+    let first: u64 = 0
+    while first < parts.len() {
+        // Everything placed by the same x is aligned as one.
+        let end = first
+        let width: f32 = 0.0
+        while end < parts.len() && parts[end].chunk == parts[first].chunk {
+            width += parts[end].width
+            end += 1
+        }
+        for i in first..end {
+            parts[i].x -= width * style_of(d, parts[i].node).text.text_anchor
+            parts[i].y += baseline_shift(d, parts[i].node, n)
+        }
+        first = end
+    }
+    parts
+}
+
+/// The box around the lines of a <text>, as high as its fonts.
+fn text_box(d: dom.Doc, n: u32, v: View) -> dom.Rect needs { dom.Text } {
+    let glyphs: Vec<dom.Glyph> = []
+    let all = NOTHING
+    for p in text_parts(d, n, v, mut glyphs) {
+        let s = style_of(d, p.node)
+        let f = dom.Text.metrics(s.text.font)
+        if p.along == dom.NONE {
+            all = all.around(Bounds { x0: p.x, y0: p.y - f.ascent * s.text.size, x1: p.x + p.width, y1: p.y + f.descent * s.text.size })
+            continue
+        }
+        let way = outline_path(d, p.along, v)
+        let at = p.x
+        for g in glyphs.view_of()[p.from..p.to] {
+            let spot = way.point_at(at + g.advance * 0.5) ?? vector.PathPoint {}
+            let m = dom.Affine.translate(spot.x, spot.y).mul(turned(spot.angle * 180.0 / std.f32.PI))
+            all = all.around(Bounds { x0: -g.advance * 0.5, y0: p.y - f.ascent * s.text.size, x1: g.advance * 0.5, y1: p.y + f.descent * s.text.size }.through(m))
+            at += g.advance
+        }
+    }
+    if all.x1 < all.x0 { dom.Rect {} } else { dom.Rect { x: all.x0, y: all.y0, w: all.x1 - all.x0, h: all.y1 - all.y0 } }
+}
+
+fn draw_svg_text(d: dom.Doc, n: u32, v: View, mut out: Drawing) needs { Atlas, dom.Text } {
+    let glyphs: Vec<dom.Glyph> = []
+    for p in text_parts(d, n, v, mut glyphs) {
+        let s = style_of(d, p.node)
+        for filling in fill_order(s) {
+            // A gradient spans the whole text.
+            let (color, paint) = ink_for(d, p.node, n, filling, v, mut out)
+            if color.a <= 0.0 { continue }
+            let pen = if filling { vector.Stroke {} } else { stroke_of(s, v, size_of(v.m)) }
+            let run = Run { x: p.x, y: p.y, w: p.width, size: s.text.size, font: s.text.font }
+            if p.along == dom.NONE {
+                let some = glyphs.view_of()[p.from..p.to]
+                if filling { draw_glyphs(some, run, color, paint, v.onto(dom.Affine {}), mut out) } else { stroke_glyphs(some, run, pen, color, paint, v.onto(dom.Affine {}), mut out) }
+                continue
+            }
+            // On a path, each glyph stands upright on the point below its middle. Those beyond the ends aren't drawn.
+            let way = outline_path(d, p.along, v)
+            let length = way.length()
+            for i in p.from..p.to {
+                let half = glyphs[i].advance * 0.5
+                let middle = run.x + half
+                run.x += half * 2.0
+                if middle < 0.0 || middle > length { continue }
+                let spot = way.point_at(middle) ?? continue
+                let onto = v.onto(dom.Affine.translate(spot.x, spot.y).mul(turned(spot.angle * 180.0 / std.f32.PI)))
+                let one = glyphs.view_of()[i..i + 1]
+                let place = Run { x: -half, w: half * 2.0, ..run }
+                if filling { draw_glyphs(one, place, color, paint, onto, mut out) } else { stroke_glyphs(one, place, pen, color, paint, onto, mut out) }
+            }
+        }
+    }
+}
+
+/// For drawing text in the user units that `m` leads to.
+fn View.onto(v: View, m: dom.Affine) -> Onto {
+    let all = v.m.mul(m)
+    Onto { m: dom.Affine { e: 0.0, f: 0.0, ..all }, x: all.e, y: all.f, k: 1.0, moving: v.hot }
+}
+
+fn collect_text(d: dom.Doc, n: u32, v: View, mut pen: dom.Point, mut chunk: u32, mut glyphs: Vec<dom.Glyph>, mut parts: Vec<TextPart>) needs { dom.Text } {
+    let c = node_of(d, n).first
+    while c != dom.NONE {
+        let node = node_of(d, c)
+        if node.kind is .Text {
+            let s = style_of(d, n)
+            let text = collapsed(node.text, glyphs.len() == 0)
+            let from = glyphs.len()
+            dom.Text.shape(s.text.font, s.text.size, s.text.features, text, mut glyphs)
+            let width: f32 = 0.0
+            for i in from..glyphs.len() {
+                glyphs[i].advance += s.text.letter_spacing
+                width += glyphs[i].advance
+            }
+            parts.push(TextPart { node: n, from, to: glyphs.len(), x: pen.x, y: pen.y, width, chunk })
+            pen.x += width
+        } else if node.tag == "tspan" && !(style_of(d, c).display is .None) {
+            if node.attr("x").is_some() || node.attr("y").is_some() { chunk += 1 }
+            pen.x = length_attr(node, "x", v.w, pen.x) + length_attr(node, "dx", v.w, 0.0)
+            pen.y = length_attr(node, "y", v.h, pen.y) + length_attr(node, "dy", v.h, 0.0)
+            collect_text(d, c, v, mut pen, mut chunk, mut glyphs, mut parts)
+        } else if node.tag == "textPath" && !(style_of(d, c).display is .None) {
+            let way = d.linked(node.attr("href") ?? node.attr("xlink:href") ?? "")
+            if way != dom.NONE {
+                chunk += 1
+                let from = parts.len()
+                let on_path = dom.Point { x: length_attr(node, "startOffset", outline_path(d, way, v).length(), 0.0) }
+                collect_text(d, c, v, mut on_path, mut chunk, mut glyphs, mut parts)
+                for i in from..parts.len() { parts[i].along = way }
+                chunk += 1
+            }
+        }
+        c = node.next
+    }
+}
+
+/// White space as SVG treats it: runs become one space, and there is none at the start.
+fn collapsed(text: str, at_start: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = text
+    let space = at_start
+    for b in bytes {
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            if !space { out.push_byte(' ') }
+            space = true
+        } else {
+            out.push_byte(b)
+            space = false
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// dominant-baseline, on the piece itself or on the <text> around it.
+fn baseline_shift(d: dom.Doc, n: u32, text: u32) -> f32 needs { dom.Text } {
+    let name = node_of(d, n).attr("dominant-baseline") ?? node_of(d, text).attr("dominant-baseline") ?? node_of(d, n).attr("alignment-baseline") ?? "auto"
+    let s = style_of(d, n)
+    let f = dom.Text.metrics(s.text.font)
+    s.text.size * (match name {
+        "middle" => f.x_height * 0.5
+        "central" => (f.ascent - f.descent) * 0.5
+        "hanging" => f.ascent * 0.8
+        "text-before-edge" | "text-top" => f.ascent
+        "text-after-edge" | "text-bottom" | "ideographic" => -f.descent
+        _ => 0.0
+    })
+}

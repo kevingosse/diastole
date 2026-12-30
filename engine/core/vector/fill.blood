@@ -1,0 +1,208 @@
+/// Filling: from a path to 8-bit coverage, computed from exact areas.
+///
+/// The usual fast way adds up signed areas from left to right, which gives the average winding number of each pixel.
+/// That is the coverage only where the winding number is 0 or 1. Strokes and icons overlap themselves all the time,
+/// so here every pixel row first finds out which edges really separate inside from outside, and adds up only those.
+///
+/// Edges are grouped into runs: chains of lines that only go down or only go up. In a row, runs that keep apart in x
+/// have a fixed order, and a running sum of their directions tells what is on either side of each. That is the case
+/// nearly everywhere and costs almost nothing. Runs that come too close are taken apart by `resolve`.
+namespace vector
+
+/// The visible part of the device, in pixels: from (x0, y0) up to, but not including, (x1, y1).
+@derive(Copy, Eq, Show) pub struct Clip { pub x0: i32 = 0, pub y0: i32 = 0, pub x1: i32 = 0, pub y1: i32 = 0 }
+
+/// The coverage of a filled path. Use the same `Mask` again and again: it keeps its memory.
+pub struct Mask {
+    /// The device pixel of the top left corner.
+    pub x: i32 = 0, pub y: i32 = 0
+    /// Both 0 when nothing is visible.
+    pub w: u32 = 0, pub h: u32 = 0
+    /// `w * h` bytes, row by row: 0 outside, 255 inside.
+    pub coverage: Vec<u8> = []
+    priv work: Work = Work {}
+    // For strokes only.
+    priv stroke: StrokeWork = StrokeWork {}
+    priv outline: Path = Path {}
+}
+
+pub fn Mask.new() -> Mask { Mask {} }
+
+priv struct Work {
+    priv outline: Outline = Outline {}
+    priv cropped: Outline = Outline {}
+    priv runs: Vec<Run> = []
+    /// Per row: the first run that starts in it. The others follow through `Run.next`.
+    priv starts: Vec<u32> = []
+    /// The runs that come through the current row.
+    priv groups: Vec<Group> = []
+    priv row: Row = Row {}
+}
+
+priv const NONE: u32 = 0xffff_ffff
+/// Masks never get larger than this, whatever the clip says.
+priv const MAX_SIDE: i64 = 16384
+
+/// A chain of lines that only goes down, seen from its top. `winding` is -1 when the path goes up along it.
+@derive(Copy) priv struct Run {
+    /// Indices of the current line's end and of the run's end. `step` is 1 or, wrapping, -1.
+    priv at: u32 = 0, priv last: u32 = 0, priv step: u32 = 1
+    priv winding: i32 = 1
+    /// Another run that starts in the same row.
+    priv next: u32 = NONE
+}
+
+/// Fills `out` with the coverage of `p` after transforming it with `m`, for the part of it that is inside `within`.
+/// Open subpaths count as closed.
+pub fn fill(p: Path, m: dom.Affine, rule: dom.FillRule, within: Clip, mut out: Mask) {
+    out.x = within.x0
+    out.y = within.y0
+    out.w = 0
+    out.h = 0
+    if !find_edges(p, m, within, mut out) {
+        out.coverage.clear()
+        return
+    }
+    let size = out.w.to_u64() * out.h.to_u64()
+    // Every byte will be written, so what was there before doesn't matter.
+    if out.coverage.len() < size + SPARE { out.coverage.resize_u8(size + SPARE, 0) }
+    sweep(mut out.work, mut out.coverage, out.w.to_u64(), out.h.to_u64(), rule is .EvenOdd)
+    out.coverage.truncate(size)
+}
+
+/// Prepares the runs of what is visible and sets the place and size of the mask. False if there is nothing.
+priv fn find_edges(p: Path, m: dom.Affine, within: Clip, mut out: Mask) -> bool {
+    let wide = std.num.min(within.x1.to_i64() - within.x0.to_i64(), MAX_SIDE)
+    let high = std.num.min(within.y1.to_i64() - within.y0.to_i64(), MAX_SIDE)
+    if wide <= 0 || high <= 0 || p.is_empty() { return false }
+    let local = dom.Affine { e: m.e - within.x0.to_f32(), f: m.f - within.y0.to_f32(), ..m }
+    let size = Size { w: wide.to_f32(), h: high.to_f32() }
+    let box = transform_box(p.hull, local)
+    // Also refuses NaN and infinity, which a huge transform can produce.
+    if !(box.x1 > 0.0 && box.y1 > 0.0 && box.x0 < size.w && box.y0 < size.h && (box.x1 - box.x0 + box.y1 - box.y0).is_finite()) { return false }
+    let whole = box.x0 >= 0.0 && box.y0 >= 0.0 && box.x1 <= size.w && box.y1 <= size.h
+
+    clear_outline(mut out.work.outline)
+    trace(mut out.work.outline, p, local, if whole { .None } else { .Some(size) })
+    if !whole {
+        clear_outline(mut out.work.cropped)
+        crop(mut out.work.cropped, out.work.outline, size)
+        std.mem.swap(mut out.work.cropped, mut out.work.outline)
+    }
+    if out.work.outline.polygons.len() == 0 { return false }
+    let count = out.work.outline.len
+    let exact = points_box(out.work.outline.xs.view_of()[0..count], out.work.outline.ys.view_of()[0..count])
+    let left = exact.x0.floor()
+    let top = exact.y0.floor()
+    let w = (exact.x1.ceil() - left).to_u32()
+    let h = (exact.y1.ceil() - top).to_u32()
+    if w == 0 || h == 0 { return false }
+    out.x += left.to_i32()
+    out.y += top.to_i32()
+    out.w = w
+    out.h = h
+    move_points(mut out.work.outline, left, top)
+    find_runs(mut out.work, h)
+    true
+}
+
+priv fn transform_box(b: Bounds, m: dom.Affine) -> Bounds {
+    // Per axis: the smaller and the larger product of each term.
+    let ax = m.a * b.x0
+    let bx = m.a * b.x1
+    let cx = m.c * b.y0
+    let dx = m.c * b.y1
+    let ay = m.b * b.x0
+    let by = m.b * b.x1
+    let cy = m.d * b.y0
+    let dy = m.d * b.y1
+    Bounds {
+        x0: least(ax, bx) + least(cx, dx) + m.e, x1: most(ax, bx) + most(cx, dx) + m.e
+        y0: least(ay, by) + least(cy, dy) + m.f, y1: most(ay, by) + most(cy, dy) + m.f
+    }
+}
+
+/// The box around some points.
+@overflow(wrap)
+priv fn points_box(xs: [f32], ys: [f32]) -> Bounds {
+    let box = Bounds {}
+    let k: u64 = 0
+    if xs.len >= 8 && ys.len >= xs.len {
+        let x0 = std.simd.f32x8.load_slice(xs, 0)
+        let y0 = std.simd.f32x8.load_slice(ys, 0)
+        let x1 = x0
+        let y1 = y0
+        while k + 8 <= xs.len {
+            let x = std.simd.f32x8.load_slice(xs, k)
+            let y = std.simd.f32x8.load_slice(ys, k)
+            x0 = x0.min(x)
+            y0 = y0.min(y)
+            x1 = x1.max(x)
+            y1 = y1.max(y)
+            k += 8
+        }
+        box = Bounds { x0: x0.reduce_min(), y0: y0.reduce_min(), x1: x1.reduce_max(), y1: y1.reduce_max() }
+    }
+    while k < xs.len {
+        box.x0 = least(xs[k], box.x0)
+        box.x1 = most(xs[k], box.x1)
+        box.y0 = least(ys[k], box.y0)
+        box.y1 = most(ys[k], box.y1)
+        k += 1
+    }
+    box
+}
+
+@overflow(wrap)
+priv fn move_points(mut o: Outline, left: f32, top: f32) {
+    if left == 0.0 && top == 0.0 { return }
+    let n = o.len
+    let xs = o.xs.slice_mut(0, n + 8)
+    let ys = o.ys.slice_mut(0, n + 8)
+    let dx = std.simd.f32x8.splat(left)
+    let dy = std.simd.f32x8.splat(top)
+    let k: u64 = 0
+    while k < n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(xs, k) - dx, mut xs, k)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(ys, k) - dy, mut ys, k)
+        k += 8
+    }
+}
+
+/// Cuts every polygon into runs and files them under the row where they start.
+@overflow(wrap)
+priv fn find_runs(mut work: Work, h: u32) {
+    work.runs.clear()
+    work.starts.clear()
+    work.starts.reserve(h.to_u64())
+    for _ in 0..h { work.starts.push(NONE) }
+    let ys = work.outline.ys.view_of()[0..work.outline.len]
+    for r in work.outline.polygons {
+        // A polygon starts at a turn, so each run begins with a line that isn't level.
+        let a = r.from
+        while a + 1 < r.to {
+            let down = ys[a + 1] > ys[a]
+            let b = a + 1
+            if down {
+                while b + 1 < r.to && ys[b + 1] >= ys[b] { b += 1 }
+            } else {
+                while b + 1 < r.to && ys[b + 1] <= ys[b] { b += 1 }
+            }
+            let turn = b
+            // Level lines between two rows belong to neither.
+            while b > a && ys[b] == ys[b - 1] && ys[b] == ys[b].floor() { b -= 1 }
+            let top = if down { a } else { b }
+            let step = if down { 1u32 } else { std.u32.MAX }
+            let row = ys[top].to_u32()
+            if b > a && row < h {
+                let run = Run {
+                    at: top.to_u32() + step, last: (if down { b } else { a }).to_u32(), step
+                    winding: if down { 1 } else { -1 }, next: work.starts[row.to_u64()]
+                }
+                work.starts[row.to_u64()] = work.runs.len().to_u32()
+                work.runs.push(run)
+            }
+            a = turn
+        }
+    }
+}

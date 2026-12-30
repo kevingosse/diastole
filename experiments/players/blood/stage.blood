@@ -1,0 +1,349 @@
+/// The room: backdrop, the record with its sounding grooves, the arm, the queue and the deck title.
+namespace player
+
+pub const REG: u8 = 16
+pub const SEMI: u8 = 17
+pub const BOLD: u8 = 18
+pub const GLYPH: u8 = 19
+
+/// Where everything stands for this window size; `d` runs 0 (sleeve open) to 1 (deck).
+@derive(Copy) pub struct Geo { w: f32, h: f32, d: f32, side: f32, sx: f32, sy: f32, sw: f32, sh: f32, cx: f32, cy: f32, r: f32, hide: f32, floor: f32, low: f32 }
+
+pub const CONSOLE_H: f32 = 116.0
+
+fn geo(s: State, w: f32, h: f32) -> Geo {
+    let d = s.deck_k.x
+    let floor = h - CONSOLE_H
+    let side: f32 = if w < 1050.0 { 178.0 } else { 208.0 }
+    let sw = std.f32.clamp(w * 0.445, 396.0, 640.0)
+    let sx = side
+    let edge = sx + sw
+    // Shelved beside the sleeve, a third of the record still inside it.
+    let r0 = std.f32.max(120.0, std.f32.min((floor - 192.0) * 0.5, (w - edge) * 0.585))
+    let r1 = std.f32.max(140.0, std.f32.min((floor - 40.0) * 0.5, w * 0.275))
+    let r = std.f32.lerp(r0, r1, d)
+    let cx = std.f32.lerp(edge + r0 * 0.60, w - r1 - 30.0, d)
+    let cy = std.f32.lerp(20.0 + r0, floor * 0.5, d)
+    // In the sleeve while records are swapped; with no sleeve on screen it leaves to the right.
+    let into = edge - r0 - 8.0 - cx
+    let away = w + r1 + 20.0 - cx
+    let hide = std.f32.lerp(into, away, ui.clamp01(d))
+    Geo { w, h, d, side, sx, sy: std.f32.lerp(24.0, h + 30.0, ui.clamp01(d)), sw, sh: floor - 48.0, cx, cy, r, hide, floor, low: floor - std.f32.clamp(floor * 0.30, 130.0, 192.0) }
+}
+
+/// A `w` by `h` layer whose top left corner sits at (x, y) of the enclosing stack.
+@inline fn at(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fixed(x + w), h: .Fixed(y + h), pad: ui.Insets { left: x, top: y } }) { mut v =>
+        v.stack("in", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v => body(mut v) }
+    }
+}
+
+fn tx(mut v: ui.View<Msg>, c: ui.Color, pt: f32, face: u8) -> ui.StyleId { v.style(ui.Style { color: .Some(c), font: ui.Font.sized(pt, face) }) }
+
+/// `text` cut to `max_w` with an ellipsis; `View.text` wraps instead.
+fn fit(mut v: ui.View<Msg>, text: str, pt: f32, face: u8, max_w: f32) -> str {
+    let f = ui.Font.sized(pt, face)
+    if v.measure_text(text, f) <= max_w { return text.clone() }
+    let raw: [u8] = text
+    let n = raw.len()
+    while n > 1 {
+        n -= 1
+        if (raw[n] & 0xC0u8) == 0x80u8 { continue }
+        let cut = "${text[0..n]}…"
+        if v.measure_text(cut, f) <= max_w { return cut }
+    }
+    "…"
+}
+
+/// `text` broken at spaces into lines no wider than `max_w`.
+fn wrap_text(mut v: ui.View<Msg>, text: str, pt: f32, face: u8, max_w: f32) -> Vec<str> {
+    let f = ui.Font.sized(pt, face)
+    let raw: [u8] = text
+    let out: Vec<str> = []
+    let line: str = ""
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = at
+        while end < raw.len() && raw[end] != 32u8 { end += 1 }
+        let tried = if line.len() == 0 { text[at..end].clone() } else { "${line} ${text[at..end]}" }
+        if line.len() > 0 && v.measure_text(tried, f) > max_w {
+            out.push(move line)
+            line = text[at..end].clone()
+        } else {
+            line = move tried
+        }
+        at = end + 1
+    }
+    if line.len() > 0 { out.push(move line) }
+    out
+}
+
+pub fn songs(n: u64) -> str { if n == 1 { "1 song" } else { "$n songs" } }
+
+fn line_text(mut v: ui.View<Msg>, key: str, text: str, c: ui.Color, pt: f32, face: u8, max_w: f32) {
+    let shown = fit(mut v, text, pt, face, max_w)
+    let st = tx(mut v, c, pt, face)
+    v.text(key, shown, st)
+}
+
+fn glyph(mut v: ui.View<Msg>, key: str, ch: str, pt: f32, c: ui.Color) {
+    let st = v.style(ui.Style { color: .Some(c), font: ui.Font.aligned(pt, GLYPH, .Center), text_align: .Some(.Center) })
+    v.text(key, ch, st)
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let g = geo(s, v.width(), v.height())
+    let now = track_by_id(s.shown)
+    let e = ease_out(s.flood)
+    let new = inks(now.hue)
+    let old = inks(s.prev_hue)
+    let k = mix_inks(old, new, e)
+    let root = v.style(ui.Style { bg: .Some(if s.flood >= 1.0 { new.spot } else { old.spot }), clip_children: true })
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.key(.Space, ui.Mods {}, .Toggle)
+        v.key(.Right, ui.Mods {}, .Nudge(5.0))
+        v.key(.Left, ui.Mods {}, .Nudge(-5.0))
+        v.key(.Up, ui.Mods {}, .VolBy(0.05))
+        v.key(.Down, ui.Mods {}, .VolBy(-0.05))
+        v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods {}, .Next)
+        v.key(ui.KeyIn.Char { ch: 'p' }, ui.Mods {}, .Prev)
+        v.key(ui.KeyIn.Char { ch: 'd' }, ui.Mods {}, .Deck)
+        if g.d > 0.5 { v.key(.Escape, ui.Mods {}, .Deck) }
+        if s.flood < 1.0 {
+            // The new ink spreads from under the record until it covers the window.
+            let far = std.f32.hypot(std.f32.max(g.cx, g.w - g.cx), std.f32.max(g.cy, g.h - g.cy))
+            let fr = far * e + 1.0
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(g.cx - fr, g.cy - fr, fr * 2.0, fr * 2.0), fill: new.spot, radius: fr })
+        }
+        backdrop(s, g, k, mut v)
+        record(s, g, k, mut v)
+        queue(s, g, k, mut v)
+        if g.d > 0.02 { deck_title(s, g, k, mut v) }
+        if g.d < 0.985 {
+            sheet(s, g, k, mut v)
+            sidebar(s, g, k, mut v)
+        }
+        console(s, g, k, mut v)
+    }
+}
+
+/// Rings leaving the record at its own speed, thicker on the kick.
+fn backdrop(s: State, g: Geo, k: Inks, mut v: ui.View<Msg>) {
+    v.canvas("rings", ui.Size { w: g.w, h: g.floor }) { mut c, _ =>
+        // Few and wide apart: nine rings held about 20 fps on an integrated GPU, five about 28.
+        let step: f32 = 82.0
+        let drift = std.f32.rem_euclid(s.t * 9.0, step)
+        for j in 0..5 {
+            let far = j.to_f32() * step + drift
+            let a = ui.clamp01(1.0 - far / (step * 5.0)) * ui.clamp01(far / 30.0)
+            let ink = k.deep.with_alpha(0.50 * a)
+            let wide = 1.2 + s.kick * 9.0 * a * a
+            c.arc(ui.canvas.Pt.new(g.cx, g.cy), g.r + 8.0 + far, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: wide, ink })
+        }
+    }
+}
+
+fn record(s: State, g: Geo, k: Inks, mut v: ui.View<Msg>) {
+    let cx = g.cx + g.hide * smooth(s.ride)
+    let r = g.r
+    let left = cx - r
+    // Contact shadow, then the disc itself.
+    let shade = v.style(ui.Style { corners: .Circle, bg: .Some(k.ink), shadow_blur: 34.0, shadow_dy: 16.0, shadow_alpha: 0.42 })
+    at(mut v, "disc", left, g.cy - r, r * 2.0, r * 2.0) { mut v =>
+        v.on_click(.Deck)
+        v.describe_label("Turntable: open or close the deck")
+        v.rect("sh", ui.Box { style: shade, w: .Fixed(r * 2.0), h: .Fixed(r * 2.0) })
+        v.image("wax", ui.Size { w: r * 2.0, h: r * 2.0 }, s.vinyl)
+        let lr = r * 0.345
+        at(mut v, "lb", r - lr, r - lr, lr * 2.0, lr * 2.0) { mut v => v.image("art", ui.Size { w: lr * 2.0, h: lr * 2.0 }, s.label) }
+    }
+    // The visualiser: each groove is one band, low notes outside. Sound starts under the needle
+    // and trails off round the record, as far as it is loud; a dot holds each band's recent peak.
+    let live = 1.0 - smooth(s.ride)
+    v.canvas("grooves", ui.Size { w: g.w, h: g.floor }) { mut c, _ =>
+        let mid = ui.canvas.Pt.new(cx, g.cy)
+        let pitch = r * 0.575 / 48.0
+        let a0 = -std.f32.HALF_PI
+        for i in 0..48 {
+            let m = s.p.spectrum[i] * live
+            let gr = r * 0.955 - i.to_f32() * pitch
+            let ink = k.spot.mix_srgb(k.paper, ui.clamp01(m * 1.15))
+            if m > 0.012 {
+                c.arc(mid, gr, a0, a0 + m * 5.4, ui.canvas.StrokeStyle { width: pitch * 0.62, ink, tail_feather_px: 26.0 + gr * m * 1.6, caps: ui.CAP_ROUND })
+            }
+            let pk = s.peaks[i] * live
+            if pk > 0.03 {
+                let a = a0 + pk * 5.4 + 0.035
+                // A short line, not a short arc: it measured slightly cheaper on an integrated GPU.
+                let ca = std.f32.cos(a)
+                let sa = std.f32.sin(a)
+                let from = ui.canvas.Pt.new(mid.x + gr * ca, mid.y + gr * sa)
+                c.line(from, ui.canvas.Pt.new(from.x - 0.8 * sa, from.y + 0.8 * ca), ui.canvas.StrokeStyle { width: pitch * 0.62, ink: k.spot.with_alpha(0.75), caps: ui.CAP_ROUND })
+            }
+        }
+    }
+    arm(s, g, k, cx, mut v)
+}
+
+const GROOVE_OUT: f32 = 0.955
+const GROOVE_IN: f32 = 0.40
+
+/// A tangential arm, as on the Beogram 4000: it does not swing, it travels. Down the scale at
+/// the right edge as the track plays; drag it to seek.
+fn arm(s: State, g: Geo, k: Inks, cx: f32, mut v: ui.View<Msg>) {
+    let out = smooth(s.lift)
+    let y_of = std.f32.lerp(GROOVE_OUT, GROOVE_IN, s.needle)
+    let y = g.cy - g.r * y_of
+    let tip = std.f32.lerp(g.cx, g.w - 64.0, out)
+    let up = 3.0 + 5.0 * std.f32.max(s.raise, out)
+    let rail = g.w - 15.0
+    let top = g.cy - g.r * GROOVE_OUT
+    let bot = g.cy - g.r * GROOVE_IN
+    let secs = s.p.track().secs
+    v.canvas("rail", ui.Size { w: g.w, h: g.floor }) { mut c, _ =>
+        // The scale: a tick every ten seconds, a long one each minute.
+        let n = (secs / 10.0).to_u64()
+        for i in 0..(n + 1) {
+            let ty = std.f32.lerp(top, bot, i.to_f32() * 10.0 / secs)
+            let long = i % 6 == 0
+            let past = ty <= y + 0.5
+            c.line(ui.canvas.Pt.new(g.w - (if long { 13.0 } else { 7.0 }), ty), ui.canvas.Pt.new(g.w, ty), ui.canvas.StrokeStyle { width: 1.4, ink: k.ink.with_alpha(if past { 0.95 } else { 0.38 }) })
+        }
+        let shadow = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.34 }
+        c.line(ui.canvas.Pt.new(tip + 4.0, y + up), ui.canvas.Pt.new(rail, y + up), ui.canvas.StrokeStyle { width: 7.0, ink: shadow, caps: ui.CAP_ROUND })
+        c.line(ui.canvas.Pt.new(tip + 2.0, y + up), ui.canvas.Pt.new(tip + 34.0, y + up), ui.canvas.StrokeStyle { width: 15.0, ink: shadow, caps: ui.CAP_ROUND })
+        c.line(ui.canvas.Pt.new(tip + 18.0, y), ui.canvas.Pt.new(rail, y), ui.canvas.StrokeStyle { width: 6.0, ink: k.paper })
+        c.line(ui.canvas.Pt.new(tip + 18.0, y + 1.9), ui.canvas.Pt.new(rail, y + 1.9), ui.canvas.StrokeStyle { width: 1.4, ink: k.ink.with_alpha(0.22) })
+        // Head, finger lift, stylus.
+        c.line(ui.canvas.Pt.new(tip + 5.0, y), ui.canvas.Pt.new(tip + 32.0, y), ui.canvas.StrokeStyle { width: 15.0, ink: k.paper, caps: ui.CAP_ROUND })
+        c.line(ui.canvas.Pt.new(tip + 14.0, y), ui.canvas.Pt.new(tip + 30.0, y), ui.canvas.StrokeStyle { width: 5.0, ink: k.ink, caps: ui.CAP_ROUND })
+        c.line(ui.canvas.Pt.new(tip, y - 6.5), ui.canvas.Pt.new(tip, y + 6.5), ui.canvas.StrokeStyle { width: 2.4, ink: k.ink, caps: ui.CAP_ROUND })
+        // Carriage on the rail.
+        c.line(ui.canvas.Pt.new(rail, y - 11.0), ui.canvas.Pt.new(rail, y + 11.0), ui.canvas.StrokeStyle { width: 16.0, ink: k.ink, caps: ui.CAP_ROUND })
+        c.line(ui.canvas.Pt.new(rail - 4.0, y), ui.canvas.Pt.new(rail + 4.0, y), ui.canvas.StrokeStyle { width: 2.0, ink: k.spot, caps: ui.CAP_ROUND })
+    }
+    let bare = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()) })
+    at(mut v, "armhit", g.cx - 12.0, std.f32.max(0.0, y - 16.0), g.w - g.cx + 12.0, 32.0) { mut v =>
+        v.rect("h", ui.Box { style: bare, w: .Fill, h: .Fill })
+        v.on_drag { ev =>
+            let f = (GROOVE_OUT - (g.cy - ev.y) / g.r) / (GROOVE_OUT - GROOVE_IN)
+            match ev.kind {
+                .Start | .Move => .Some(.Scrub(f))
+                .End => .Some(.ScrubEnd)
+                .Cancel => .Some(.ScrubEnd)
+            }
+        }
+        v.describe_label("Tone arm")
+    }
+}
+
+/// Up next, printed straight on the wall under the record.
+fn queue(s: State, g: Geo, k: Inks, mut v: ui.View<Msg>) {
+    let edge = g.sx + g.sw
+    // It does not travel between its two places: it fades out of one and into the other.
+    let there = g.d > 0.5
+    let seen = if there { ui.clamp01(g.d * 2.6 - 1.6) } else { ui.clamp01(1.0 - g.d * 3.2) }
+    if seen <= 0.0 { return }
+    let x = if there { 48.0 } else { edge + 28.0 }
+    let y0 = g.cy + g.r + 20.0
+    let y = if there { g.low } else { y0 }
+    let w = if there { std.f32.max(200.0, g.w - g.r * 2.0 - 126.0) } else { g.w - edge - 56.0 }
+    let h = g.floor - y - 10.0
+    if h < 60.0 || w < 120.0 { return }
+    let n = s.p.queue.len()
+    let total: f32 = 0.0
+    for id in s.p.queue { total += TRACKS[(id - 1).to_u64()].secs }
+    at(mut v, if there { "queue-deck" } else { "queue" }, x, y, w, h) { mut v =>
+        v.col("q", ui.Box { h: .Fill, gap: 6.0, style: v.style(ui.Style { opacity: seen }) }) { mut v =>
+            v.row("hd", ui.Box { h: .Fixed(20.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+                let a = tx(mut v, k.ink, 13.0, BOLD)
+                let b = tx(mut v, k.mute, 12.0, REG)
+                v.text("t", "Up next", a)
+                v.text("n", if n == 0 { "nothing queued" } else { "${songs(n)}, ${mmss(total)}" }, b)
+            }
+            v.rect("ln", ui.Box { h: .Fixed(1.5), style: v.style(ui.Style { bg: .Some(k.ink) }) })
+            v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+                for i in 0..n { queue_row(s, k, i, w, mut v) }
+                if n == 0 {
+                    let hint = tx(mut v, k.mute, 13.0, REG)
+                    v.spacer("sp", .Fill, .Fixed(8.0))
+                    v.text("h", "Point at a song and press + to line it up.", hint)
+                }
+                v.spacer("end", .Fill, .Fixed(14.0))
+            }
+        }
+        // The list sinks into the wall instead of being cut.
+        at(mut v, "fade", 0.0, h - 22.0, w, 22.0) { mut v =>
+            v.rect("f", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { opacity: seen, gradient: .Some(ui.Gradient { from: k.spot.with_alpha(0.0), to: k.spot, vertical: true }) }) })
+        }
+    }
+}
+
+fn queue_row(s: State, k: Inks, i: u64, w: f32, mut v: ui.View<Msg>) {
+    let id = s.p.queue[i]
+    let twin: u64 = 0
+    for j in 0..i { if s.p.queue[j] == id { twin += 1 } }
+    let t = TRACKS[(id - 1).to_u64()]
+    let me = v.id_at("q${twin}", id.to_u64())
+    let hot = v.hover_within(me)
+    let st = v.style(ui.Style { hover_bg: .Some(k.ink.with_alpha(0.10)), bg: .Some(ui.Color.clear()), pressed_bg: .Some(k.ink.with_alpha(0.18)), radius: 3.0, transition: .Curve(motion.REFLOW.enter), fade_enter: true, fade_exit: true })
+    v.row_at("q${twin}", id.to_u64(), ui.Box { style: st, h: .Fixed(40.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 4.0, right: 6.0 } }) { mut v =>
+        v.on_click(.PlayQ(i))
+        v.image("c", ui.Size { w: 30.0, h: 30.0 }, s.covers[(id - 1).to_u64()])
+        v.col("tt", ui.Box { gap: 0.0 }) { mut v =>
+            line_text(mut v, "t", t.title, k.ink, 14.0, SEMI, w - 110.0)
+            line_text(mut v, "a", t.artist, k.mute, 11.5, REG, w - 110.0)
+        }
+        if hot {
+            v.stack("x", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.clear()), hover_bg: .Some(k.ink), hover_color: .Some(k.paper) }) }) { mut v =>
+                v.on_click(.DropQ(i))
+                v.describe_label("Remove from queue")
+                v.row("c", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.text("g", "\u{E711}", v.style(ui.Style { color: .Some(k.ink), hover_color: .Some(k.paper), inherit_hover: true, font: ui.Font.sized(10.0, GLYPH) }))
+                }
+            }
+        } else {
+            let d = tx(mut v, k.mute, 12.5, REG)
+            v.text("d", mmss(t.secs), d)
+        }
+    }
+}
+
+/// With the sleeve put away, the song gets the wall to itself.
+fn deck_title(s: State, g: Geo, k: Inks, mut v: ui.View<Msg>) {
+    let t = s.p.track()
+    let big = std.f32.clamp(g.w * 0.072, 52.0, 100.0)
+    let w = std.f32.max(200.0, g.w - g.r * 2.0 - 30.0 - 96.0)
+    let a = ui.clamp01(g.d * 1.6 - 0.6)
+    let slide = (1.0 - ui.clamp01(g.d)) * 60.0
+    let wrap = v.style(ui.Style { opacity: a })
+    at(mut v, "dt", 48.0, 40.0 + slide, w, std.f32.max(100.0, g.low - 50.0)) { mut v =>
+        v.col("c", ui.Box { style: wrap, h: .Fill, gap: 14.0 }) { mut v =>
+            v.row("bk", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0, right: 12.0 }, style: v.style(ui.Style { corners: .Capsule, bg: .Some(k.ink.with_alpha(0.10)), hover_bg: .Some(k.ink.with_alpha(0.22)), pressed_bg: .Some(k.ink.with_alpha(0.3)) }) }) { mut v =>
+                v.on_click(.Deck)
+                glyph(mut v, "g", "\u{E72B}", 11.0, k.ink)
+                let st = tx(mut v, k.ink, 13.0, SEMI)
+                v.text("t", "Back to the sleeve", st)
+            }
+            v.spacer("sp", .Fill, .Fixed(2.0))
+            let lines = wrap_text(mut v, t.title, big, BOLD, w)
+            let room = g.low - 40.0 - 200.0
+            while big > 30.0 && lines.len().to_f32() * big > room {
+                big = big * 0.94
+                lines = wrap_text(mut v, t.title, big, BOLD, w)
+            }
+            let ts = tx(mut v, k.ink, big, BOLD)
+            v.col("title", ui.Box {}) { mut v =>
+                for i in 0..lines.len() {
+                    // A new song's title comes in line by line.
+                    let e = ease_out((s.turn_t - 0.10 - 0.09 * i.to_f32()) / 0.5)
+                    v.row_ix(i, ui.Box { h: .Fixed(big * 0.98), pad: ui.Insets { left: (1.0 - e) * 70.0 }, style: v.style(ui.Style { opacity: e }) }) { mut v => v.text_box("l", lines[i], .Fill, .Fill, ts) }
+                }
+            }
+            let s1 = tx(mut v, k.ink, big * 0.30, SEMI)
+            v.text("artist", t.artist, s1)
+            let s2 = tx(mut v, k.mute, 15.0, REG)
+            v.text("meta", "${t.album}, ${t.year}. ${t.genre}.", s2)
+        }
+    }
+}

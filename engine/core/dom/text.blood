@@ -1,0 +1,47 @@
+namespace dom
+
+/// Fractions of the font size. Descent is positive, below the baseline.
+@derive(Copy, Eq, Show) @repr(C) pub struct FontMetrics {
+    pub ascent: f32 = 0.8, pub descent: f32 = 0.2, pub line_gap: f32 = 0.0
+    pub x_height: f32 = 0.5, pub cap_height: f32 = 0.7
+    /// Advance of the digit zero: the CSS unit `ch`.
+    pub zero: f32 = 0.5
+    pub underline_offset: f32 = 0.1, pub underline_thickness: f32 = 0.05
+    /// Another ascent and descent that fonts have. Canvases align text by them.
+    pub typo_ascent: f32 = 0.8, pub typo_descent: f32 = 0.2
+    /// Advance of "x", and width of the box around every glyph of the font. Text fields are that wide without CSS.
+    pub average: f32 = 0.5, pub widest: f32 = 1.0
+}
+
+/// One shaped glyph. `font` differs from the requested one when a fallback font supplied it.
+@derive(Copy, Eq, Show) @repr(C) pub struct Glyph {
+    pub font: u32 = 0, pub id: u32 = 0
+    /// Byte offset of its cluster in the shaped text.
+    pub at: u32 = 0
+    /// In px.
+    pub advance: f32 = 0.0, pub dx: f32 = 0.0, pub dy: f32 = 0.0
+}
+
+/// Fonts and shaping, supplied by the platform. Everything is unhinted and unrounded.
+pub service Text {
+    /// The best installed face for a CSS font-family list. Never fails: there is always a last resort.
+    fn font(families: view str, weight: f32, stretch: f32, italic: bool) -> u32
+    fn metrics(font: u32) -> FontMetrics
+    /// Appends the glyphs of `text`, left to right.
+    fn shape(font: u32, size: f32, features: u32, text: view str, mut out: Vec<Glyph>) -> ()
+}
+
+/// The Ahem test font: every character is a square of one em, 0.8 above the baseline and 0.2 below.
+/// Chromium has the same font in its layout tests, so both sides can be compared exactly.
+pub layer Text.Ahem: Text {
+    fn font(families: view str, weight: f32, stretch: f32, italic: bool) -> u32 { 1 }
+    fn metrics(font: u32) -> FontMetrics { FontMetrics { x_height: 0.8, cap_height: 0.8, zero: 1.0, average: 1.0 } }
+    fn shape(font: u32, size: f32, features: u32, text: view str, mut out: Vec<Glyph>) -> () {
+        let at: u64 = 0
+        while at < text.len() {
+            let c = std.text.decode_char(text, at)
+            out.push(Glyph { font: 1, id: 1, at: at.to_u32(), advance: size })
+            at += c.len
+        }
+    }
+}

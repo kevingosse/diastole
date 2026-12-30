@@ -1,0 +1,771 @@
+/// Builds a frame from the document.
+namespace paint
+
+pub struct Painter {
+    /// The frame just built.
+    pub frame: Frame = Frame {}
+    /// Something is drawn less sharply while it moves. Another frame is needed once it rests.
+    pub rough: bool = false
+    /// The system's scrollbar that's under the pointer.
+    pub bar: BarState = BarState {}
+    /// `Doc.edits` when the order was built, and whether something else made it wrong.
+    priv edits: u32 = 0, priv restructured: bool = true
+
+    priv places: Places = Places {}
+    priv order: Order = Order {}
+    /// The same for hit testing, built when it's needed.
+    priv hits: Order = Order { complete: true }, priv hits_outdated: bool = true
+    /// Number 0 isn't used.
+    priv drawings: Vec<Drawing> = []
+    /// Three per node, 0 when it has none: its box, what's in it, and its outline or scrollbars.
+    priv drawing_of: Vec<u32> = []
+    priv stamp: u64 = 0
+    priv shapes: Shapes = Shapes {}
+    priv artist: Artist = Artist {}
+    /// Per node, 0 when it has none.
+    priv canvas_of: Vec<u32> = [], priv canvases: Vec<CanvasContent> = []
+    /// Counts frames.
+    priv number: u64 = 0
+    /// What the steps of this frame and the last one drew.
+    priv records: Vec<Record> = [], priv old_records: Vec<Record> = [], priv windows: Vec<Window> = []
+    /// Per node: goes up when something changed that its drawings depend on. Starts at 1.
+    priv versions: Vec<u32> = []
+    priv changed: Vec<u32> = []
+    priv groups: Vec<Group> = []
+    /// What is being drawn on: number 0 is the window, others are in `Places.sheets`.
+    priv sheet: u32 = 0
+    priv marks: FieldMarks = FieldMarks {}
+}
+
+/// What the user is doing in a text field. Rectangles are in CSS px, from the corner of its border box, before scrolling.
+@derive(Eq, Show) pub struct FieldMarks {
+    pub node: u32 = 0
+    pub selection: Vec<dom.Rect> = []
+    /// Text that an input method is still working on.
+    pub unfinished: Vec<dom.Rect> = []
+    pub caret: Option<dom.Rect> = .None
+}
+
+/// A layer whose end hasn't been reached.
+@derive(Copy) priv struct Group {
+    priv node: u32 = 0, priv first: u32 = 0, priv cmd: u64 = 0, priv record: u64 = 0
+    /// The pixels covered by everything before instance `measured`.
+    priv extent: Bounds = NOTHING, priv measured: u32 = 0
+}
+
+pub fn Painter.new() -> Painter { Painter {} }
+
+/// Builds `p.frame`. Expects styles and boxes to be up to date, and clears the dirty bits.
+pub fn Painter.paint(mut p: Painter, mut d: dom.Doc) needs { Atlas, dom.Text, Words } {
+    std.mem.swap(mut p.records, mut p.old_records)
+    let old_width = p.frame.width
+    let old_height = p.frame.height
+    p.make_room(d)
+    p.find_changes(mut d)
+    if p.restructured || p.edits != d.edits {
+        p.order.build(d)
+        p.restructured = false
+        p.edits = d.edits
+        p.hits_outdated = true
+    }
+    // When the glyph texture runs full, it's emptied in the middle of a frame. Then everything is asked for again.
+    for _ in 0..3 {
+        let generation = Atlas.generation()
+        p.build(d)
+        if Atlas.generation() == generation { break }
+    }
+    for n in p.changed { d.nodes[n.to_u64()].dirty &= ~dom.DIRTY_MOVE }
+    p.changed.clear()
+    let resized = old_width != p.frame.width || old_height != p.frame.height
+    p.frame.damage = if resized { dom.Rect {} } else { damage(p.old_records, p.records, p.windows, p.places.clips[0].seen) }
+}
+
+/// One entry per node in every list.
+fn Painter.make_room(mut p: Painter, d: dom.Doc) {
+    if p.drawings.len() == 0 { p.drawings.push(Drawing {}) }
+    while p.versions.len() < d.nodes.len() {
+        p.versions.push(1)
+        for _ in 0..3 { p.drawing_of.push(0) }
+    }
+    while p.canvas_of.len() < d.nodes.len() { p.canvas_of.push(0) }
+}
+
+fn Painter.build(mut p: Painter, d: dom.Doc) needs { Atlas, dom.Text, Words } {
+    p.number += 1
+    p.records.clear()
+    p.windows.clear()
+    p.groups.clear()
+    p.rough = false
+    p.frame.clear(most((d.width * d.scale).round(), 0.0).to_u32(), most((d.height * d.scale).round(), 0.0).to_u32())
+    p.places.update(d, mut p.frame)
+    p.sheet = 0
+    let count = p.order.steps.len()
+    p.run(d, 0, count)
+}
+
+/// Draws some steps of the painting order.
+fn Painter.run(mut p: Painter, d: dom.Doc, from: u64, to: u64) needs { Atlas, dom.Text, Words } {
+    let i = from
+    while i < to {
+        let step = p.order.steps[i]
+        i += 1
+        match step.kind {
+            .Open => if style_of(d, step.node).opacity <= 0.0 { i = step.of.to_u64() + 1 } else { p.open(d, step.node) }
+            .Close => p.close(d, step.node)
+            .Turn => {
+                for piece in arrange(p.order.steps, p.places, d, i - 1) { p.surface(d, piece) }
+                i = step.of.to_u64() + 1
+            }
+            .TurnEnd => {}
+            _ => p.step(d, step)
+        }
+    }
+}
+
+/// The drawing in one of a node's three places, and whether it's still good. If not, it's empty now.
+fn Painter.drawing(mut p: Painter, n: u32, which: u64, now: Conditions) -> (u64, bool) {
+    let slot = 3 * n.to_u64() + which
+    if p.drawing_of[slot] == 0 {
+        p.drawing_of[slot] = p.drawings.len().to_u32()
+        p.drawings.push(Drawing {})
+    }
+    let at = p.drawing_of[slot].to_u64()
+    let same = p.drawings[at].made_for == now
+    if same && (!p.drawings[at].transient || p.drawings[at].drawn_at == p.number) { return (at, true) }
+    // What changed in the last frame as well will change in the next one too.
+    p.drawings[at].hot = !same && p.drawings[at].changed_at + 1 == p.number
+    if !same { p.drawings[at].changed_at = p.number }
+    p.drawings[at].drawn_at = p.number
+    p.stamp += 1
+    p.drawings[at].clear()
+    p.drawings[at].made_for = now
+    p.drawings[at].stamp = p.stamp
+    (at, false)
+}
+
+/// Replaces what canvas `n` shows. `text_from`: where `text` started in the block that the words refer to.
+pub fn Painter.set_canvas(mut p: Painter, mut d: dom.Doc, n: u32, words: [u32], move text: str, text_from: u32) {
+    p.make_room(d)
+    if p.canvas_of[n.to_u64()] == 0 {
+        p.canvases.push(CanvasContent {})
+        p.canvas_of[n.to_u64()] = p.canvases.len().to_u32()
+    }
+    let at = (p.canvas_of[n.to_u64()] - 1).to_u64()
+    p.canvases[at].words.clear()
+    p.canvases[at].words.reserve(words.len)
+    for w in words { p.canvases[at].words.push(w) }
+    p.canvases[at].text = move text
+    p.canvases[at].text_from = text_from
+    d.mark(n, dom.DIRTY_PAINT)
+}
+
+/// Frees what is kept for a node that has left the document.
+pub fn Painter.forget(mut p: Painter, n: u32) {
+    if n.to_u64() >= p.versions.len() { return }
+    for which in 0..3u64 {
+        let at = p.drawing_of[3 * n.to_u64() + which].to_u64()
+        if at != 0 { p.drawings[at] = Drawing {} }
+    }
+    let canvas = p.canvas_of[n.to_u64()].to_u64()
+    if canvas != 0 { p.canvases[canvas - 1] = CanvasContent {} }
+    p.shapes.forget(n)
+    if p.marks.node == n { p.marks = FieldMarks {} }
+}
+
+/// Walks to every node with a dirty bit, and notes what has to be drawn or ordered again.
+fn Painter.find_changes(mut p: Painter, mut d: dom.Doc) {
+    let n = dom.ROOT
+    while n != dom.NONE {
+        let bits = d.nodes[n.to_u64()].dirty
+        if bits & ~(dom.DIRTY_BELOW | dom.DIRTY_MOVE) != 0 { p.touch(d, n) }
+        if bits & ~dom.DIRTY_BELOW != 0 {
+            p.changed.push(n)
+            if p.order.outdated(d, n) { p.restructured = true }
+            // The shapes of an SVG are drawn together, so moving one is a change of the picture.
+            if node_of(d, n).role is .SvgChild { p.touch(d, n) }
+        }
+        d.nodes[n.to_u64()].dirty = bits & dom.DIRTY_MOVE
+        if bits & dom.DIRTY_BELOW != 0 && d.nodes[n.to_u64()].first != dom.NONE {
+            n = d.nodes[n.to_u64()].first
+            continue
+        }
+        while n != dom.NONE && d.nodes[n.to_u64()].next == dom.NONE { n = d.nodes[n.to_u64()].parent }
+        if n != dom.NONE { n = d.nodes[n.to_u64()].next }
+    }
+}
+
+/// What was on the screen is gone: the next frame counts as changed everywhere.
+pub fn Painter.forget_damage(mut p: Painter) { p.frame.width = 0 }
+
+/// Shows other marks from now on. Returns whether anything changed.
+pub fn Painter.mark_field(mut p: Painter, mut d: dom.Doc, move marks: FieldMarks) -> bool {
+    if marks == p.marks { return false }
+    for n in [p.marks.node, marks.node] { if n != dom.NONE && !(node_of(d, n).kind is .Free) { d.mark(n, dom.DIRTY_PAINT) } }
+    p.marks = move marks
+    true
+}
+
+/// Everything drawn for `n` is out of date. Inline elements are drawn by their block, shapes by their picture.
+pub fn Painter.touch(mut p: Painter, d: dom.Doc, n: u32) {
+    let at = n
+    while at != dom.NONE {
+        if at.to_u64() < p.versions.len() { p.versions[at.to_u64()] += 1 }
+        let part = node_of(d, at).kind is .Text || node_of(d, at).role is .SvgChild || is_inline(d, at) || style_of(d, at).display is .Contents
+        if !part { return }
+        at = node_of(d, at).parent
+    }
+}
+
+fn Painter.step(mut p: Painter, d: dom.Doc, step: Step) needs { Atlas, dom.Text, Words } {
+    let n = step.node
+    let place = p.places.of[n.to_u64()]
+    let space = p.places.spaces[place.space.to_u64()]
+    if space.hidden { return }
+    let box = box_of(d, n)
+    let k = d.scale
+    if step.kind is .Box | .Picture | .Outline | .Scrollbars {
+        let left = place.x.floor()
+        let top = place.y.floor()
+        let now = Conditions { x: place.x - left, y: place.y - top, w: box.w, h: box.h, version: p.versions[n.to_u64()] }
+        // Scrollbars also depend on the scroll position and on the size of what is scrolled.
+        if step.kind is .Scrollbars {
+            let hot: u32 = if p.bar.node != n { 0 } else { match p.bar.spot { .None => 0, .Back => 1, .Before => 2, .Thumb => 3, .After => 4, .Forth => 5 } + (if p.bar.vertical { 8 } else { 0 }) }
+            now = Conditions { a: node_of(d, n).scroll_x, b: node_of(d, n).scroll_y, c: box.scroll_w, d: box.scroll_h, generation: hot, ..now }
+        }
+        let (at, good) = p.drawing(n, match step.kind { .Box => 0, .Picture => 1, _ => 2 }, now)
+        if !good {
+            match step.kind {
+                .Box => draw_box(d, n, now.x, now.y, mut p.drawings[at])
+                .Picture => draw_picture(d, n, now.x, now.y, mut p.drawings[at])
+                .Outline => draw_outline(d, n, now.x, now.y, mut p.drawings[at])
+                _ => draw_scrollbars(d, n, now.x, now.y, p.bar, mut p.drawings[at])
+            }
+        }
+        p.put(step, at, place, space, left, top, if step.kind is .Picture { place.inner_clip } else { place.clip })
+        return
+    }
+    // Content, measured on screen.
+    let m = space.to_device
+    // Like the box around it, a drawing starts on a whole pixel, but it isn't stretched to end on one. So does Chromium.
+    let from = if step.kind is .Lines { m.at(dom.Point { x: place.inner_x, y: place.inner_y }) } else { m.at(dom.Point { x: snap(place.x), y: snap(place.y) }) }
+    let left = from.x.floor()
+    let top = from.y.floor()
+    let now = Conditions { x: from.x - left, y: from.y - top, w: box.w, h: box.h, a: m.a, b: m.b, c: m.c, d: m.d, generation: Atlas.generation(), moving: space.moving, version: p.versions[n.to_u64()] }
+    let (at, good) = p.drawing(if step.of == dom.NONE { n } else { step.of }, 1, now)
+    if !good {
+        let onto = Onto { m: dom.Affine { e: 0.0, f: 0.0, ..m }, x: now.x, y: now.y, k, moving: space.moving }
+        match step.kind {
+            .Lines => {
+                let marked = step.of == dom.NONE && p.marks.node == n
+                if marked { draw_marks(p.marks.selection, style_of(d, n).text.selected_background ?? SELECTED, onto, mut p.drawings[at]) }
+                draw_lines(d, n, step.of, p.marks.selection.view_of()[0..(if marked { p.marks.selection.len() } else { 0 })], onto, mut p.drawings[at])
+                if marked {
+                    let s = style_of(d, n)
+                    draw_marks(p.marks.unfinished, s.text.color, onto, mut p.drawings[at])
+                    if p.marks.caret is .Some(caret) { draw_marks([caret], s.text.caret_color ?? s.text.color, onto, mut p.drawings[at]) }
+                }
+            }
+            .Svg => { let hot = p.drawings[at].hot; draw_svg(mut p.shapes, d, n, onto, hot, mut p.drawings[at]) }
+            _ => {
+                let content = p.canvas_of[n.to_u64()].to_u64()
+                let hot = p.drawings[at].hot
+                if content != 0 { p.artist.draw(p.canvases[content - 1], d, n, onto, hot, mut p.drawings[at]) }
+            }
+        }
+    }
+    if p.drawings[at].rough { p.rough = true }
+    let clip = if step.of == dom.NONE { place.inner_clip } else { p.places.of[step.of.to_u64()].clip }
+    p.put(step, at, place, space, left, top, clip)
+}
+
+/// Copies drawing number `at` into the frame, with (x, y) added, and records it.
+fn Painter.put(mut p: Painter, step: Step, at: u64, place: Place, space: Space, x: f32, y: f32, clip: u32) {
+    let g = p.drawings[at]
+    if g.insts.len() == 0 { return }
+    let box = Bounds { x0: g.seen.x0 + x, y0: g.seen.y0 + y, x1: g.seen.x1 + x, y1: g.seen.y1 + y }
+    let on_screen = if g.on_screen { box } else { box.through(space.to_device) }
+    let seen = Bounds { x0: on_screen.x0 - 1.0, y0: on_screen.y0 - 1.0, x1: on_screen.x1 + 1.0, y1: on_screen.y1 + 1.0 }.common(p.places.clips[clip.to_u64()].seen)
+    if seen.empty() { return }
+    let content = mix_in(mix_f32(mix_f32(g.stamp, x), y), p.places.clips[clip.to_u64()].content)
+    if !g.on_screen { content = mix_affine(content, space.to_device) }
+    p.record(step.kind, step.node, content, seen)
+    copy(g, place.space, space, x, y, on_screen, clip, p.places.clips, mut p.frame)
+}
+
+/// Copies a drawing into the frame, with (x, y) added.
+fn copy(g: Drawing, space_index: u32, space: Space, x: f32, y: f32, on_screen: Bounds, clip: u32, clips: [Clip], mut f: Frame) {
+    // Clips that don't touch it are left out. This is the usual case, and saves work for every pixel.
+    let cut = clip
+    while cut != 0 {
+        let c = clips[cut.to_u64()]
+        if c.plain {
+            if c.seen.holds(on_screen) { cut = 0 }
+            break
+        }
+        if !(c.across.holds(on_screen) || c.down.holds(on_screen)) { break }
+        cut = f.clips[cut.to_u64()].parent
+    }
+
+    let whole = g.on_screen || space.whole
+    let frame = if g.on_screen { 0 } else { space_index }
+    let first_xform = f.xforms.len().to_u32() - 1
+    let first_clip = f.clips.len().to_u32() - 1
+    let first_paint = f.paints.len().to_u32() - 1
+    let first_stop = f.stops.len().to_u32()
+    let first_point = f.points.len().to_u32()
+    let shift = dom.Affine.translate(x, y)
+    for m in g.xforms {
+        let moved = shift.mul(m)
+        f.xforms.push(Xform { m: if g.on_screen { moved } else { space.to_device.mul(moved) } })
+    }
+    if g.clips.len() != 0 {
+        let back = dom.Affine.translate(-x, -y).mul(if g.on_screen { dom.Affine {} } else { space.to_device.inverse() ?? dom.Affine { a: 0.0, d: 0.0, e: -1000000.0 } })
+        for c in g.clips { f.clips.push(ClipShape { inverse: c.inverse.mul(back), parent: if c.parent == 0 { cut } else { c.parent + first_clip }, first: c.first + first_point, ..c }) }
+        for q in g.points { f.points.push(q) }
+    }
+    for q in g.paints {
+        let r = GradientPaint { first: q.first + first_stop, pad0: 0.0, ..q }
+        if q.pad0 == 0.0 {
+            r.p = r.p + (if q.kind == LINEAR { f4(x, y, x, y) } else { f4(x, y, 0.0, 0.0) })
+            if r.tile.lane(2) != 0.0 { r.tile = r.tile + f4(x, y, 0.0, 0.0) }
+        }
+        f.paints.push(r)
+    }
+    for s in g.stops { f.stops.push(s) }
+
+    let first = f.insts.len().to_u32()
+    f.insts.reserve(g.insts.len())
+    let by = f4(x, y, 0.0, 0.0)
+    let by_line = f4(x, y, x, y)
+    for i in g.insts {
+        let c = i
+        if c.xform == 0 {
+            c.rect = c.rect + (if c.kind & 0xff == LINE { by_line } else { by })
+            c.xform = frame
+            if !whole { c.kind &= ~NO_AA }
+        } else {
+            c.xform += first_xform
+            c.kind &= ~NO_AA
+        }
+        c.clip = if c.clip == 0 { cut } else { c.clip + first_clip }
+        if c.paint != 0 { c.paint += first_paint }
+        f.insts.push(c)
+    }
+    if g.cmds.len() == 0 {
+        f.draw(first, g.insts.len().to_u32(), BLEND_NORMAL)
+        return
+    }
+    let first_filter = f.filters.len().to_u32()
+    for step in g.filters { f.filters.push(step) }
+    for c in g.cmds {
+        if c.op == DRAW {
+            f.draw(c.first + first, c.count, c.blend)
+            continue
+        }
+        let r = c
+        r.x += x
+        r.y += y
+        r.first = c.first + first_filter
+        r.clip = if c.clip == 0 { cut } else { c.clip + first_clip }
+        f.cmds.push(r)
+    }
+}
+
+/// Draws instances, in one command with the ones before if possible.
+fn Frame.draw(mut f: Frame, first: u32, count: u32, blend: u32) {
+    if count == 0 { return }
+    if f.cmds.len() != 0 {
+        let last = f.cmds.len() - 1
+        if f.cmds[last].op == DRAW && f.cmds[last].blend == blend && f.cmds[last].first + f.cmds[last].count == first {
+            f.cmds[last].count += count
+            return
+        }
+    }
+    f.cmds.push(Cmd { op: DRAW, first, count, blend })
+}
+
+// ---------------------------------------------------------------- groups
+
+fn Painter.open(mut p: Painter, d: dom.Doc, n: u32) needs { Atlas } {
+    let s = style_of(d, n)
+    if s.backdrop_filters.len() != 0 {
+        let place = p.places.of[n.to_u64()]
+        let box = box_of(d, n)
+        let k = d.scale
+        let b = Bounds { x0: snap(place.x), y0: snap(place.y), x1: snap(place.x + box.w * k), y1: snap(place.y + box.h * k) }
+        let clip = p.places.cut(mut p.frame, place.space, place.clip, b, Radii.of(s, box.w * k, box.h * k, k))
+        let seen = b.through(p.places.spaces[place.space.to_u64()].to_device).common(p.places.clips[clip.to_u64()].seen)
+        // On a sheet of its own, that has been done before the sheet began.
+        if p.groups.len() == 0 || p.groups[p.groups.len() - 1].node != n { p.filter_behind(s, n, clip, seen, k) }
+    }
+    p.start_layer(n)
+}
+
+fn Painter.start_layer(mut p: Painter, n: u32) {
+    p.measure()
+    let count = p.frame.insts.len().to_u32()
+    p.groups.push(Group { node: n, first: count, measured: count, cmd: p.frame.cmds.len(), record: p.records.len() })
+    p.frame.cmds.push(Cmd { op: PUSH })
+}
+
+/// Adds what has been drawn meanwhile to the extent of the innermost layer.
+fn Painter.measure(mut p: Painter) {
+    if p.groups.len() == 0 { return }
+    let g = p.groups[p.groups.len() - 1]
+    let count = p.frame.insts.len().to_u32()
+    for i in g.measured..count { g.extent = g.extent.around(bounds_of(p.frame.insts[i.to_u64()], p.frame.xforms)) }
+    g.measured = count
+    p.groups[p.groups.len() - 1] = g
+}
+
+/// The same for a finished layer inside of it, which covers `seen`.
+fn Painter.layer_done(mut p: Painter, seen: Bounds) {
+    if p.groups.len() == 0 { return }
+    let last = p.groups.len() - 1
+    p.groups[last].extent = p.groups[last].extent.around(seen)
+    p.groups[last].measured = p.frame.insts.len().to_u32()
+}
+
+/// `seen`: on what is being drawn on.
+fn Painter.record(mut p: Painter, kind: StepKind, node: u32, content: u64, seen: Bounds) {
+    p.records.push(Record { kind, node, content, seen: p.places.in_window(p.sheet, seen) })
+}
+
+/// backdrop-filter. `k`: device pixels per CSS px, for the blur.
+fn Painter.filter_behind(mut p: Painter, s: dom.Style, n: u32, clip: u32, seen: Bounds, k: f32) {
+    if seen.empty() { return }
+    let first = p.frame.filters.len().to_u32()
+    let reach = add_filters(s.backdrop_filters, k, mut p.frame.filters)
+    p.windows.push(Window { seen: p.places.in_window(p.sheet, seen), reach })
+    p.record(.Open, n, mix_f32(mix_in(p.places.clips[clip.to_u64()].content, p.versions[n.to_u64()].to_u64()), s.opacity), seen)
+    p.frame.cmds.push(Cmd { op: BACKDROP, first, count: p.frame.filters.len().to_u32() - first, x: seen.x0, y: seen.y0, w: seen.x1 - seen.x0, h: seen.y1 - seen.y0, clip, opacity: s.opacity })
+}
+
+/// Draws a part of a scene: directly, or flat onto a sheet that is put on the canvas at an angle.
+fn Painter.surface(mut p: Painter, d: dom.Doc, piece: Piece) needs { Atlas, dom.Text, Words } {
+    let n = piece.node
+    let number = p.places.spaces[p.places.of[n.to_u64()].space.to_u64()].sheet
+    if number == p.sheet {
+        p.run(d, piece.first, piece.end)
+        return
+    }
+    let s = style_of(d, n)
+    let sheet = p.places.sheets[number.to_u64()]
+    let canvas = p.places.clips[sheet.clip.to_u64()].seen
+    let first_step = p.order.steps[piece.first]
+    let grouped = first_step.kind is .Open && first_step.node == n
+    if canvas.empty() || (grouped && s.opacity <= 0.0) { return }
+    if grouped && s.backdrop_filters.len() != 0 { p.filter_behind_sheet(d, n, sheet) }
+    // The element's own group and the sheet are one layer, unless there's a mask, which is cut off on the sheet.
+    let one = grouped && s.masks.len() == 0
+    p.start_layer(n)
+    let outside = p.sheet
+    p.sheet = number
+    p.run(d, if one { piece.first + 1 } else { piece.first }, if one { piece.end - 1 } else { piece.end })
+    p.measure()
+    p.sheet = outside
+    let group = p.groups.pop() ?? Group {}
+    let first = p.frame.filters.len()
+    let reach = if one { add_filters(s.filters, d.scale * sheet.scale, mut p.frame.filters) } else { 0.0 }
+    let e = group.extent.common(p.places.clips[sheet.root.to_u64()].seen)
+    // One transparent pixel all around makes the edges smooth.
+    let flat = Bounds { x0: (e.x0 - reach).floor() - 1.0, y0: (e.y0 - reach).floor() - 1.0, x1: (e.x1 + reach).ceil() + 1.0, y1: (e.y1 + reach).ceil() + 1.0 }
+    let whole = if e.empty() { Bounds {} } else { sheet.onto.around(flat) }
+    let seen = whole.common(canvas)
+    if seen.empty() || p.frame.cmds.len() == group.cmd + 1 {
+        p.frame.cmds.truncate(group.cmd)
+        p.frame.filters.truncate(first)
+        p.layer_done(NOTHING)
+        return
+    }
+    seen = Bounds { x0: seen.x0.floor(), y0: seen.y0.floor(), x1: seen.x1.ceil(), y1: seen.y1.ceil() }
+    let step = FilterStep { kind: SHEET }
+    let look: u64 = p.places.clips[sheet.clip.to_u64()].content
+    for i in 0..9u64 {
+        step.m[i] = sheet.from.m[i]
+        look = mix_f32(look, sheet.from.m[i])
+    }
+    p.frame.filters.push(step)
+    let blend = if one { blend_number(s.blend) } else { BLEND_NORMAL }
+    let opacity: f32 = if one { s.opacity } else { 1.0 }
+    p.frame.cmds[group.cmd] = Cmd { op: PUSH, x: flat.x0, y: flat.y0, w: flat.x1 - flat.x0, h: flat.y1 - flat.y0 }
+    p.frame.cmds.push(Cmd {
+        op: POP, first: first.to_u32(), count: (p.frame.filters.len() - first).to_u32(), blend, opacity, x: seen.x0, y: seen.y0, w: seen.x1 - seen.x0, h: seen.y1 - seen.y0
+        clip: if p.places.clips[sheet.clip.to_u64()].plain && canvas.holds(whole) { 0 } else { sheet.clip }
+    })
+    p.layer_done(seen)
+    // Stands for the angle. What is on the sheet has records of its own.
+    let filtered = one && s.filters.len() != 0
+    p.record(.Turn, n, mix_in(mix_f32(mix_in(look, blend.to_u64()), opacity), if filtered { p.versions[n.to_u64()].to_u64() } else { 0 }), seen)
+    let last = p.records.len() - 1
+    p.records[last].spreads = filtered
+}
+
+/// backdrop-filter of an element on a sheet. What it filters is behind the sheet, so it comes before that.
+fn Painter.filter_behind_sheet(mut p: Painter, d: dom.Doc, n: u32, sheet: Sheet) {
+    let s = style_of(d, n)
+    let box = box_of(d, n)
+    let k = d.scale * sheet.scale
+    let w = box.w * k
+    let h = box.h * k
+    let first = p.frame.points.len()
+    let b = outline_on_canvas(sheet.onto, w, h, Radii.of(s, w, h, k), mut p.frame.points)
+    let seen = b.common(p.places.clips[sheet.clip.to_u64()].seen)
+    if seen.empty() { return }
+    // Browsers blur in the plane of the sheet. This is as strong on average.
+    let area: f32 = 0.0
+    let a = p.frame.points[p.frame.points.len() - 1]
+    for q in p.frame.points.view_of()[first..] {
+        area += (a.x * q.y - q.x * a.y) * 0.5
+        a = q
+    }
+    let shape = ClipShape { kind: CLIP_POLYGON, parent: sheet.clip, x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0, first: first.to_u32(), count: (p.frame.points.len() - first).to_u32() }
+    let clip = p.places.add_clip(mut p.frame, shape, seen, false)
+    p.filter_behind(s, n, clip, seen, k * (area.abs() / most(w * h, 1.0)).sqrt())
+}
+
+fn Painter.close(mut p: Painter, d: dom.Doc, n: u32) needs { Atlas } {
+    p.measure()
+    let group = p.groups.pop() ?? Group {}
+    let s = style_of(d, n)
+    let drawn = p.frame.cmds.len() - group.cmd - 1
+    if drawn == 0 {
+        p.frame.cmds.truncate(group.cmd)
+        return
+    }
+    let count = p.frame.insts.len().to_u32() - group.first
+    let blend = blend_number(s.blend)
+    let inside = NOTHING
+    for r in p.records.view_of()[group.record..] { inside = inside.around(r.seen) }
+    // The version stands for filters and masks, which have no other trace here.
+    let look = mix_in(mix_f32(blend.to_u64(), s.opacity), if s.filters.len() + s.masks.len() == 0 { 0 } else { p.versions[n.to_u64()].to_u64() })
+    let record = Record { kind: .Close, node: n, content: look, seen: inside, spreads: s.filters.len() != 0 }
+    let simple = drawn == 1 && p.frame.cmds[group.cmd + 1].op == DRAW && p.frame.cmds[group.cmd + 1].blend == BLEND_NORMAL && s.filters.len() == 0 && s.masks.len() == 0
+    let mode_ok = blend == BLEND_NORMAL || blend == BLEND_MULTIPLY || blend == BLEND_SCREEN || blend == BLEND_PLUS_LIGHTER
+    if simple && mode_ok && (s.opacity >= 1.0 && blend == BLEND_NORMAL || apart(p.frame, group.first, count)) {
+        // Nothing overlaps, so each instance can be blended by itself.
+        for i in group.first..group.first + count { p.frame.insts[i.to_u64()].opacity *= s.opacity }
+        p.frame.cmds.truncate(group.cmd)
+        p.frame.draw(group.first, count, blend)
+        p.records.push(record)
+        return
+    }
+    let place = p.places.of[n.to_u64()]
+    let clip: u32 = 0
+    let extent = group.extent
+    let window = p.places.clips[p.places.sheets[p.sheet.to_u64()].root.to_u64()].seen
+    let masked = s.masks.len() != 0
+    if masked && s.filters.len() != 0 {
+        // The mask cuts what the filters have made, so they need a layer of their own inside this one.
+        let first = p.frame.filters.len().to_u32()
+        let reach = add_filters(s.filters, d.scale, mut p.frame.filters)
+        extent = extent.common(window.grown(reach)).grown(reach).whole()
+        if extent.empty() { extent = Bounds { x0: window.x0, y0: window.y0, x1: window.x0 + 1.0, y1: window.y0 + 1.0 } }
+        p.frame.cmds.insert(group.cmd, Cmd { op: PUSH }) ?? {}
+        p.frame.cmds[group.cmd + 1] = Cmd { op: PUSH, x: extent.x0, y: extent.y0, w: extent.x1 - extent.x0, h: extent.y1 - extent.y0 }
+        p.frame.cmds.push(Cmd { op: POP, first, count: p.frame.filters.len().to_u32() - first, x: extent.x0, y: extent.y0, w: extent.x1 - extent.x0, h: extent.y1 - extent.y0 })
+    }
+    if masked { clip = p.mask(d, n, place) }
+    let seen = extent.common(p.places.clips[(if clip == 0 { place.clip } else { clip }).to_u64()].seen)
+    let first = p.frame.filters.len().to_u32()
+    let reach = if masked { 0.0 } else { add_filters(s.filters, d.scale, mut p.frame.filters) }
+    seen = Bounds { x0: (seen.x0 - reach).floor(), y0: (seen.y0 - reach).floor(), x1: (seen.x1 + reach).ceil(), y1: (seen.y1 + reach).ceil() }
+    // A filter needs to see a little beyond the window, but nothing else does.
+    seen = seen.common(Bounds { x0: window.x0 - reach, y0: window.y0 - reach, x1: window.x1 + reach, y1: window.y1 + reach })
+    if seen.empty() {
+        p.frame.cmds.truncate(group.cmd)
+        p.layer_done(NOTHING)
+        return
+    }
+    p.layer_done(seen)
+    if record.spreads { record.seen = p.places.in_window(p.sheet, seen) }
+    p.records.push(record)
+    p.frame.cmds[group.cmd] = Cmd { op: PUSH, x: seen.x0, y: seen.y0, w: seen.x1 - seen.x0, h: seen.y1 - seen.y0 }
+    p.frame.cmds.push(Cmd { op: POP, first, count: p.frame.filters.len().to_u32() - first, blend, opacity: s.opacity, clip, x: seen.x0, y: seen.y0, w: seen.x1 - seen.x0, h: seen.y1 - seen.y0 })
+}
+
+/// mask-image: multiplies what the group has drawn so far with the mask's transparency. Returns the clip to its area.
+fn Painter.mask(mut p: Painter, d: dom.Doc, n: u32, place: Place) -> u32 needs { Atlas } {
+    let s = style_of(d, n)
+    let box = box_of(d, n)
+    let k = d.scale
+    let outer = Bounds { x0: snap(place.x), y0: snap(place.y), x1: snap(place.x + box.w * k), y1: snap(place.y + box.h * k) }
+    let e = borders_px(box.border, k)
+    let inset = dom.Edges { top: e.top + box.padding.top * k, right: e.right + box.padding.right * k, bottom: e.bottom + box.padding.bottom * k, left: e.left + box.padding.left * k }
+    let boxes = Boxes {
+        outer, radii: Radii.of(s, box.w * k, box.h * k, k), edges: e, inset
+        padding: Bounds { x0: outer.x0 + e.left, y0: outer.y0 + e.top, x1: outer.x1 - e.right, y1: outer.y1 - e.bottom }
+        content: Bounds { x0: outer.x0 + inset.left, y0: outer.y0 + inset.top, x1: outer.x1 - inset.right, y1: outer.y1 - inset.bottom }
+    }
+    // What a mask multiplies has its round corners from the clip already.
+    let square = Boxes { radii: Radii {}, ..boxes }
+    let lowest = s.masks.len() - 1
+    let gradients = true
+    for layer in s.masks { if !(layer.image is .Gradient(_)) { gradients = false } }
+    let all_meet = true
+    for i in 0..lowest { if !(s.masks[i].mix is .Intersect) || !(s.masks[i].clip is .BorderBox) { all_meet = false } }
+    // Only gradients fill their box. Around a picture's tiles there may be room that has to disappear.
+    if all_meet && gradients {
+        let clip = place.clip
+        for layer in s.masks {
+            let (to, corners) = boxes.pick(layer.clip)
+            p.mask_layer(layer, s, square, place, k, BLEND_DEST_IN)
+            clip = p.places.cut(mut p.frame, place.space, clip, to, corners)
+        }
+        return clip
+    }
+    let mix = s.masks[0].mix
+    let whole = s.masks[0].clip is .BorderBox
+    // Nearly always a hole in the middle that leaves only a border. What the upper mask covers is simply taken out.
+    let hole = lowest == 1 && lets_all_through(s.masks[1]) && (mix is .Exclude || mix is .Subtract && !whole && is_opaque(s.masks[0]))
+    if gradients && (hole || lowest == 1 && mix is .Subtract && whole) {
+        let kept: u64 = if hole { 1 } else { 0 }
+        let (to, corners) = boxes.pick(s.masks[kept].clip)
+        p.mask_layer(s.masks[kept], s, square, place, k, BLEND_DEST_IN)
+        p.mask_layer(s.masks[1 - kept], s, boxes, place, k, BLEND_DEST_OUT)
+        return p.places.cut(mut p.frame, place.space, place.clip, to, corners)
+    }
+    let seen = outer.through(p.places.spaces[place.space.to_u64()].to_device)
+    p.open_mask(seen)
+    p.combine_masks(0, s, boxes, place, k, seen)
+    p.close_mask(seen, BLEND_DEST_IN)
+    place.clip
+}
+
+fn Painter.open_mask(mut p: Painter, seen: Bounds) { p.frame.cmds.push(Cmd { op: PUSH, x: seen.x0, y: seen.y0, w: seen.x1 - seen.x0, h: seen.y1 - seen.y0 }) }
+fn Painter.close_mask(mut p: Painter, seen: Bounds, blend: u32) {
+    p.frame.cmds.push(Cmd { op: POP, blend, x: seen.x0, y: seen.y0, w: seen.x1 - seen.x0, h: seen.y1 - seen.y0 })
+}
+
+/// Draws what the mask layers from `i` down come to into an empty layer.
+fn Painter.combine_masks(mut p: Painter, i: u64, s: dom.Style, boxes: Boxes, place: Place, k: f32, seen: Bounds) needs { Atlas } {
+    let layer = s.masks[i]
+    let lowest = i + 1 == s.masks.len()
+    if !lowest { p.combine_masks(i + 1, s, boxes, place, k, seen) }
+    let mix = if lowest { dom.MaskMix.Add } else { layer.mix }
+    let blend = match mix { .Add => BLEND_NORMAL, .Exclude => BLEND_XOR, .Intersect => BLEND_DEST_IN, .Subtract => BLEND_SOURCE_OUT }
+    // A gradient fills its box, and like in Chromium nothing changes outside of that. Between the tiles of a picture there
+    // may be nothing, where all has to go. Only a layer of its own does that.
+    let apart = mix is .Intersect | .Subtract && !(layer.image is .Gradient(_))
+    if apart { p.open_mask(seen) }
+    p.mask_layer(layer, s, boxes, place, k, if apart { BLEND_NORMAL } else { blend })
+    if apart { p.close_mask(seen, blend) }
+}
+
+/// Whether a mask leaves everything as it is.
+fn lets_all_through(layer: dom.Backdrop) -> bool { layer.clip is .BorderBox && is_opaque(layer) }
+/// Whether a mask leaves everything in its box as it is.
+fn is_opaque(layer: dom.Backdrop) -> bool {
+    if layer.repeat_x is .NoRepeat | .Space || layer.repeat_y is .NoRepeat | .Space { return false }
+    if layer.image is .Gradient(g) {
+        for stop in g.stops { if stop.color.a < 1.0 { return false } }
+        return true
+    }
+    false
+}
+
+fn Painter.mask_layer(mut p: Painter, layer: dom.Backdrop, s: dom.Style, boxes: Boxes, place: Place, k: f32, blend: u32) needs { Atlas } {
+    let g = Drawing {}
+    let _ = draw_backdrop(layer, s, boxes, k, mut g)
+    // Always a command of its own, because of the blend mode.
+    let cmds = p.frame.cmds.len()
+    let before = if cmds != 0 { p.frame.cmds[cmds - 1].count } else { 0 }
+    let first = p.frame.insts.len()
+    let space = p.places.spaces[place.space.to_u64()]
+    copy(g, place.space, space, 0.0, 0.0, boxes.outer.through(space.to_device), 0, p.places.clips, mut p.frame)
+    p.frame.cmds.truncate(cmds)
+    if cmds != 0 { p.frame.cmds[cmds - 1].count = before }
+    p.frame.draw(first.to_u32(), (p.frame.insts.len() - first).to_u32(), blend)
+}
+
+/// Whether no two of these instances cover the same pixel. Glyphs of a text count as apart.
+fn apart(f: Frame, first: u32, count: u32) -> bool {
+    if count == 1 { return true }
+    let glyphs = true
+    for i in first..first + count { if f.insts[i.to_u64()].kind & 0xff != GLYPH { glyphs = false } }
+    if glyphs { return true }
+    if count > 24 { return false }
+    for i in first..first + count {
+        let a = bounds_of(f.insts[i.to_u64()], f.xforms)
+        for j in i + 1..first + count { if !a.common(bounds_of(f.insts[j.to_u64()], f.xforms)).empty() { return false } }
+    }
+    true
+}
+
+/// The device pixels an instance can touch.
+fn bounds_of(i: Inst, xforms: [Xform]) -> Bounds { bounds_with(i, xforms[i.xform.to_u64()].m) }
+fn bounds_with(i: Inst, m: dom.Affine) -> Bounds {
+    let x = i.rect.lane(0)
+    let y = i.rect.lane(1)
+    let z = i.rect.lane(2)
+    let w = i.rect.lane(3)
+    let kind = i.kind & 0xff
+    let b = match kind {
+        GLYPH => return Bounds { x0: x, y0: y, x1: x + z, y1: y + w }
+        ARC => { let r = i.a.lane(0) + i.a.lane(1) * 1.5; Bounds { x0: x - r, y0: y - r, x1: x + r, y1: y + r } }
+        LINE => { let r = i.a.lane(0) * 1.5; Bounds { x0: least(x, z) - r, y0: least(y, w) - r, x1: most(x, z) + r, y1: most(y, w) + r } }
+        SHADOW => { let r = i.a.lane(2) * 3.0 + i.a.lane(3); Bounds { x0: x + i.a.lane(0) - r, y0: y + i.a.lane(1) - r, x1: x + z + i.a.lane(0) + r, y1: y + w + i.a.lane(1) + r } }
+        _ => Bounds { x0: x, y0: y, x1: x + z, y1: y + w }
+    }
+    let on_screen = b.through(m)
+    // Smooth edges reach half a pixel further.
+    if i.kind & NO_AA != 0 { on_screen } else { Bounds { x0: on_screen.x0 - 1.0, y0: on_screen.y0 - 1.0, x1: on_screen.x1 + 1.0, y1: on_screen.y1 + 1.0 } }
+}
+
+fn blend_number(b: dom.BlendMode) -> u32 {
+    match b {
+        .Normal => 0, .Multiply => 1, .Screen => 2, .Overlay => 3, .Darken => 4, .Lighten => 5, .ColorDodge => 6, .ColorBurn => 7, .HardLight => 8, .SoftLight => 9
+        .Difference => 10, .Exclusion => 11, .Hue => 12, .Saturation => 13, .Color => 14, .Luminosity => 15, .PlusLighter => 16
+    }
+}
+
+// ---------------------------------------------------------------- filters
+
+/// Appends CSS filters in the renderer's form. Returns how far they reach beyond what they are applied to.
+fn add_filters(list: [dom.Filter], k: f32, mut out: Vec<FilterStep>) -> f32 {
+    let reach: f32 = 0.0
+    for f in list {
+        match f {
+            .Blur(r) => {
+                if r > 0.0 { out.push(FilterStep { kind: BLUR, sigma: r * k }) }
+                reach += r * k * 3.0
+            }
+            .DropShadow(s) => {
+                // Unlike in box-shadow, the blur is the standard deviation itself.
+                let step = FilterStep { kind: DROP_SHADOW, sigma: s.blur * k, dx: s.x * k, dy: s.y * k }
+                step.m[0] = s.color.r
+                step.m[1] = s.color.g
+                step.m[2] = s.color.b
+                step.m[3] = s.color.a
+                out.push(step)
+                reach += s.blur * k * 3.0 + most(s.x.abs(), s.y.abs()) * k
+            }
+            .Brightness(v) => out.push(matrix_of(v, 0.0, 0.0, 0.0, v, 0.0, 0.0, 0.0, v, 0.0, 1.0))
+            .Contrast(v) => out.push(matrix_of(v, 0.0, 0.0, 0.0, v, 0.0, 0.0, 0.0, v, 0.5 - 0.5 * v, 1.0))
+            .Invert(v) => { let a = 1.0 - 2.0 * v; out.push(matrix_of(a, 0.0, 0.0, 0.0, a, 0.0, 0.0, 0.0, a, v, 1.0)) }
+            .Opacity(v) => out.push(matrix_of(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, v))
+            .Saturate(v) => out.push(saturation(v))
+            .Grayscale(v) => out.push(saturation(1.0 - std.f32.clamp(v, 0.0, 1.0)))
+            .Sepia(v) => {
+                let t = 1.0 - std.f32.clamp(v, 0.0, 1.0)
+                out.push(matrix_of(0.393 + 0.607 * t, 0.769 - 0.769 * t, 0.189 - 0.189 * t, 0.349 - 0.349 * t, 0.686 + 0.314 * t, 0.168 - 0.168 * t, 0.272 - 0.272 * t, 0.534 - 0.534 * t, 0.131 + 0.869 * t, 0.0, 1.0))
+            }
+            .HueRotate(angle) => {
+                let (s, c) = sin_cos_of(angle)
+                out.push(matrix_of(0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928
+                    0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.14, 0.072 - c * 0.072 - s * 0.283
+                    0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072, 0.0, 1.0))
+            }
+        }
+    }
+    reach
+}
+
+fn saturation(v: f32) -> FilterStep {
+    matrix_of(0.213 + 0.787 * v, 0.715 - 0.715 * v, 0.072 - 0.072 * v, 0.213 - 0.213 * v, 0.715 + 0.285 * v, 0.072 - 0.072 * v, 0.213 - 0.213 * v, 0.715 - 0.715 * v, 0.072 + 0.928 * v, 0.0, 1.0)
+}
+
+/// Rows for red, green and blue, what is added to each of them, and the factor for alpha.
+fn matrix_of(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, h: f32, i: f32, add: f32, alpha: f32) -> FilterStep {
+    FilterStep { kind: COLOR_MATRIX, m: [a, b, c, 0.0, add, d, e, f, 0.0, add, g, h, i, 0.0, add, 0.0, 0.0, 0.0, alpha, 0.0] }
+}

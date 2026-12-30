@@ -1,0 +1,467 @@
+/// Where every box is on screen: its position, the transforms above it, and what cuts it off.
+///
+/// Everything here is in device pixels. A box lies in a *space*: the coordinates of the nearest ancestor with a
+/// transform, or of the window. Boxes are rounded to whole pixels inside their space, as browsers do. Where depth
+/// matters, "device" means the sheet that the box is drawn on, see space.blood.
+namespace paint
+
+@derive(Copy) pub struct Place {
+    /// The border box's top left corner in its space, not rounded.
+    pub x: f32 = 0.0, pub y: f32 = 0.0
+    /// The same point for what's placed inside: moved by the scroll position.
+    pub inner_x: f32 = 0.0, pub inner_y: f32 = 0.0
+    /// Index in `Places.spaces` and `Frame.xforms`.
+    pub space: u32 = 0
+    /// Indices in `Places.clips` and `Frame.clips`: what cuts off the box, and what cuts off its content.
+    pub clip: u32 = 0, pub inner_clip: u32 = 0
+    /// `Places.made` when this was computed. In any other frame, the numbers above mean nothing.
+    made: u32 = 0
+}
+
+@derive(Copy) pub struct Space {
+    /// To pixels of the window, or of the sheet with this number.
+    pub to_device: dom.Affine = dom.Affine {}, pub sheet: u32 = 0
+    /// Number in `Places.planes`, 0 if depth doesn't matter here.
+    pub plane: u32 = 0
+    /// Turned away from the viewer, with a back that can't be seen.
+    pub hidden: bool = false
+    /// Moved by whole pixels and nothing else: edges stay sharp.
+    pub whole: bool = true
+    /// Neither rotated nor skewed.
+    pub straight: bool = true
+    /// Its transform changed in this frame, so it will probably change in the next one too.
+    pub moving: bool = false
+}
+
+@derive(Copy, Eq) pub struct Bounds { pub x0: f32 = 0.0, pub y0: f32 = 0.0, pub x1: f32 = 0.0, pub y1: f32 = 0.0 }
+
+@derive(Copy) pub struct Clip {
+    /// The device pixels it can leave visible at most.
+    pub seen: Bounds = Bounds {}
+    /// A rectangle along the screen's axes: `seen` says it all.
+    pub plain: bool = true
+    /// Stands for its shape and that of all clips above it.
+    pub content: u64 = 0
+    /// Two rectangles that are certainly not cut, beside and between the corners. Empty for other shapes.
+    pub across: Bounds = Bounds {}, pub down: Bounds = Bounds {}
+}
+
+pub struct Places {
+    /// Indexed by node. Only valid for boxes that are shown.
+    pub of: Vec<Place> = []
+    pub spaces: Vec<Space> = []
+    pub clips: Vec<Clip> = []
+    /// Number 0 isn't used in one, and the window in the other.
+    planes: Vec<Plane> = [], sheets: Vec<Sheet> = []
+    /// Counts the updates.
+    made: u32 = 0
+}
+
+/// Whether the box was shown in the last frame, so that its place is up to date.
+fn Places.knows(p: Places, n: u32) -> bool { n.to_u64() < p.of.len() && p.of[n.to_u64()].made == p.made }
+
+@inline fn style_of(d: dom.Doc, n: u32) -> view dom.Style { d.styles[n.to_u64()] }
+@inline fn node_of(d: dom.Doc, n: u32) -> view dom.Node { d.nodes[n.to_u64()] }
+@inline fn box_of(d: dom.Doc, n: u32) -> dom.Box { d.boxes[n.to_u64()] }
+
+@inline(always) fn least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always) fn most(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+/// To the nearest whole number, halves up, like Chromium's pixel snapping.
+@inline(always) fn snap(x: f32) -> f32 { (x + 0.5).floor() }
+
+pub fn Bounds.grown(b: Bounds, by: f32) -> Bounds { Bounds { x0: b.x0 - by, y0: b.y0 - by, x1: b.x1 + by, y1: b.y1 + by } }
+/// The whole pixels that it touches.
+pub fn Bounds.whole(b: Bounds) -> Bounds { Bounds { x0: b.x0.floor(), y0: b.y0.floor(), x1: b.x1.ceil(), y1: b.y1.ceil() } }
+pub fn Bounds.empty(b: Bounds) -> bool { !(b.x1 > b.x0 && b.y1 > b.y0) }
+pub fn Bounds.common(a: Bounds, b: Bounds) -> Bounds { Bounds { x0: most(a.x0, b.x0), y0: most(a.y0, b.y0), x1: least(a.x1, b.x1), y1: least(a.y1, b.y1) } }
+pub fn Bounds.around(a: Bounds, b: Bounds) -> Bounds { Bounds { x0: least(a.x0, b.x0), y0: least(a.y0, b.y0), x1: most(a.x1, b.x1), y1: most(a.y1, b.y1) } }
+pub fn Bounds.holds(a: Bounds, b: Bounds) -> bool { a.x0 <= b.x0 && a.y0 <= b.y0 && a.x1 >= b.x1 && a.y1 >= b.y1 }
+/// The smallest upright rectangle around `b` after `m`.
+pub fn Bounds.through(b: Bounds, m: dom.Affine) -> Bounds {
+    let ax = m.a * b.x0
+    let bx = m.a * b.x1
+    let cx = m.c * b.y0
+    let dx = m.c * b.y1
+    let ay = m.b * b.x0
+    let by = m.b * b.x1
+    let cy = m.d * b.y0
+    let dy = m.d * b.y1
+    Bounds {
+        x0: least(ax, bx) + least(cx, dx) + m.e, x1: most(ax, bx) + most(cx, dx) + m.e
+        y0: least(ay, by) + least(cy, dy) + m.f, y1: most(ay, by) + most(cy, dy) + m.f
+    }
+}
+
+/// A border in whole device pixels. Anything visible gets at least one.
+@inline fn border_px(width: f32, scale: f32) -> f32 {
+    let w = width * scale
+    if w <= 0.0 { 0.0 } else if w < 1.0 { 1.0 } else { w.floor() }
+}
+fn borders_px(b: dom.Edges, scale: f32) -> dom.Edges {
+    dom.Edges { top: border_px(b.top, scale), right: border_px(b.right, scale), bottom: border_px(b.bottom, scale), left: border_px(b.left, scale) }
+}
+
+/// Recomputes every place, and with them the transforms and clips of `f`.
+pub fn Places.update(mut p: Places, d: dom.Doc, mut f: Frame) needs { Atlas } {
+    p.made = p.made.wrapping_add(1)
+    p.spaces.clear()
+    p.clips.clear()
+    p.planes.clear()
+    p.sheets.clear()
+    p.planes.push(Plane {})
+    p.sheets.push(Sheet {})
+    p.spaces.push(Space {})
+    p.clips.push(Clip { seen: Bounds { x1: f.width.to_f32(), y1: f.height.to_f32() } })
+    let missing = d.nodes.len() - std.num.min(p.of.len(), d.nodes.len())
+    for _ in 0..missing { p.of.push(Place {}) }
+
+    let n = dom.ROOT
+    while n != dom.NONE {
+        let inside = p.put(d, mut f, n)
+        if inside && node_of(d, n).first != dom.NONE {
+            n = node_of(d, n).first
+            continue
+        }
+        while n != dom.NONE && node_of(d, n).next == dom.NONE { n = node_of(d, n).parent }
+        if n != dom.NONE { n = node_of(d, n).next }
+    }
+}
+
+/// Places one node. Returns whether its children have places too.
+fn Places.put(mut p: Places, d: dom.Doc, mut f: Frame, n: u32) -> bool needs { Atlas } {
+    let node = node_of(d, n)
+    if node.kind is .Text | .Free { return false }
+    let style = style_of(d, n)
+    if style.display is .None { return false }
+    if style.display is .Contents { return true }
+    let box = box_of(d, n)
+    if !box.shown { return false }
+    let k = d.scale
+    let holder = p.of[box.holder.to_u64()]
+    let at = Place { x: holder.inner_x + box.x * k, y: holder.inner_y + box.y * k, space: holder.space, clip: holder.inner_clip }
+    if n == dom.ROOT { at = Place {} }
+    if style.position is .Sticky { stick(p, d, n, mut at) }
+
+    if enters_space(d, n) { at = p.put_in_space(d, mut f, n, at) } else if has_transform(style) {
+        // The corner moves to a whole pixel. The rest is kept only if the transform is a mere shift.
+        let own = own_transform(style, box.w, box.h, k)
+        let corner = dom.Affine.translate(snap(at.x), snap(at.y))
+        let shift = own.a == 1.0 && own.b == 0.0 && own.c == 0.0 && own.d == 1.0
+        let moving = node.dirty & dom.DIRTY_MOVE != 0
+        let keep = shift && !moving
+        at = Place { x: if keep { at.x - corner.e } else { 0.0 }, y: if keep { at.y - corner.f } else { 0.0 }, space: p.add_space(mut f, at.space, corner.mul(own), moving), clip: at.clip }
+    }
+    if style.backface_hidden && !has_transform(style) && in_scene(d, n) { at = p.hide_back(mut f, at) }
+    if !(style.clip_path is .None) { at.clip = p.cut_to_shape(mut f, style, at, box.w, box.h, k) }
+    at.inner_clip = at.clip
+    at.inner_x = at.x
+    at.inner_y = at.y
+    // The text of a single-line field scrolls inside of its padding.
+    let line_field = node.role is .Input && node.is_text_field()
+    let cut_x = !(style.overflow_x is .Visible) || line_field
+    let cut_y = !(style.overflow_y is .Visible)
+    if cut_x || cut_y {
+        let b = borders_px(box.border, k)
+        let l = snap(at.x) + b.left + (if line_field { (box.padding.left * k).floor() } else { 0.0 })
+        let t = snap(at.y) + b.top
+        let r = snap(at.x + box.w * k) - b.right - (box.bar_w * k).round() - (if line_field { (box.padding.right * k).floor() } else { 0.0 })
+        let u = snap(at.y + box.h * k) - b.bottom - (box.bar_h * k).round()
+        let radii = Radii.of(style, box.w * k, box.h * k, k).shrunk(b)
+        let far: f32 = 1000000.0
+        at.inner_clip = p.cut(mut f, at.space, at.clip, Bounds { x0: if cut_x { l } else { -far }, y0: if cut_y { t } else { -far }, x1: if cut_x { r } else { far }, y1: if cut_y { u } else { far } }, radii)
+        at.inner_x -= (node.scroll_x * k).round()
+        at.inner_y -= (node.scroll_y * k).round()
+    }
+    at.made = p.made
+    if !(node.role is .Svg | .Canvas | .Image) {
+        p.of[n.to_u64()] = at
+        return true
+    }
+    // Pictures are cut off at their content box instead.
+    at.inner_clip = at.clip
+    at.inner_x = at.x
+    at.inner_y = at.y
+    if cut_x || cut_y || !(node.role is .Svg) {
+        let b = borders_px(box.border, k)
+        let e = dom.Edges { top: b.top + box.padding.top * k, right: b.right + box.padding.right * k, bottom: b.bottom + box.padding.bottom * k, left: b.left + box.padding.left * k }
+        let room = Bounds { x0: snap(at.x) + e.left, y0: snap(at.y) + e.top, x1: snap(at.x + box.w * k) - e.right, y1: snap(at.y + box.h * k) - e.bottom }
+        at.inner_clip = p.cut(mut f, at.space, at.clip, room, Radii.of(style, box.w * k, box.h * k, k).shrunk(e))
+    }
+    p.of[n.to_u64()] = at
+    false
+}
+
+fn Places.add_space(mut p: Places, mut f: Frame, parent: u32, m: dom.Affine, moving: bool) -> u32 {
+    let up = p.spaces[parent.to_u64()]
+    p.push_space(mut f, Space { sheet: up.sheet, hidden: up.hidden, moving: moving || up.moving, ..Space.of(up.to_device.mul(m)) })
+}
+
+fn Space.of(to_device: dom.Affine) -> Space {
+    let straight = to_device.b.abs() < 0.00001 && to_device.c.abs() < 0.00001
+    let whole = straight && to_device.a == 1.0 && to_device.d == 1.0 && to_device.e == to_device.e.round() && to_device.f == to_device.f.round()
+    Space { to_device, straight, whole }
+}
+
+fn Places.push_space(mut p: Places, mut f: Frame, s: Space) -> u32 {
+    p.spaces.push(s)
+    f.xforms.push(Xform { m: s.to_device })
+    (p.spaces.len() - 1).to_u32()
+}
+
+/// Adds a clip to a rounded rectangle. Upright rectangles are merged with their parent.
+fn Places.cut(mut p: Places, mut f: Frame, space: u32, parent: u32, to: Bounds, radii: Radii) -> u32 {
+    let s = p.spaces[space.to_u64()]
+    let up = p.clips[parent.to_u64()]
+    let device = to.through(s.to_device)
+    let seen = device.common(up.seen)
+    if s.straight && radii.none() {
+        // Whatever is outside of the parent stays outside, so nothing new when the parent is inside.
+        if up.plain {
+            if device.holds(up.seen) { return parent }
+            return p.add_clip(mut f, ClipShape { x: seen.x0, y: seen.y0, w: most(seen.x1 - seen.x0, 0.0), h: most(seen.y1 - seen.y0, 0.0) }, seen, true)
+        }
+        return p.add_clip(mut f, ClipShape { parent, x: device.x0, y: device.y0, w: device.x1 - device.x0, h: device.y1 - device.y0 }, seen, false)
+    }
+    let inverse = s.to_device.inverse() ?? dom.Affine { a: 0.0, d: 0.0, e: -1000000.0 }
+    // A plain parent that cuts nothing off is left out.
+    let needed = if up.plain && up.seen.holds(device) { 0 } else { parent }
+    let index = p.add_clip(mut f, ClipShape { inverse, parent: needed, x: to.x0, y: to.y0, w: to.x1 - to.x0, h: to.y1 - to.y0, rx: radii.halves_x(), ry: radii.halves_y() }, seen, false)
+    if s.straight {
+        let rx = radii.x.reduce_max()
+        let ry = radii.y.reduce_max()
+        p.clips[index.to_u64()].across = Bounds { x0: to.x0, y0: to.y0 + ry, x1: to.x1, y1: to.y1 - ry }.through(s.to_device)
+        p.clips[index.to_u64()].down = Bounds { x0: to.x0 + rx, y0: to.y0, x1: to.x1 - rx, y1: to.y1 }.through(s.to_device)
+    }
+    index
+}
+
+fn Places.add_clip(mut p: Places, mut f: Frame, shape: ClipShape, seen: Bounds, plain: bool) -> u32 {
+    let h = mix_affine(mix_in(p.clips[shape.parent.to_u64()].content, shape.kind.to_u64() + 1), shape.inverse)
+    h = mix_f32(mix_f32(mix_f32(mix_f32(h, shape.x), shape.y), shape.w), shape.h)
+    h = mix_f32(mix_f32(mix_half4(mix_half4(h, shape.rx), shape.ry), shape.u), shape.v)
+    if shape.kind == CLIP_POLYGON { for q in f.points.view_of()[shape.first.to_u64()..] { h = mix_f32(mix_f32(h, q.x), q.y) } }
+    // Drawings have added clips of their own to the frame meanwhile, but a number must mean the same in both lists.
+    while p.clips.len() < f.clips.len() { p.clips.push(Clip {}) }
+    p.clips.push(Clip { seen, plain, content: h })
+    f.clips.push(shape)
+    (p.clips.len() - 1).to_u32()
+}
+
+/// A clip-path, in the space of the box it refers to.
+@derive(Copy) enum Cut {
+    None
+    Rounded(Bounds, Radii)
+    /// The range of its points, and the box around them.
+    Polygon(u32, u32, Bounds)
+    Path
+}
+
+/// The box starts at (x, y) and is `w` by `h` CSS px large, each `k` units of the space long. Adds the corners of a polygon to `points`.
+fn cut_of(s: dom.Style, x: f32, y: f32, w: f32, h: f32, k: f32, mut points: Vec<dom.Point>) -> Cut {
+    match s.clip_path {
+        .None => .None
+        .Inset { top, right, bottom, left, round } => {
+            let b = Bounds { x0: s.resolve(left, w), y0: s.resolve(top, h), x1: w - s.resolve(right, w), y1: h - s.resolve(bottom, h) }
+            .Rounded(b.scaled(k, x, y), Radii.from_corners(s, round, w, h, k))
+        }
+        .Circle { r, x: at_x, y: at_y } => {
+            let cx = s.resolve(at_x, w)
+            let cy = s.resolve(at_y, h)
+            let nearest = least(least(cx.abs(), (w - cx).abs()), least(cy.abs(), (h - cy).abs()))
+            let radius = match r { .Some(l) => s.resolve(l, ((w * w + h * h) * 0.5).sqrt()), .None => nearest }
+            ellipse_cut(cx, cy, radius, radius, x, y, k)
+        }
+        .Ellipse { rx, ry, x: at_x, y: at_y } => {
+            let cx = s.resolve(at_x, w)
+            let cy = s.resolve(at_y, h)
+            let a = match rx { .Some(l) => s.resolve(l, w), .None => least(cx.abs(), (w - cx).abs()) }
+            let b = match ry { .Some(l) => s.resolve(l, h), .None => least(cy.abs(), (h - cy).abs()) }
+            ellipse_cut(cx, cy, a, b, x, y, k)
+        }
+        .Polygon { rule, points: corners } => {
+            let first = points.len().to_u32()
+            let b = Bounds { x0: std.f32.MAX, y0: std.f32.MAX, x1: std.f32.MIN, y1: std.f32.MIN }
+            for c in corners {
+                let q = dom.Point { x: x + s.resolve(c.x, w) * k, y: y + s.resolve(c.y, h) * k }
+                points.push(q)
+                b = b.around(Bounds { x0: q.x, y0: q.y, x1: q.x, y1: q.y })
+            }
+            if corners.len() < 3 { b = Bounds {} }
+            .Polygon(first, corners.len().to_u32() | (if rule is .EvenOdd { EVEN_ODD } else { 0 }), b)
+        }
+        .Path { rule, d } => .Path
+    }
+}
+
+fn ellipse_cut(cx: f32, cy: f32, rx: f32, ry: f32, x: f32, y: f32, k: f32) -> Cut {
+    let b = Bounds { x0: cx - rx, y0: cy - ry, x1: cx + rx, y1: cy + ry }
+    .Rounded(b.scaled(k, x, y), Radii { x: all(most(rx, 0.0) * k), y: all(most(ry, 0.0) * k) })
+}
+
+/// clip-path of a box. Percentages refer to the border box, whose size is `w` by `h` CSS px.
+fn Places.cut_to_shape(mut p: Places, mut f: Frame, s: dom.Style, at: Place, w: f32, h: f32, k: f32) -> u32 needs { Atlas } {
+    match cut_of(s, at.x, at.y, w, h, k, mut f.points) {
+        .None => at.clip
+        .Rounded(to, radii) => p.cut(mut f, at.space, at.clip, to, radii)
+        .Polygon(first, count, b) => {
+            let space = p.spaces[at.space.to_u64()]
+            let inverse = space.to_device.inverse() ?? dom.Affine { a: 0.0, d: 0.0, e: -1000000.0 }
+            let seen = b.through(space.to_device).common(p.clips[at.clip.to_u64()].seen)
+            p.add_clip(mut f, ClipShape { inverse, kind: CLIP_POLYGON, parent: at.clip, x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0, first, count }, seen, false)
+        }
+        .Path => {
+            let to_device = p.spaces[at.space.to_u64()].to_device.mul(dom.Affine { a: k, d: k, e: at.x, f: at.y })
+            let up = p.clips[at.clip.to_u64()].seen
+            let mask = vector.Mask.new()
+            if s.clip_path is .Path { rule, d } { vector.fill(vector.Path.parse(d), to_device, rule, pixels(up), mut mask) }
+            let slot = Atlas.mask(mask.w, mask.h, mask.coverage, false)
+            let b = Bounds { x0: mask.x.to_f32(), y0: mask.y.to_f32(), x1: mask.x.to_f32() + slot.w.to_f32(), y1: mask.y.to_f32() + slot.h.to_f32() }
+            if slot.valid == 0 { b = Bounds {} }
+            p.add_clip(mut f, ClipShape { kind: CLIP_MASK, parent: at.clip, x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0, u: slot.x.to_f32(), v: slot.y.to_f32() }, b.common(up), false)
+        }
+    }
+}
+
+/// Times `k`, then moved.
+fn Bounds.scaled(b: Bounds, k: f32, x: f32, y: f32) -> Bounds { Bounds { x0: b.x0 * k + x, y0: b.y0 * k + y, x1: b.x1 * k + x, y1: b.y1 * k + y } }
+
+/// All pixels touched by `b`.
+fn pixels(b: Bounds) -> vector.Clip { vector.Clip { x0: b.x0.floor().to_i32(), y0: b.y0.floor().to_i32(), x1: b.x1.ceil().to_i32(), y1: b.y1.ceil().to_i32() } }
+
+// ---------------------------------------------------------------- sticky
+
+/// Keeps a sticky box inside the visible part of its scroll container, as far as the box it's in allows.
+fn stick(p: Places, d: dom.Doc, n: u32, mut at: Place) {
+    let k = d.scale
+    let style = style_of(d, n)
+    let box = box_of(d, n)
+    let scroller = box.holder
+    while scroller != dom.ROOT && style_of(d, scroller).overflow_y is .Visible | .Clip && style_of(d, scroller).overflow_x is .Visible | .Clip { scroller = box_of(d, scroller).holder }
+    let port = box_of(d, scroller)
+    let view_at = p.of[scroller.to_u64()]
+    if view_at.space != at.space { return }
+    let holder = box_of(d, box.holder)
+    let holder_at = p.of[box.holder.to_u64()]
+    let start = margin_px(style, style.margin_top, holder.w)
+    let end = margin_px(style, style.margin_bottom, holder.w)
+    let lowest = if scroller == box.holder { holder_at.inner_y + (holder.border.top + holder.scroll_h) * k } else { holder_at.inner_y + (holder.h - holder.border.bottom) * k }
+    at.y += pull(style, style.top, style.bottom, at.y, box.h * k, view_at.y + port.border.top * k, view_at.y + (port.h - port.border.bottom - port.bar_h) * k
+        holder_at.inner_y + (holder.border.top + holder.padding.top + start) * k, lowest - (holder.padding.bottom + end) * k, port.h, k)
+    let left = margin_px(style, style.margin_left, holder.w)
+    let right = margin_px(style, style.margin_right, holder.w)
+    let furthest = if scroller == box.holder { holder_at.inner_x + (holder.border.left + holder.scroll_w) * k } else { holder_at.inner_x + (holder.w - holder.border.right) * k }
+    at.x += pull(style, style.left, style.right, at.x, box.w * k, view_at.x + port.border.left * k, view_at.x + (port.w - port.border.right - port.bar_w) * k
+        holder_at.inner_x + (holder.border.left + holder.padding.left + left) * k, furthest - (holder.padding.right + right) * k, port.w, k)
+}
+
+fn margin_px(s: dom.Style, m: dom.Size, basis: f32) -> f32 { if m is .Fixed(l) { s.resolve(l, basis) } else { 0.0 } }
+
+/// How far to move along one axis: `at` and `size` of the box, the visible range, and the range it may be in.
+fn pull(s: dom.Style, near: dom.Size, far: dom.Size, at: f32, size: f32, from: f32, to: f32, least_at: f32, most_end: f32, basis: f32, k: f32) -> f32 {
+    let by: f32 = 0.0
+    if far is .Fixed(l) {
+        let over = at + size - (to - s.resolve(l, basis) * k)
+        if over > 0.0 { by = -most(least(over, at - least_at), 0.0) }
+    }
+    if near is .Fixed(l) {
+        let under = from + s.resolve(l, basis) * k - (at + by)
+        if under > 0.0 { by += most(least(under, most_end - (at + by + size)), 0.0) }
+    }
+    by
+}
+
+// ---------------------------------------------------------------- transforms
+
+@inline fn has_transform(s: dom.Style) -> bool { s.transforms.len() != 0 || s.translate.is_some() || s.rotate.is_some() || s.scale.is_some() }
+
+/// The transform of a box of `w` by `h` CSS px, from its top left corner, in device pixels.
+fn own_transform(s: dom.Style, w: f32, h: f32, k: f32) -> dom.Affine { transform_around(s, w, h, s.resolve(s.origin_x, w), s.resolve(s.origin_y, h), k) }
+
+/// Percentages are of `w` and `h`. (ox, oy) is the point that stays where it is.
+fn transform_around(s: dom.Style, w: f32, h: f32, ox: f32, oy: f32, k: f32) -> dom.Affine {
+    let m = dom.Affine {}
+    if s.translate is .Some(t) { m = dom.Affine.translate(s.resolve(t.0, w), s.resolve(t.1, h)) }
+    if s.rotate is .Some(angle) { m = m.mul(turned(angle)) }
+    if s.scale is .Some(by) { m = m.mul(dom.Affine.scale(by.0, by.1)) }
+    for t in s.transforms { m = m.mul(step_of(s, t, w, h)) }
+    // Written so that a mere shift stays exact.
+    dom.Affine { a: m.a, b: m.b, c: m.c, d: m.d, e: (m.e + (ox - (m.a * ox + m.c * oy))) * k, f: (m.f + (oy - (m.b * ox + m.d * oy))) * k }
+}
+
+fn step_of(s: dom.Style, t: dom.Transform, w: f32, h: f32) -> dom.Affine {
+    match t {
+        .Translate(x, y, _) => dom.Affine.translate(s.resolve(x, w), s.resolve(y, h))
+        .Scale(x, y, _) => dom.Affine.scale(x, y)
+        .Rotate(angle) => turned(angle)
+        // Seen straight from the front: what turns away gets narrower. There is no vanishing point.
+        .RotateX(angle) => dom.Affine.scale(1.0, sin_cos_of(angle).1)
+        .RotateY(angle) => dom.Affine.scale(sin_cos_of(angle).1, 1.0)
+        .Rotate3d(x, y, z, angle) => turned_3d(x, y, z, angle)
+        .Skew(x, y) => dom.Affine { b: (y.to_f64() * std.f64.PI / 180.0).tan().to_f32(), c: (x.to_f64() * std.f64.PI / 180.0).tan().to_f32() }
+        .Matrix(m) => m
+        .Matrix3d(m) => dom.Affine { a: m[0], b: m[1], c: m[4], d: m[5], e: m[12], f: m[13] }
+        .Perspective(_) => dom.Affine {}
+    }
+}
+
+fn turned(degrees: f32) -> dom.Affine {
+    let (s, c) = sin_cos_of(degrees)
+    dom.Affine { a: c, b: s, c: -s, d: c }
+}
+
+/// Exact for quarter turns, so that these keep sharp edges.
+fn sin_cos_of(degrees: f32) -> (f32, f32) {
+    let quarters = degrees / 90.0
+    if quarters == quarters.round() && quarters.abs() < 1000000.0 {
+        let q = quarters.to_i32() & 3
+        return if q == 0 { (0.0, 1.0) } else if q == 1 { (1.0, 0.0) } else if q == 2 { (0.0, -1.0) } else { (-1.0, 0.0) }
+    }
+    let r = degrees.to_f64() * std.f64.PI / 180.0
+    (r.sin().to_f32(), r.cos().to_f32())
+}
+
+fn turned_3d(x: f32, y: f32, z: f32, degrees: f32) -> dom.Affine {
+    let length = (x * x + y * y + z * z).sqrt()
+    if length == 0.0 { return dom.Affine {} }
+    let (s, c) = sin_cos_of(degrees)
+    let ux = x / length
+    let uy = y / length
+    let uz = z / length
+    let t = 1.0 - c
+    dom.Affine { a: t * ux * ux + c, b: t * ux * uy + s * uz, c: t * ux * uy - s * uz, d: t * uy * uy + c }
+}
+
+// ---------------------------------------------------------------- corner radii
+
+/// In device pixels: top left, top right, bottom right, bottom left.
+@derive(Copy) pub struct Radii { pub x: simd<f32, 4> = NONE4, pub y: simd<f32, 4> = NONE4 }
+
+/// The border radii of a box of `w` by `h` device pixels.
+fn Radii.of(s: dom.Style, w: f32, h: f32, k: f32) -> Radii { Radii.from_corners(s, s.radii, w / k, h / k, k) }
+
+fn Radii.from_corners(s: dom.Style, c: dom.Corners, w: f32, h: f32, k: f32) -> Radii {
+    let x = f4(s.resolve(c.top_left.x, w), s.resolve(c.top_right.x, w), s.resolve(c.bottom_right.x, w), s.resolve(c.bottom_left.x, w))
+    let y = f4(s.resolve(c.top_left.y, h), s.resolve(c.top_right.y, h), s.resolve(c.bottom_right.y, h), s.resolve(c.bottom_left.y, h))
+    if x.reduce_max() <= 0.0 || y.reduce_max() <= 0.0 { return Radii {} }
+    // Radii that don't fit next to each other all shrink by the same factor.
+    let fit: f32 = 1.0
+    fit = share(fit, x.lane(0) + x.lane(1), w)
+    fit = share(fit, x.lane(3) + x.lane(2), w)
+    fit = share(fit, y.lane(0) + y.lane(3), h)
+    fit = share(fit, y.lane(1) + y.lane(2), h)
+    Radii { x: x * all(fit * k), y: y * all(fit * k) }
+}
+fn share(fit: f32, wanted: f32, room: f32) -> f32 { if wanted > 0.0 { least(fit, room / wanted) } else { fit } }
+
+fn Radii.none(r: Radii) -> bool { r.x.reduce_max() <= 0.0 || r.y.reduce_max() <= 0.0 }
+/// The corners on the inner side of a border.
+fn Radii.shrunk(r: Radii, by: dom.Edges) -> Radii {
+    Radii { x: (r.x - f4(by.left, by.right, by.right, by.left)).max(NONE4), y: (r.y - f4(by.top, by.top, by.bottom, by.bottom)).max(NONE4) }
+}
+/// The corners of an outline or a spread shadow. Square corners stay square.
+fn Radii.grown(r: Radii, by: f32) -> Radii {
+    let zero = NONE4
+    Radii { x: std.simd.f32x4.select(r.x > zero, (r.x + all(by)).max(zero), zero), y: std.simd.f32x4.select(r.y > zero, (r.y + all(by)).max(zero), zero) }
+}
+fn Radii.halves_x(r: Radii) -> simd<f16, 4> { halves(r.x) }
+fn Radii.halves_y(r: Radii) -> simd<f16, 4> { halves(r.y) }

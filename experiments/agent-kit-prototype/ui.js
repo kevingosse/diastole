@@ -1,0 +1,2 @@
+export function paint(draw){return c=>{const g=c.getContext('2d');let r,t0=performance.now();(function f(){const w=c.clientWidth,h=c.clientHeight,k=devicePixelRatio;if(c.width!==Math.round(w*k)||c.height!==Math.round(h*k)){c.width=Math.round(w*k);c.height=Math.round(h*k)}g.setTransform(k,0,0,k,0,0);g.clearRect(0,0,w,h);if(w&&h)draw(g,(performance.now()-t0)/1000,w,h);r=requestAnimationFrame(f)})();return()=>cancelAnimationFrame(r)}}
+export function scrollIntoView(id){document.getElementById(id)?.scrollIntoView({behavior:'smooth',block:'nearest'})}

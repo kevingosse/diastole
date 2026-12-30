@@ -1,0 +1,106 @@
+// Checks a component's <style> block: properties, values, at-rules, names that lead nowhere.
+import * as standard from "css-tree";
+import { AT_RULES, DISPLAY, FEATURES, PROPERTIES, PROPERTY_HINTS, PSEUDO_CLASSES, PSEUDO_ELEMENTS, PSEUDO_HINTS, REFUSED, VALUES } from "./rules.mjs";
+import { nearest } from "./nearest.mjs";
+
+// Valid in every browser, but not in css-tree's grammar.
+const csstree = standard.fork({
+  types: {
+    "circle()": "circle( [ <length-percentage> | closest-side | farthest-side | closest-corner | farthest-corner ]? [ at <position> ]? )",
+    "ellipse()": "ellipse( [ [ <length-percentage> | closest-side | farthest-side ]{2} ]? [ at <position> ]? )",
+  },
+  properties: { "tab-size": "<number [0,∞]> | <length [0,∞]>" },
+});
+
+// css-tree's grammar lags behind these. Values that use them are left to the renderer's own parser.
+const NEWER_SYNTAX = /\b(linear|color-mix|light-dark|if|sibling-index|sibling-count|calc-size|anchor-size|random|shape|contrast-color|env|sign|abs|round|mod|rem|pow|sqrt|hypot|exp|log|sin|cos|tan|atan2?|asin|acos)\(|\bfrom\s|\bin\s+(ok|srgb|hsl|hwb|lab|lch|xyz|display)|\bstretch\b|\bsuperellipse\b/;
+const NEWER_PROPERTIES = new Set("text-box text-box-trim text-box-edge interpolate-size field-sizing animation-composition transition-behavior text-wrap text-wrap-mode text-wrap-style line-clamp app-region -webkit-app-region container container-type container-name d r cx cy x y rx ry scrollbar-gutter mask -webkit-mask mask-composite -webkit-mask-composite font-variation-settings vector-effect text-anchor dominant-baseline fill stroke stroke-width stroke-dasharray stroke-dashoffset paint-order stop-color stop-opacity flood-color flood-opacity".split(" "));
+
+/** @returns {{ problems, defined: Set, used: {name, at}[], keyframes: Set, animations: {name, at}[], classes: Set }} offsets count from the start of the file */
+export function checkCss(text, offset) {
+  const result = { problems: [], defined: new Set(), used: [], keyframes: new Set(), animations: [], classes: new Set() };
+  const report = (code, at, message, fix) => result.problems.push({ code, at, message, fix });
+  const tree = csstree.parse(text, {
+    positions: true, parseCustomProperty: false,
+    onParseError: (e) => {
+      if (/^Unknown feature/.test(e.message)) return report("E_css_condition", offset + e.offset, e.message, `available: ${[...FEATURES.container].join(", ")}`);
+      report("E_css_syntax", offset + e.offset, e.message);
+    },
+  });
+  let inKeyframes = 0, inProperty = 0, inSelection = 0;
+  const unknownPseudo = (kind, name, known, at) => report("E_css_selector", at, `${kind}${name} is not supported`, PSEUDO_HINTS[name] ?? (nearest(name, known) && `did you mean ${kind}${nearest(name, known)}?`));
+  const unknownFeature = (kind, name, at) => {
+    if (!name || FEATURES[kind]?.has(name.replace(/^(min|max)-/, "")) || name.startsWith("--")) return;
+    report("E_css_condition", at, `@${kind} can't ask for '${name}'`, `available: ${[...(FEATURES[kind] ?? [])].join(", ")}`);
+  };
+  csstree.walk(tree, {
+    enter(node) {
+      const at = offset + (node.loc?.start.offset ?? 0);
+      if (node.type === "Atrule") {
+        if (/keyframes$/.test(node.name)) {
+          inKeyframes++;
+          result.keyframes.add(csstree.generate(node.prelude).replace(/^-global-/, ""));
+        } else if (node.name === "property") {
+          inProperty++;
+          result.defined.add(csstree.generate(node.prelude));
+        }
+        if (!AT_RULES.has(node.name)) report("E_css_at_rule", at, `@${node.name} is not supported`, node.name === "import" ? "styles live in the component" : node.name === "font-face" ? "use installed fonts: system-ui, serif, monospace" : `available: ${[...AT_RULES].filter((r) => !r.startsWith("-")).map((r) => `@${r}`).join(" ")}`);
+      }
+      if (node.type === "ClassSelector") result.classes.add(node.name);
+      // css-tree keeps the inside of :global(...) as raw text
+      if (node.type === "Raw") for (const [, name] of node.value.matchAll(/\.([\w-]+)/g)) result.classes.add(name);
+      if (node.type === "PseudoElementSelector" && !PSEUDO_ELEMENTS.has(node.name)) unknownPseudo("::", node.name, PSEUDO_ELEMENTS, at);
+      // The old spelling of ::before and ::after has one colon.
+      if (node.type === "PseudoClassSelector" && !PSEUDO_CLASSES.has(node.name) && !/^(before|after)$/.test(node.name)) unknownPseudo(":", node.name, PSEUDO_CLASSES, at);
+      if (node.type === "Feature") unknownFeature(node.kind, node.name, at);
+      if (node.type === "FeatureRange") for (const side of [node.left, node.middle, node.right]) if (side?.type === "Identifier") unknownFeature(node.kind, side.name, at);
+      if (node.type === "FeatureFunction" && node.kind === "container") unknownFeature(node.kind, `${node.feature}()`, at);
+      if (node.type === "Rule" && selects(node, "selection")) inSelection++;
+      if (node.type === "PseudoClassSelector" && node.name === "lang" && !/^:lang\([a-z-]+\)$/i.test(csstree.generate(node))) report("E_css_selector", at, "this form of :lang() is not supported", "one language without quotes: :lang(de)");
+      if (node.type === "AttributeSelector" && node.flags && node.flags !== "i") report("E_css_selector", at, `the flag '${node.flags}' is not supported`, "remove it, values are compared exactly unless there is an i");
+      // Also in @supports: a condition that asks for what isn't there is always false.
+      if (node.type === "Declaration" && !inProperty) declaration(node, at);
+    },
+    leave(node) {
+      if (node.type === "Atrule" && /keyframes$/.test(node.name)) inKeyframes--;
+      if (node.type === "Atrule" && node.name === "property") inProperty--;
+      if (node.type === "Rule" && selects(node, "selection")) inSelection--;
+    },
+  });
+  return result;
+
+  function declaration(node, at) {
+    const name = node.property, value = csstree.generate(node.value).trim();
+    const valueAt = offset + (node.value.loc?.start.offset ?? node.loc.start.offset);
+    for (const match of value.matchAll(/var\(\s*(--[\w-]+)\s*(,)?/g)) if (!match[2]) result.used.push({ name: match[1], at });
+    if (name.startsWith("--")) return void result.defined.add(name);
+    if (!PROPERTIES.has(name)) {
+      const near = nearest(name, PROPERTIES);
+      return report("E_css_property", at, `'${name}' is not supported`, PROPERTY_HINTS[name] ?? (near && `did you mean '${near}'?`));
+    }
+    if (name === "display" && !DISPLAY.has(value) && !/var\(/.test(value)) return report("E_css_value", valueAt, `display: ${value} is not supported`, "use flex or grid");
+    if (VALUES[name] && !VALUES[name].ok.has(value)) return report("E_css_value", valueAt, `${name}: ${value} is not supported`, VALUES[name].hint);
+    const plain = value.replace(/url\(\s*["']?(#?)[^)]*\)/g, "url($1)");
+    for (const [properties, values, hint] of REFUSED) {
+      const found = properties.test(name) && values.exec(plain);
+      if (found) return report("E_css_value", valueAt, `${name}: ${found[0].trim()}${found[0].endsWith("(") ? ")" : ""} is not supported`, hint);
+    }
+    if (inSelection && !/^(color|background|background-color)$/.test(name)) return report("E_css_property", at, `'${name}' does nothing in ::selection`, "only color and background count there");
+    if (/url\(\s*["']?(https?:)?\/\//.test(value)) return report("E_css_value", valueAt, "remote addresses are not available", "the UI has no network. Import the file: import art from \"./art.png\"");
+    if (name === "animation" || name === "animation-name") for (const animation of animationNames(value, name)) result.animations.push({ name: animation, at });
+    if (/!\s*ie$|^expression\(/.test(value)) return report("E_css_value", valueAt, `${name}: ${value} is not valid`);
+    if (/var\(/.test(value) || NEWER_SYNTAX.test(value) || NEWER_PROPERTIES.has(name)) return;
+    const mismatch = csstree.lexer.matchProperty(name.replace(/^-webkit-(user-select|mask|mask-image|backdrop-filter|background-clip|appearance)$/, "$1"), node.value).error;
+    if (mismatch && mismatch.name === "SyntaxMatchError") report("E_css_value", valueAt, `${name}: '${clip(value)}' is not a valid value`, /^-?[\d.]+$/.test(value) ? `add a unit: ${value}px` : mismatch.syntax && syntaxHint(mismatch.syntax));
+  }
+}
+
+const selects = (rule, name) => csstree.find(rule.prelude, (n) => n.type === "PseudoElementSelector" && n.name === name) !== null;
+const clip = (text) => (text.length > 60 ? `${text.slice(0, 57)}...` : text);
+const syntaxHint = (syntax) => (syntax.length < 160 ? `expected ${syntax}` : undefined);
+
+const ANIMATION_WORDS = /^(none|normal|reverse|alternate|alternate-reverse|forwards|backwards|both|infinite|running|paused|linear|ease|ease-in|ease-out|ease-in-out|step-start|step-end|initial|inherit|unset|replace|add|accumulate|auto|[\d.+-].*)$/;
+function animationNames(value, property) {
+  const flat = value.replace(/[\w-]+\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)/g, " ");
+  return flat.split(",").flatMap((part) => part.trim().split(/\s+/)).filter((word) => word && (property === "animation-name" ? word !== "none" : !ANIMATION_WORDS.test(word)) && /^[\w-]+$/.test(word));
+}

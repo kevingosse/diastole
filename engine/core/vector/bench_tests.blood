@@ -1,0 +1,117 @@
+/// Benchmarks: `blood bench vector`. The budget is 20 microseconds for a filled path of 200 x 200 pixels.
+namespace vector
+
+priv fn bench_fill(mut b: std.perf.Bencher, p: Path, m: dom.Affine, rule: dom.FillRule, size: i32) -> u64 {
+    let mask = Mask.new()
+    let sum: u64 = 0
+    while b.step() {
+        fill(p, m, rule, Clip { x1: size, y1: size }, mut mask)
+        sum += mask.w.to_u64()
+    }
+    sum
+}
+
+pub fn bench_fill_circle_200(mut b: std.perf.Bencher) -> u64 {
+    let p = Path.new()
+    p.arc(100.3, 100.4, 99.5, 0.0, std.f32.TAU, false)
+    p.close()
+    bench_fill(mut b, p, dom.Affine {}, .NonZero, 201)
+}
+
+pub fn bench_fill_ring_200(mut b: std.perf.Bencher) -> u64 {
+    let p = Path.new()
+    p.arc(100.3, 100.4, 99.5, 0.0, std.f32.TAU, false)
+    p.close()
+    p.arc(100.3, 100.4, 89.5, 0.0, std.f32.TAU, false)
+    p.close()
+    bench_fill(mut b, p, dom.Affine {}, .EvenOdd, 201)
+}
+
+/// A star that crosses itself.
+pub fn bench_fill_star_200(mut b: std.perf.Bencher) -> u64 {
+    let p = Path.parse("M100 1L158 180 6 69H194L42 180Z")
+    bench_fill(mut b, p, dom.Affine {}, .NonZero, 201)
+}
+
+pub fn bench_fill_petals_200(mut b: std.perf.Bencher) -> u64 {
+    let petal = Path.parse("M50 50C67 34 67 16 50 3C33 16 33 34 50 50Z")
+    let p = Path.new()
+    for k in 0..8u64 {
+        let (s, c) = (k.to_f32() * 0.7853982).sin_cos()
+        p.append(petal, dom.Affine { a: c, b: s, c: -s, d: c, e: 50.0 - 50.0 * c + 50.0 * s, f: 50.0 - 50.0 * s - 50.0 * c })
+    }
+    bench_fill(mut b, p, dom.Affine { a: 2.0, d: 2.0 }, .NonZero, 200)
+}
+
+pub fn bench_fill_icon_24(mut b: std.perf.Bencher) -> u64 {
+    let p = Path.parse("M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01z")
+    bench_fill(mut b, p, dom.Affine {}, .NonZero, 24)
+}
+
+/// 2 wavy lines through each other with 200 curves each.
+pub fn bench_fill_waves_200(mut b: std.perf.Bencher) -> u64 {
+    let p = Path.new()
+    for w in 0..2u64 {
+        p.move_to(0.0, 100.0)
+        for k in 0..200u64 {
+            let x = k.to_f32()
+            let y = 100.0 + 90.0 * ((x + w.to_f32() * 13.0) * 0.21).sin()
+            p.quad_to(x + 0.5, y, x + 1.0, 100.0 + 0.5 * (y - 100.0))
+        }
+        p.close()
+    }
+    bench_fill(mut b, p, dom.Affine {}, .NonZero, 200)
+}
+
+priv fn bench_stroke(mut b: std.perf.Bencher, p: Path, pen: Stroke, scale: f32, size: i32) -> u64 {
+    let mask = Mask.new()
+    let sum: u64 = 0
+    while b.step() {
+        stroke(p, pen, dom.Affine { a: scale, d: scale }, Clip { x1: size, y1: size }, mut mask)
+        sum += mask.w.to_u64()
+    }
+    sum
+}
+
+priv fn bench_ring() -> Path {
+    let p = Path.new()
+    p.arc(100.3, 100.4, 90.0, 0.0, std.f32.TAU, false)
+    p.close()
+    p
+}
+
+pub fn bench_stroke_ring_200(mut b: std.perf.Bencher) -> u64 { bench_stroke(mut b, bench_ring(), Stroke { width: 12.0 }, 1.0, 201) }
+
+pub fn bench_stroke_progress_200(mut b: std.perf.Bencher) -> u64 {
+    bench_stroke(mut b, bench_ring(), Stroke { width: 8.0, cap: .Round, dashes: [300.0, 600.0] }, 1.0, 201)
+}
+
+/// 51 dashes with round ends.
+pub fn bench_stroke_dashes_200(mut b: std.perf.Bencher) -> u64 {
+    bench_stroke(mut b, bench_ring(), Stroke { width: 4.0, cap: .Round, dashes: [6.0, 5.0] }, 1.0, 201)
+}
+
+pub fn bench_stroke_icon_20(mut b: std.perf.Bencher) -> u64 {
+    let heart = Path.parse("M8 14C3 10.4 1.4 8 1.4 5.4A3.3 3.3 0 0 1 8 4.2A3.3 3.3 0 0 1 14.6 5.4C14.6 8 13 10.4 8 14Z")
+    bench_stroke(mut b, heart, Stroke { width: 1.4 }, 1.25, 24)
+}
+
+/// 200 points close together, so that the line overlaps itself nearly everywhere.
+pub fn bench_stroke_chart_200(mut b: std.perf.Bencher) -> u64 {
+    let p = Path.new()
+    for k in 0..200u64 {
+        let x = k.to_f32()
+        p.line_to(x, 100.0 + 60.0 * (x * 0.13).sin() + 25.0 * (x * 1.7).sin())
+    }
+    bench_stroke(mut b, p, Stroke { width: 2.0, join: .Round }, 1.0, 201)
+}
+
+pub fn bench_parse_icon(mut b: std.perf.Bencher) -> u64 {
+    let p = Path.new()
+    let sum: u64 = 0
+    while b.step() {
+        Path.parse_into("M8 14C3 10.4 1.4 8 1.4 5.4A3.3 3.3 0 0 1 8 4.2A3.3 3.3 0 0 1 14.6 5.4C14.6 8 13 10.4 8 14Z", mut p)
+        sum += p.ops.len()
+    }
+    sum
+}

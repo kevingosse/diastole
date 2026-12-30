@@ -1,0 +1,210 @@
+namespace layout
+
+// Nonsense must give some result, too: no trap, no endless loop, nothing that isn't a number.
+
+fn chance(mut r: std.rand.Rng, percent: u64) -> bool { r.below(100) < percent }
+
+fn odd_number(mut r: std.rand.Rng) -> f32 {
+    if chance(mut r, 70) { return [0.0f32, 1.0, 2.5, 7.0, 10.0, 16.0, 33.3, 50.0, 100.0, 300.0][r.below(10)] }
+    [-1.0f32, -50.0, 0.001, 1000000.0, 33554430.0, 1.0e20, -1.0e20, 1.0e-30, std.f32.MAX, std.f32.INFINITY, std.f32.NEG_INFINITY, std.f32.NAN][r.below(12)]
+}
+
+fn odd_len(mut r: std.rand.Rng, exprs: u64) -> dom.Len {
+    match r.below(10) {
+        0 | 1 => dom.Len { pct: [0.0f32, 0.5, 1.0, 3.0, -1.0, 1.0e10, std.f32.NAN][r.below(7)] }
+        2 => dom.Len { px: odd_number(mut r), pct: 0.25 }
+        3 => dom.Len { expr: r.below(exprs + 1).to_u32() }
+        _ => dom.Len { px: odd_number(mut r) }
+    }
+}
+
+fn odd_size(mut r: std.rand.Rng, exprs: u64) -> dom.Size {
+    match r.below(12) { 0 => .Auto, 1 => .None, 2 => .MinContent, 3 => .MaxContent, 4 => .FitContent, 5 => .Stretch, _ => .Fixed(odd_len(mut r, exprs)) }
+}
+
+fn odd_align(mut r: std.rand.Rng) -> dom.Align {
+    [dom.Align.Auto, .Normal, .Start, .End, .Center, .Stretch, .Baseline, .FlexStart, .FlexEnd, .SpaceBetween, .SpaceAround, .SpaceEvenly][r.below(12)]
+}
+
+fn odd_breadth(mut r: std.rand.Rng, exprs: u64) -> dom.Breadth {
+    match r.below(7) { 0 => .Auto, 1 => .MinContent, 2 => .MaxContent, 3 => .FitContent(odd_len(mut r, exprs)), 4 | 5 => .Fr(odd_number(mut r)), _ => .Fixed(odd_len(mut r, exprs)) }
+}
+fn odd_track(mut r: std.rand.Rng, exprs: u64) -> dom.Track { dom.Track { min: odd_breadth(mut r, exprs), max: odd_breadth(mut r, exprs) } }
+
+fn odd_tracks(mut r: std.rand.Rng, exprs: u64) -> Vec<dom.TrackItem> {
+    let out: Vec<dom.TrackItem> = []
+    for _ in 0..r.below(5) {
+        out.push(match r.below(6) {
+            0 => .Names(["a", "b"])
+            1 => .Repeat { fit: chance(mut r, 50), tracks: if chance(mut r, 80) { [.One(odd_track(mut r, exprs)), .Names(["c"])] } else { [] } }
+            _ => .One(odd_track(mut r, exprs))
+        })
+    }
+    out
+}
+
+fn odd_count(mut r: std.rand.Rng) -> i32 { [1i32, 2, 3, 5, -1, -2, -7, 0, 1000, 2147483647, -2147483647][if chance(mut r, 80) { r.below(6) } else { r.below(11) }] }
+
+fn odd_line(mut r: std.rand.Rng) -> dom.GridLine {
+    match r.below(8) {
+        0 | 1 => .Line(odd_count(mut r)), 2 => .Span(if chance(mut r, 90) { r.below(4).to_u32() } else { 4294967295 })
+        3 => .Named(["a", "c", "x", "x-start"][r.below(4)].clone(), odd_count(mut r)), 4 => .SpanNamed("a", 2), _ => .Auto
+    }
+}
+
+fn odd_style(mut r: std.rand.Rng) -> dom.Style {
+    let s = dom.Style {}
+    for k in 0..r.below(5) {
+        let a = (r.below(k + 1) + 1).to_u32()
+        s.exprs.push(if k == 0 { .Leaf(dom.Len { px: odd_number(mut r), pct: 0.5 }) } else { match r.below(5) {
+            0 => .Add(earlier(a, k), 1), 1 => .Scale(earlier(a, k), odd_number(mut r)), 2 => .Min(earlier(a, k), 1), 3 => .Max(1, earlier(a, k)), _ => .Leaf(dom.Len { px: 3.0 })
+        } })
+    }
+    let e = s.exprs.len()
+    s.display = [dom.Display.Block, .Inline, .InlineBlock, .Flex, .InlineFlex, .Grid, .InlineGrid, .FlowRoot, .Contents, .None][if chance(mut r, 85) { r.below(8) } else { r.below(10) }]
+    s.border_box = chance(mut r, 70)
+    if chance(mut r, 25) { s.position = [dom.Position.Relative, .Absolute, .Fixed, .Sticky][r.below(4)] }
+    if chance(mut r, 40) { s.width = odd_size(mut r, e) }
+    if chance(mut r, 40) { s.height = odd_size(mut r, e) }
+    if chance(mut r, 15) { s.min_width = odd_size(mut r, e) }
+    if chance(mut r, 15) { s.min_height = odd_size(mut r, e) }
+    if chance(mut r, 15) { s.max_width = odd_size(mut r, e) }
+    if chance(mut r, 15) { s.max_height = odd_size(mut r, e) }
+    if chance(mut r, 20) { s.left = odd_size(mut r, e); s.top = odd_size(mut r, e) }
+    if chance(mut r, 20) { s.right = odd_size(mut r, e); s.bottom = odd_size(mut r, e) }
+    if chance(mut r, 20) { s.margin_left = odd_size(mut r, e); s.margin_top = odd_size(mut r, e) }
+    if chance(mut r, 20) { s.margin_right = odd_size(mut r, e); s.margin_bottom = odd_size(mut r, e) }
+    if chance(mut r, 20) { s.padding_left = odd_len(mut r, e); s.padding_top = odd_len(mut r, e) }
+    if chance(mut r, 20) { s.padding_right = odd_len(mut r, e); s.padding_bottom = odd_len(mut r, e) }
+    if chance(mut r, 20) { s.border_left = dom.Border { width: odd_number(mut r), style: .Solid }; s.border_bottom = s.border_left }
+    if chance(mut r, 15) { s.ratio = .Some(odd_number(mut r)); s.ratio_auto = chance(mut r, 50) }
+    if chance(mut r, 25) {
+        let all = [dom.Overflow.Hidden, .Clip, .Auto, .Scroll, .Visible]
+        s.overflow_x = all[r.below(5)]
+        s.overflow_y = all[r.below(5)]
+        s.scrollbar_stable = chance(mut r, 20)
+        s.scrollbar_hidden = chance(mut r, 20)
+    }
+    s.direction = [dom.FlexDirection.Row, .RowReverse, .Column, .ColumnReverse][r.below(4)]
+    s.wrap = [dom.FlexWrap.NoWrap, .Wrap, .WrapReverse][r.below(3)]
+    if chance(mut r, 30) { s.grow = odd_number(mut r); s.shrink = odd_number(mut r) }
+    if chance(mut r, 20) { s.basis = odd_size(mut r, e) }
+    if chance(mut r, 20) { s.order = odd_count(mut r) }
+    if chance(mut r, 40) { s.align_items = odd_align(mut r); s.justify_items = odd_align(mut r) }
+    if chance(mut r, 20) { s.align_self = odd_align(mut r); s.justify_self = odd_align(mut r) }
+    if chance(mut r, 40) { s.align_content = odd_align(mut r); s.justify_content = odd_align(mut r) }
+    if chance(mut r, 30) { s.row_gap = odd_len(mut r, e); s.column_gap = odd_len(mut r, e) }
+    s.columns = odd_tracks(mut r, e)
+    s.rows = odd_tracks(mut r, e)
+    if chance(mut r, 30) { s.auto_rows = [odd_track(mut r, e)]; s.auto_columns = [odd_track(mut r, e), odd_track(mut r, e)] }
+    if chance(mut r, 15) { s.areas = [dom.GridArea { name: "x", row: r.below(3).to_u32(), column: r.below(3).to_u32(), rows: r.below(3).to_u32(), columns: 2 }] }
+    s.flow_column = chance(mut r, 20)
+    s.flow_dense = chance(mut r, 20)
+    if chance(mut r, 40) { s.column_start = odd_line(mut r); s.column_end = odd_line(mut r) }
+    if chance(mut r, 40) { s.row_start = odd_line(mut r); s.row_end = odd_line(mut r) }
+    if chance(mut r, 20) { s.vertical_align = [dom.VerticalAlign.Top, .Bottom, .Middle, .TextTop, .TextBottom, .Sub, .Super, .Shift(odd_number(mut r))][r.below(8)] }
+    s.ellipsis = chance(mut r, 10)
+    if chance(mut r, 10) { s.line_clamp = [1u32, 2, 4294967295][r.below(3)] }
+    if chance(mut r, 10) { s.container = r.below(3).to_u32() }
+    if chance(mut r, 5) { s.will_change = true }
+    s.text.font = 1
+    s.text.size = if chance(mut r, 80) { [10.0f32, 16.0, 13.3333][r.below(3)] } else { odd_number(mut r) }
+    if chance(mut r, 30) { s.text.line_height = match r.below(3) { 0 => .Px(odd_number(mut r)), 1 => .Number(odd_number(mut r)), _ => .Normal } }
+    if chance(mut r, 10) { s.text.letter_spacing = odd_number(mut r); s.text.word_spacing = odd_number(mut r) }
+    if chance(mut r, 10) { s.text.indent = odd_len(mut r, e) }
+    if chance(mut r, 10) { s.text.tab_size = odd_number(mut r) }
+    if chance(mut r, 30) { s.text.align = [dom.TextAlign.Start, .End, .Left, .Right, .Center, .Justify][r.below(6)] }
+    if chance(mut r, 30) { s.text.white_space = [dom.WhiteSpace.Normal, .NoWrap, .Pre, .PreWrap, .PreLine, .BreakSpaces][r.below(6)] }
+    if chance(mut r, 20) { s.text.word_break = [dom.WordBreak.Normal, .BreakAll, .KeepAll, .BreakWord][r.below(4)] }
+    if chance(mut r, 20) { s.text.overflow_wrap = [dom.OverflowWrap.Normal, .BreakWord, .Anywhere][r.below(3)] }
+    if chance(mut r, 20) { s.text.text_wrap = [dom.TextWrap.Wrap, .NoWrap, .Balance, .Pretty][r.below(4)] }
+    if chance(mut r, 10) { s.text.transform = [dom.TextTransform.Uppercase, .Lowercase, .Capitalize][r.below(3)] }
+    s
+}
+
+/// Operands come before the expression that uses them.
+fn earlier(a: u32, k: u64) -> u32 { if a.to_u64() > k { k.to_u32() } else { a } }
+
+fn odd_text(mut r: std.rand.Rng) -> str {
+    let parts = ["a", "word ", "  ", "\n", "\t", "\u{AD}", "\u{200B}", "\u{4E2D}\u{6587}", "e\u{301}", "\u{1F469}\u{200D}\u{1F467}", "longlonglonglonglong", "\u{A0}", "-", "\r\n", "\u{FFFC}", "\u{0}", "\u{2028}", "\u{5D0}"]
+    let out = ""
+    for _ in 0..r.below(9) { out.push(parts[r.below(18)]) }
+    out
+}
+
+fn odd_node(mut r: std.rand.Rng) -> dom.Node {
+    if chance(mut r, 35) { return dom.Node { kind: .Text, text: odd_text(mut r) } }
+    let node = dom.Node { kind: .Element, tag: "div" }
+    match r.below(20) {
+        0 => { node.role = .Button }
+        1 => {
+            node.role = .Input
+            node.attrs.push(dom.Attr { name: "type", value: ["text", "checkbox", "range", "button", "color", ""][r.below(6)].clone() })
+            node.attrs.push(dom.Attr { name: "size", value: ["", "3", "999999999999", "-1"][r.below(4)].clone() })
+            node.text = odd_text(mut r)
+        }
+        2 => { node.role = .TextArea; node.text = odd_text(mut r) }
+        3 => { node.role = [dom.Role.Image, .Canvas, .Svg][r.below(3)]; node.natural_w = odd_number(mut r); node.natural_h = odd_number(mut r) }
+        4 => { node.role = .Break }
+        5 => { node.tag = "wbr" }
+        6 => { node.kind = .Pseudo; node.text = odd_text(mut r) }
+        7 => { node.role = .Svg; node.attrs.push(dom.Attr { name: "viewBox", value: ["0 0 10 20", "0 0 0 0", "x", "1 2 3 -4", "0,0,1e30,1e-30"][r.below(5)].clone() }) }
+        8 => { node.role = .SvgChild }
+        _ => {}
+    }
+    node
+}
+
+/// A tree of `count` random nodes. `deep`: chance in percent that a node goes into the last one.
+fn odd_doc(mut r: std.rand.Rng, count: u64, deep: u64) -> dom.Doc {
+    let d = dom.Doc.new([800.0f32, 300.0, 1.0, 0.0][r.below(4)], 300.0, [1.0f32, 1.25, 2.0][r.below(3)])
+    d.styles[1] = odd_style(mut r)
+    let open: Vec<u32> = [dom.ROOT]
+    for _ in 0..count {
+        let node = odd_node(mut r)
+        let is_text = node.kind is .Text
+        let id = d.add(move node)
+        if !is_text { d.styles[id.to_u64()] = odd_style(mut r) }
+        let to = if chance(mut r, deep) { open[open.len() - 1] } else { open[r.below(open.len())] }
+        d.insert(to, id, dom.NONE)
+        if !is_text { open.push(id) }
+    }
+    d
+}
+
+/// The first thing in `d` that can't be: not a number, or a range outside of its list.
+fn nonsense(d: dom.Doc) -> str {
+    for i in 1..d.nodes.len() {
+        let b = d.boxes[i]
+        for v in [b.x, b.y, b.w, b.h, b.scroll_w, b.scroll_h, b.bar_w, b.bar_h, b.baseline, b.border.left, b.padding.top] { if !v.is_finite() { return "box of ${i}: ${b}" } }
+        if b.w < 0.0 || b.h < 0.0 || b.bar_w < 0.0 || b.bar_h < 0.0 { return "box of ${i} is smaller than nothing: ${b}" }
+        if b.shown && b.holder.to_u64() >= d.nodes.len() { return "holder of ${i}" }
+        let lines = d.lines[i]
+        for p in lines.pieces {
+            for v in [p.x, p.y, p.w, p.h, p.baseline] { if !v.is_finite() { return "piece in ${i}: ${p}" } }
+            if p.glyphs.to_u64() + p.count.to_u64() > lines.glyphs.len() || p.text_from > p.text_to || p.text_to.to_u64() > lines.text.len() { return "range in ${i}: ${p}" }
+        }
+        for g in lines.glyphs { if !g.advance.is_finite() || g.at.to_u64() >= lines.text.len() { return "glyph in ${i}: ${g}" } }
+    }
+    ""
+}
+
+test "nonsense gives some result" (seed: u64) {
+    provide { std.sys.Host, dom.Text.Ahem } {
+        let r = std.rand.seeded(seed)
+        for round in 0..60u64 {
+            let d = odd_doc(mut r, 1 + r.below(30), [10u64, 50, 90][r.below(3)])
+            let l = Layout.new()
+            l.run(mut d)
+            let wrong = nonsense(d)
+            if wrong == "" {
+                let styles: Vec<dom.Style> = []
+                for _ in 0..5 { styles.push(odd_style(mut r)) }
+                wrong = try_changes(mut r, mut d, mut l, styles, 3)
+                if wrong == "" { wrong = nonsense(d) }
+            }
+            if wrong != "" { std.sys.Stdio.eprintln("round ${round}: ${wrong}") }
+            assert wrong == ""
+        }
+    }
+}

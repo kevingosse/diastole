@@ -1,0 +1,657 @@
+/// Copying and comparing a style one property at a time.
+namespace css
+
+// A `dom.Len` can point into the `exprs` of its own style, so it can't simply be assigned to another one.
+
+/// A length of `from`, for use in the style that has the expressions `to`.
+pub fn carry(from: dom.Style, l: dom.Len, mut to: Vec<dom.Expr>) -> dom.Len {
+    if l.expr == 0 { l } else { dom.Len { expr: carry_expr(from.exprs, l.expr, mut to) } }
+}
+
+pub fn carry_expr(from: Vec<dom.Expr>, at: u32, mut to: Vec<dom.Expr>) -> u32 {
+    let e: dom.Expr = match from[at.to_u64() - 1] {
+        .Leaf(l) => .Leaf(l)
+        .Scale(a, k) => .Scale(carry_expr(from, a, mut to), k)
+        .Add(a, b) => { let x = carry_expr(from, a, mut to); .Add(x, carry_expr(from, b, mut to)) }
+        .Min(a, b) => { let x = carry_expr(from, a, mut to); .Min(x, carry_expr(from, b, mut to)) }
+        .Max(a, b) => { let x = carry_expr(from, a, mut to); .Max(x, carry_expr(from, b, mut to)) }
+    }
+    to.push(e)
+    to.len().to_u32()
+}
+
+priv fn carry_size(from: dom.Style, s: dom.Size, mut to: Vec<dom.Expr>) -> dom.Size { if s is .Fixed(l) { .Fixed(carry(from, l, mut to)) } else { s } }
+priv fn carry_corner(from: dom.Style, c: dom.Corner, mut to: Vec<dom.Expr>) -> dom.Corner {
+    let x = carry(from, c.x, mut to)
+    dom.Corner { x, y: carry(from, c.y, mut to) }
+}
+priv fn carry_corners(from: dom.Style, c: dom.Corners, mut to: Vec<dom.Expr>) -> dom.Corners {
+    dom.Corners {
+        top_left: carry_corner(from, c.top_left, mut to), top_right: carry_corner(from, c.top_right, mut to)
+        bottom_right: carry_corner(from, c.bottom_right, mut to), bottom_left: carry_corner(from, c.bottom_left, mut to)
+    }
+}
+priv fn carry_bg_size(from: dom.Style, s: dom.BgSize, mut to: Vec<dom.Expr>) -> dom.BgSize {
+    if s is .Of(w, h) { let x = carry_size(from, w, mut to); .Of(x, carry_size(from, h, mut to)) } else { s }
+}
+pub fn carry_transform(from: dom.Style, t: dom.Transform, mut to: Vec<dom.Expr>) -> dom.Transform {
+    if t is .Translate(x, y, z) { let x2 = carry(from, x, mut to); .Translate(x2, carry(from, y, mut to), z) } else { t }
+}
+priv fn carry_breadth(from: dom.Style, b: dom.Breadth, mut to: Vec<dom.Expr>) -> dom.Breadth {
+    match b { .Fixed(l) => .Fixed(carry(from, l, mut to)), .FitContent(l) => .FitContent(carry(from, l, mut to)), other => other }
+}
+priv fn carry_track(from: dom.Style, t: dom.Track, mut to: Vec<dom.Expr>) -> dom.Track {
+    let min = carry_breadth(from, t.min, mut to)
+    dom.Track { min, max: carry_breadth(from, t.max, mut to) }
+}
+priv fn carry_item(from: dom.Style, i: dom.TrackItem, mut to: Vec<dom.Expr>) -> dom.TrackItem {
+    match i {
+        .One(t) => .One(carry_track(from, t, mut to))
+        .Names(n) => .Names(n.clone())
+        .Repeat { fit, tracks } => {
+            let out: Vec<dom.TrackItem> = []
+            for t in tracks { if t is .One(x) { out.push(.One(carry_track(from, x, mut to))) } else { out.push(t.clone()) } }
+            .Repeat { fit, tracks: move out }
+        }
+    }
+}
+
+/// Copies the image of a layer, keeping the memory of the old one.
+priv fn carry_image(from: dom.Style, image: dom.Image, mut old: dom.Image, mut to: Vec<dom.Expr>) {
+    match image {
+        .Gradient(g) => {
+            let stops: Vec<dom.Stop> = match move std.mem.replace(mut old, .None) { .Gradient(o) => move o.stops, _ => [] }
+            stops.clear()
+            for s in g.stops { stops.push(dom.Stop { at: if s.at is .Some(l) { .Some(carry(from, l, mut to)) } else { .None }, ..s }) }
+            let shape: dom.GradientShape = match g.shape {
+                .CircleOf(r) => .CircleOf(carry(from, r, mut to))
+                .EllipseOf(x, y) => { let x2 = carry(from, x, mut to); .EllipseOf(x2, carry(from, y, mut to)) }
+                other => other
+            }
+            let x = carry(from, g.x, mut to)
+            let y = carry(from, g.y, mut to)
+            old = .Gradient(dom.Gradient { shape, x, y, repeating: g.repeating, space: g.space, stops: move stops })
+        }
+        _ => { if old != image { old = image.clone() } }
+    }
+}
+
+priv fn carry_clip(from: dom.Style, c: dom.ClipPath, mut old: dom.ClipPath, mut to: Vec<dom.Expr>) -> dom.ClipPath {
+    match c {
+        .Inset { top, right, bottom, left, round } => {
+            let t = carry(from, top, mut to)
+            let r = carry(from, right, mut to)
+            let b = carry(from, bottom, mut to)
+            let l = carry(from, left, mut to)
+            .Inset { top: t, right: r, bottom: b, left: l, round: carry_corners(from, round, mut to) }
+        }
+        .Circle { r, x, y } => {
+            let r2 = carry_radius(from, r, mut to)
+            let x2 = carry(from, x, mut to)
+            .Circle { r: r2, x: x2, y: carry(from, y, mut to) }
+        }
+        .Ellipse { rx, ry, x, y } => {
+            let a = carry_radius(from, rx, mut to)
+            let b = carry_radius(from, ry, mut to)
+            let x2 = carry(from, x, mut to)
+            .Ellipse { rx: a, ry: b, x: x2, y: carry(from, y, mut to) }
+        }
+        .Polygon { rule, points } => {
+            let out: Vec<dom.Corner> = match move std.mem.replace(mut old, .None) { .Polygon { points: last, .. } => move last, _ => [] }
+            out.clear()
+            for q in points { out.push(carry_corner(from, q, mut to)) }
+            .Polygon { rule, points: move out }
+        }
+        other => other.clone()
+    }
+}
+priv fn carry_radius(from: dom.Style, r: Option<dom.Len>, mut to: Vec<dom.Expr>) -> Option<dom.Len> { if r is .Some(l) { .Some(carry(from, l, mut to)) } else { .None } }
+
+/// Replaces a text without giving up its memory.
+priv fn refill(mut to: str, from: str) { if to != from { to.clear(); to.push(from) } }
+
+/// Copies the images of all layers, and makes as many layers as there are.
+priv fn copy_images(from: dom.Style, source: Vec<dom.Backdrop>, mask: bool, mut layers: Vec<dom.Backdrop>, mut to: Vec<dom.Expr>) {
+    layers.truncate(source.len())
+    for i in 0..source.len() {
+        if i == layers.len() { layers.push(bare_layer(mask)) }
+        carry_image(from, source[i].image, mut layers[i].image, mut to)
+    }
+}
+
+/// A layer of which only the image is known.
+pub fn bare_layer(mask: bool) -> dom.Backdrop { dom.Backdrop { origin: if mask { .BorderBox } else { .PaddingBox } } }
+
+/// Gives all `layers` one part of `source`. Values repeat when it has fewer layers. When it has none they become initial.
+priv fn copy_layers(from: dom.Style, source: Vec<dom.Backdrop>, part: LayerPart, mask: bool, mut layers: Vec<dom.Backdrop>, mut to: Vec<dom.Expr>) {
+    let n = source.len()
+    for i in 0..layers.len() {
+        if n == 0 { copy_layer(from, bare_layer(mask), part, mut layers[i], mut to) } else { copy_layer(from, source[i % n], part, mut layers[i], mut to) }
+    }
+}
+
+priv fn copy_layer(from: dom.Style, b: dom.Backdrop, part: LayerPart, mut out: dom.Backdrop, mut to: Vec<dom.Expr>) {
+    match part {
+        .X => { out.x = carry(from, b.x, mut to) }
+        .Y => { out.y = carry(from, b.y, mut to) }
+        .Size => { out.size = carry_bg_size(from, b.size, mut to) }
+        .Repeat => { out.repeat_x = b.repeat_x; out.repeat_y = b.repeat_y }
+        .Origin => { out.origin = b.origin }
+        .Clip => { out.clip = b.clip }
+        .Blend => { out.blend = b.blend }
+        .Mix => { out.mix = b.mix }
+    }
+}
+
+/// Copies the value of one property. Properties that aren't in `dom.Style` are left out.
+/// The number of background and mask layers comes with their image, so that has to be copied first.
+pub fn copy(prop: Prop, from: dom.Style, mut to: dom.Style) {
+    match prop {
+        .Color => { to.text.color = from.text.color }
+        .FontWeight => { to.text.weight = from.text.weight }
+        .FontStretch => { to.text.stretch = from.text.stretch }
+        .FontStyle => { to.text.italic = from.text.italic }
+        .FontSize => { to.text.size = from.text.size }
+        .LineHeight => { to.text.line_height = from.text.line_height }
+        .LetterSpacing => { to.text.letter_spacing = from.text.letter_spacing }
+        .WordSpacing => { to.text.word_spacing = from.text.word_spacing }
+        .TextAlign => { to.text.align = from.text.align }
+        .TextTransform => { to.text.transform = from.text.transform }
+        .WordBreak => { to.text.word_break = from.text.word_break }
+        .OverflowWrap => { to.text.overflow_wrap = from.text.overflow_wrap }
+        .TabSize => { to.text.tab_size = from.text.tab_size }
+        .TextUnderlineOffset => { to.underline_offset = from.underline_offset }
+        .Visibility => { to.text.visible = from.text.visible }
+        .PointerEvents => { to.text.pointer_events = from.text.pointer_events }
+        .UserSelect => { to.text.selectable = from.text.selectable }
+        .CaretColor => { to.text.caret_color = from.text.caret_color }
+        .AccentColor => { to.text.accent = from.text.accent }
+        .ScrollbarColor => { to.text.bar_colors = from.text.bar_colors }
+        .TextFillColor => { to.text.letter_fill = from.text.letter_fill }
+        .TextStrokeWidth => { to.text.letter_stroke = from.text.letter_stroke }
+        .TextStrokeColor => { to.text.letter_stroke_color = from.text.letter_stroke_color }
+        .PaintOrder => { to.text.stroke_first = from.text.stroke_first }
+        .SelectedBackground => { to.text.selected_background = from.text.selected_background }
+        .SelectedColor => { to.text.selected_color = from.text.selected_color }
+        .FieldSizing => { to.field_content = from.field_content }
+        .OverscrollBehaviorY => { to.keeps_scroll = from.keeps_scroll }
+        .ScrollBehavior => { to.smooth_scroll = from.smooth_scroll }
+        .Appearance => { to.native_look = from.native_look; to.bare = from.bare }
+        .FillOpacity => { to.text.fill_opacity = from.text.fill_opacity }
+        .FillRule => { to.text.fill_rule = from.text.fill_rule }
+        .ClipRule => { to.text.clip_rule = from.text.clip_rule }
+        .StrokeOpacity => { to.text.stroke_opacity = from.text.stroke_opacity }
+        .StrokeLinecap => { to.text.cap = from.text.cap }
+        .StrokeLinejoin => { to.text.join = from.text.join }
+        .StrokeMiterlimit => { to.text.miter_limit = from.text.miter_limit }
+        .TextAnchor => { to.text.text_anchor = from.text.text_anchor }
+        .Display => { to.display = from.display }
+        .Position => { to.position = from.position }
+        .BoxSizing => { to.border_box = from.border_box }
+        .BorderTopStyle => { to.border_top.style = from.border_top.style }
+        .BorderRightStyle => { to.border_right.style = from.border_right.style }
+        .BorderBottomStyle => { to.border_bottom.style = from.border_bottom.style }
+        .BorderLeftStyle => { to.border_left.style = from.border_left.style }
+        .BorderTopWidth => { to.border_top.width = from.border_top.width }
+        .BorderRightWidth => { to.border_right.width = from.border_right.width }
+        .BorderBottomWidth => { to.border_bottom.width = from.border_bottom.width }
+        .BorderLeftWidth => { to.border_left.width = from.border_left.width }
+        .OverflowX => { to.overflow_x = from.overflow_x }
+        .OverflowY => { to.overflow_y = from.overflow_y }
+        .ScrollbarGutter => { to.scrollbar_stable = from.scrollbar_stable }
+        .Order => { to.order = from.order }
+        .FlexDirection => { to.direction = from.direction }
+        .FlexWrap => { to.wrap = from.wrap }
+        .FlexGrow => { to.grow = from.grow }
+        .FlexShrink => { to.shrink = from.shrink }
+        .AlignItems => { to.align_items = from.align_items }
+        .AlignSelf => { to.align_self = from.align_self }
+        .AlignContent => { to.align_content = from.align_content }
+        .JustifyItems => { to.justify_items = from.justify_items }
+        .JustifySelf => { to.justify_self = from.justify_self }
+        .JustifyContent => { to.justify_content = from.justify_content }
+        .VerticalAlign => { to.vertical_align = from.vertical_align }
+        .TextOverflow => { to.ellipsis = from.ellipsis }
+        .LineClamp => { to.line_clamp = from.line_clamp }
+        .ContainerType => { to.container = from.container }
+        .ZIndex => { to.z_index = from.z_index }
+        .ObjectFit => { to.object_fit = from.object_fit }
+        .BorderTopColor => { to.border_top.color = from.border_top.color }
+        .BorderRightColor => { to.border_right.color = from.border_right.color }
+        .BorderBottomColor => { to.border_bottom.color = from.border_bottom.color }
+        .BorderLeftColor => { to.border_left.color = from.border_left.color }
+        .BackgroundColor => { to.background = from.background }
+        .OutlineStyle => { to.outline.style = from.outline.style }
+        .OutlineWidth => { to.outline.width = from.outline.width }
+        .OutlineColor => { to.outline.color = from.outline.color }
+        .OutlineOffset => { to.outline_offset = from.outline_offset }
+        .TextDecorationLine => { to.decoration = from.decoration }
+        .TextDecorationColor => { to.decoration_color = from.decoration_color }
+        .TextDecorationStyle => { to.decoration_style = from.decoration_style; to.wavy = from.wavy }
+        .TextDecorationThickness => { to.decoration_thickness = from.decoration_thickness }
+        .MixBlendMode => { to.blend = from.blend }
+        .Isolation => { to.isolate = from.isolate }
+        .WillChange => { to.will_change = from.will_change }
+        .TransformBox => { to.fill_box = from.fill_box }
+        .Perspective => { to.perspective = from.perspective }
+        .BackfaceVisibility => { to.backface_hidden = from.backface_hidden }
+        .TransformStyle => { to.keeps_3d = from.keeps_3d }
+        .StopColor | .StopOpacity => { to.stop_color = from.stop_color }
+        .VectorEffect => { to.vector_effect_fixed = from.vector_effect_fixed }
+        .TouchAction => { to.touch_none = from.touch_none }
+        .AppRegion => { to.drag_window = from.drag_window }
+        .Opacity => { to.opacity = from.opacity }
+        .Rotate => { to.rotate = from.rotate; to.axis_x = from.axis_x; to.axis_y = from.axis_y; to.axis_z = from.axis_z }
+        .Scale => { to.scale = from.scale; to.scale_z = from.scale_z }
+        .Top => { to.top = carry_size(from, from.top, mut to.exprs) }
+        .Right => { to.right = carry_size(from, from.right, mut to.exprs) }
+        .Bottom => { to.bottom = carry_size(from, from.bottom, mut to.exprs) }
+        .Left => { to.left = carry_size(from, from.left, mut to.exprs) }
+        .Width => { to.width = carry_size(from, from.width, mut to.exprs) }
+        .Height => { to.height = carry_size(from, from.height, mut to.exprs) }
+        .MinWidth => { to.min_width = carry_size(from, from.min_width, mut to.exprs) }
+        .MinHeight => { to.min_height = carry_size(from, from.min_height, mut to.exprs) }
+        .MaxWidth => { to.max_width = carry_size(from, from.max_width, mut to.exprs) }
+        .MaxHeight => { to.max_height = carry_size(from, from.max_height, mut to.exprs) }
+        .MarginTop => { to.margin_top = carry_size(from, from.margin_top, mut to.exprs) }
+        .MarginRight => { to.margin_right = carry_size(from, from.margin_right, mut to.exprs) }
+        .MarginBottom => { to.margin_bottom = carry_size(from, from.margin_bottom, mut to.exprs) }
+        .MarginLeft => { to.margin_left = carry_size(from, from.margin_left, mut to.exprs) }
+        .FlexBasis => { to.basis = carry_size(from, from.basis, mut to.exprs) }
+        .TextIndent => { to.text.indent = carry(from, from.text.indent, mut to.exprs) }
+        .StrokeWidth => { to.text.stroke_width = carry(from, from.text.stroke_width, mut to.exprs) }
+        .StrokeDashoffset => { to.text.dash_offset = carry(from, from.text.dash_offset, mut to.exprs) }
+        .PaddingTop => { to.padding_top = carry(from, from.padding_top, mut to.exprs) }
+        .PaddingRight => { to.padding_right = carry(from, from.padding_right, mut to.exprs) }
+        .PaddingBottom => { to.padding_bottom = carry(from, from.padding_bottom, mut to.exprs) }
+        .PaddingLeft => { to.padding_left = carry(from, from.padding_left, mut to.exprs) }
+        .RowGap => { to.row_gap = carry(from, from.row_gap, mut to.exprs) }
+        .ColumnGap => { to.column_gap = carry(from, from.column_gap, mut to.exprs) }
+        .ObjectPosition => { to.object_x = carry(from, from.object_x, mut to.exprs); to.object_y = carry(from, from.object_y, mut to.exprs) }
+        .TransformOrigin => { to.origin_x = carry(from, from.origin_x, mut to.exprs); to.origin_y = carry(from, from.origin_y, mut to.exprs); to.origin_z = from.origin_z }
+        .PerspectiveOrigin => { to.perspective_x = carry(from, from.perspective_x, mut to.exprs); to.perspective_y = carry(from, from.perspective_y, mut to.exprs) }
+        .BorderTopLeftRadius => { to.radii.top_left = carry_corner(from, from.radii.top_left, mut to.exprs) }
+        .BorderTopRightRadius => { to.radii.top_right = carry_corner(from, from.radii.top_right, mut to.exprs) }
+        .BorderBottomRightRadius => { to.radii.bottom_right = carry_corner(from, from.radii.bottom_right, mut to.exprs) }
+        .BorderBottomLeftRadius => { to.radii.bottom_left = carry_corner(from, from.radii.bottom_left, mut to.exprs) }
+        .FontFamily => { refill(mut to.text.family, from.text.family); to.text.font = from.text.font }
+        .FontKerning | .FontVariantLigatures | .FontVariantCaps | .FontVariantNumeric | .FontFeatureSettings => { to.text.features = from.text.features }
+        .WhiteSpaceCollapse => { to.text.white_space = from.text.white_space }
+        .TextWrapMode => { to.text.white_space = from.text.white_space; to.text.text_wrap = from.text.text_wrap }
+        .TextWrapStyle => { to.text.text_wrap = from.text.text_wrap }
+        .TextShadow => { to.text.text_shadow.clear(); to.text.text_shadow.append_copy(from.text.text_shadow) }
+        .Cursor => refill(mut to.text.cursor, from.text.cursor)
+        .Fill => { if to.text.fill != from.text.fill { to.text.fill = from.text.fill.clone() } }
+        .Stroke => { if to.text.stroke != from.text.stroke { to.text.stroke = from.text.stroke.clone() } }
+        .StrokeDasharray => { to.text.dashes.clear(); for l in from.text.dashes { let x = carry(from, l, mut to.exprs); to.text.dashes.push(x) } }
+        .AspectRatio => { to.ratio = from.ratio; to.ratio_auto = from.ratio_auto }
+        .ScrollbarWidth => { to.scrollbar_thin = from.scrollbar_thin; to.scrollbar_hidden = from.scrollbar_hidden }
+        .GridTemplateColumns => {
+            if from.exprs.len() == 0 && to.columns == from.columns { return }
+            to.columns.clear()
+            for i in from.columns { let x = carry_item(from, i, mut to.exprs); to.columns.push(x) }
+        }
+        .GridTemplateRows => {
+            if from.exprs.len() == 0 && to.rows == from.rows { return }
+            to.rows.clear()
+            for i in from.rows { let x = carry_item(from, i, mut to.exprs); to.rows.push(x) }
+        }
+        .GridTemplateAreas => { if to.areas != from.areas { to.areas = from.areas.clone() } }
+        .GridAutoColumns => { to.auto_columns.clear(); for t in from.auto_columns { let x = carry_track(from, t, mut to.exprs); to.auto_columns.push(x) } }
+        .GridAutoRows => { to.auto_rows.clear(); for t in from.auto_rows { let x = carry_track(from, t, mut to.exprs); to.auto_rows.push(x) } }
+        .GridAutoFlow => { to.flow_column = from.flow_column; to.flow_dense = from.flow_dense }
+        .GridColumnStart => { to.column_start = from.column_start.clone() }
+        .GridColumnEnd => { to.column_end = from.column_end.clone() }
+        .GridRowStart => { to.row_start = from.row_start.clone() }
+        .GridRowEnd => { to.row_end = from.row_end.clone() }
+        .BackgroundImage => copy_images(from, from.backgrounds, false, mut to.backgrounds, mut to.exprs)
+        .BackgroundPositionX => copy_layers(from, from.backgrounds, .X, false, mut to.backgrounds, mut to.exprs)
+        .BackgroundPositionY => copy_layers(from, from.backgrounds, .Y, false, mut to.backgrounds, mut to.exprs)
+        .BackgroundSize => copy_layers(from, from.backgrounds, .Size, false, mut to.backgrounds, mut to.exprs)
+        .BackgroundRepeat => copy_layers(from, from.backgrounds, .Repeat, false, mut to.backgrounds, mut to.exprs)
+        .BackgroundOrigin => copy_layers(from, from.backgrounds, .Origin, false, mut to.backgrounds, mut to.exprs)
+        .BackgroundClip => {
+            copy_layers(from, from.backgrounds, .Clip, false, mut to.backgrounds, mut to.exprs)
+            to.background_clip = from.background_clip
+        }
+        .BackgroundBlendMode => copy_layers(from, from.backgrounds, .Blend, false, mut to.backgrounds, mut to.exprs)
+        .MaskImage => copy_images(from, from.masks, true, mut to.masks, mut to.exprs)
+        .MaskPositionX => copy_layers(from, from.masks, .X, true, mut to.masks, mut to.exprs)
+        .MaskPositionY => copy_layers(from, from.masks, .Y, true, mut to.masks, mut to.exprs)
+        .MaskSize => copy_layers(from, from.masks, .Size, true, mut to.masks, mut to.exprs)
+        .MaskRepeat => copy_layers(from, from.masks, .Repeat, true, mut to.masks, mut to.exprs)
+        .MaskOrigin => copy_layers(from, from.masks, .Origin, true, mut to.masks, mut to.exprs)
+        .MaskClip => copy_layers(from, from.masks, .Clip, true, mut to.masks, mut to.exprs)
+        .MaskComposite => copy_layers(from, from.masks, .Mix, true, mut to.masks, mut to.exprs)
+        .BoxShadow => { to.shadows.clear(); to.shadows.append_copy(from.shadows) }
+        .Filter => { to.filters.clear(); to.filters.append_copy(from.filters) }
+        .BackdropFilter => { to.backdrop_filters.clear(); to.backdrop_filters.append_copy(from.backdrop_filters) }
+        .ClipPath => { let c = carry_clip(from, from.clip_path, mut to.clip_path, mut to.exprs); to.clip_path = move c }
+        .Transform => { to.transforms.clear(); for t in from.transforms { let x = carry_transform(from, t, mut to.exprs); to.transforms.push(x) } }
+        .Translate => { to.translate_z = from.translate_z; to.translate = if from.translate is .Some(v) { let (x, y) = v; let x2 = carry(from, x, mut to.exprs); .Some((x2, carry(from, y, mut to.exprs))) } else { .None } }
+        .ColorScheme => { to.text.dark = from.text.dark }
+        .Content | .CounterReset | .CounterIncrement | .CounterSet | .ContainerName => {}
+        .TransitionProperty | .TransitionDuration | .TransitionTimingFunction | .TransitionDelay | .TransitionBehavior => {}
+        .AnimationName | .AnimationDuration | .AnimationTimingFunction | .AnimationDelay | .AnimationIterationCount | .AnimationDirection => {}
+        .AnimationFillMode | .AnimationPlayState | .AnimationComposition => {}
+    }
+}
+
+// Comparing
+
+pub fn same_len(a: dom.Style, x: dom.Len, b: dom.Style, y: dom.Len) -> bool {
+    if x.expr == 0 || y.expr == 0 { return x == y }
+    same_expr(a.exprs, x.expr, b.exprs, y.expr)
+}
+
+priv fn same_expr(a: Vec<dom.Expr>, i: u32, b: Vec<dom.Expr>, j: u32) -> bool {
+    match (a[i.to_u64() - 1], b[j.to_u64() - 1]) {
+        (.Leaf(x), .Leaf(y)) => x == y
+        (.Scale(x, k), .Scale(y, l)) => k == l && same_expr(a, x, b, y)
+        (.Add(x, y), .Add(u, v)) => same_expr(a, x, b, u) && same_expr(a, y, b, v)
+        (.Min(x, y), .Min(u, v)) => same_expr(a, x, b, u) && same_expr(a, y, b, v)
+        (.Max(x, y), .Max(u, v)) => same_expr(a, x, b, u) && same_expr(a, y, b, v)
+        _ => false
+    }
+}
+
+priv fn same_size(a: dom.Style, x: dom.Size, b: dom.Style, y: dom.Size) -> bool { if x is .Fixed(l) { if y is .Fixed(m) { return same_len(a, l, b, m) } }; x == y }
+priv fn same_corner(a: dom.Style, x: dom.Corner, b: dom.Style, y: dom.Corner) -> bool { same_len(a, x.x, b, y.x) && same_len(a, x.y, b, y.y) }
+priv fn same_bg_size(a: dom.Style, x: dom.BgSize, b: dom.Style, y: dom.BgSize) -> bool {
+    if x is .Of(w, h) { if y is .Of(w2, h2) { return same_size(a, w, b, w2) && same_size(a, h, b, h2) } }
+    x == y
+}
+
+/// Whether both styles have the same value for a property.
+pub fn same(prop: Prop, a: dom.Style, b: dom.Style) -> bool {
+    match prop {
+        .Color => a.text.color == b.text.color
+        .FontWeight => a.text.weight == b.text.weight
+        .FontStretch => a.text.stretch == b.text.stretch
+        .FontStyle => a.text.italic == b.text.italic
+        .FontSize => a.text.size == b.text.size
+        .LineHeight => a.text.line_height == b.text.line_height
+        .LetterSpacing => a.text.letter_spacing == b.text.letter_spacing
+        .WordSpacing => a.text.word_spacing == b.text.word_spacing
+        .TextAlign => a.text.align == b.text.align
+        .TextTransform => a.text.transform == b.text.transform
+        .WordBreak => a.text.word_break == b.text.word_break
+        .OverflowWrap => a.text.overflow_wrap == b.text.overflow_wrap
+        .TabSize => a.text.tab_size == b.text.tab_size
+        .TextUnderlineOffset => a.underline_offset == b.underline_offset
+        .Visibility => a.text.visible == b.text.visible
+        .PointerEvents => a.text.pointer_events == b.text.pointer_events
+        .UserSelect => a.text.selectable == b.text.selectable
+        .CaretColor => a.text.caret_color == b.text.caret_color
+        .AccentColor => a.text.accent == b.text.accent
+        .ScrollbarColor => a.text.bar_colors == b.text.bar_colors
+        .TextFillColor => a.text.letter_fill == b.text.letter_fill
+        .TextStrokeWidth => a.text.letter_stroke == b.text.letter_stroke
+        .TextStrokeColor => a.text.letter_stroke_color == b.text.letter_stroke_color
+        .PaintOrder => a.text.stroke_first == b.text.stroke_first
+        .SelectedBackground => a.text.selected_background == b.text.selected_background
+        .SelectedColor => a.text.selected_color == b.text.selected_color
+        .FieldSizing => a.field_content == b.field_content
+        .OverscrollBehaviorY => a.keeps_scroll == b.keeps_scroll
+        .ScrollBehavior => a.smooth_scroll == b.smooth_scroll
+        .Appearance => a.native_look == b.native_look && a.bare == b.bare
+        .FillOpacity => a.text.fill_opacity == b.text.fill_opacity
+        .FillRule => a.text.fill_rule == b.text.fill_rule
+        .ClipRule => a.text.clip_rule == b.text.clip_rule
+        .StrokeOpacity => a.text.stroke_opacity == b.text.stroke_opacity
+        .StrokeLinecap => a.text.cap == b.text.cap
+        .StrokeLinejoin => a.text.join == b.text.join
+        .StrokeMiterlimit => a.text.miter_limit == b.text.miter_limit
+        .TextAnchor => a.text.text_anchor == b.text.text_anchor
+        .Display => a.display == b.display
+        .Position => a.position == b.position
+        .BoxSizing => a.border_box == b.border_box
+        .BorderTopStyle => a.border_top.style == b.border_top.style
+        .BorderRightStyle => a.border_right.style == b.border_right.style
+        .BorderBottomStyle => a.border_bottom.style == b.border_bottom.style
+        .BorderLeftStyle => a.border_left.style == b.border_left.style
+        .BorderTopWidth => a.border_top.width == b.border_top.width
+        .BorderRightWidth => a.border_right.width == b.border_right.width
+        .BorderBottomWidth => a.border_bottom.width == b.border_bottom.width
+        .BorderLeftWidth => a.border_left.width == b.border_left.width
+        .OverflowX => a.overflow_x == b.overflow_x
+        .OverflowY => a.overflow_y == b.overflow_y
+        .ScrollbarGutter => a.scrollbar_stable == b.scrollbar_stable
+        .Order => a.order == b.order
+        .FlexDirection => a.direction == b.direction
+        .FlexWrap => a.wrap == b.wrap
+        .FlexGrow => a.grow == b.grow
+        .FlexShrink => a.shrink == b.shrink
+        .AlignItems => a.align_items == b.align_items
+        .AlignSelf => a.align_self == b.align_self
+        .AlignContent => a.align_content == b.align_content
+        .JustifyItems => a.justify_items == b.justify_items
+        .JustifySelf => a.justify_self == b.justify_self
+        .JustifyContent => a.justify_content == b.justify_content
+        .VerticalAlign => a.vertical_align == b.vertical_align
+        .TextOverflow => a.ellipsis == b.ellipsis
+        .LineClamp => a.line_clamp == b.line_clamp
+        .ContainerType => a.container == b.container
+        .ZIndex => a.z_index == b.z_index
+        .ObjectFit => a.object_fit == b.object_fit
+        .BorderTopColor => a.border_top.color == b.border_top.color
+        .BorderRightColor => a.border_right.color == b.border_right.color
+        .BorderBottomColor => a.border_bottom.color == b.border_bottom.color
+        .BorderLeftColor => a.border_left.color == b.border_left.color
+        .BackgroundColor => a.background == b.background
+        .OutlineStyle => a.outline.style == b.outline.style
+        .OutlineWidth => a.outline.width == b.outline.width
+        .OutlineColor => a.outline.color == b.outline.color
+        .OutlineOffset => a.outline_offset == b.outline_offset
+        .TextDecorationLine => a.decoration == b.decoration
+        .TextDecorationColor => a.decoration_color == b.decoration_color
+        .TextDecorationStyle => a.decoration_style == b.decoration_style && a.wavy == b.wavy
+        .TextDecorationThickness => a.decoration_thickness == b.decoration_thickness
+        .MixBlendMode => a.blend == b.blend
+        .Isolation => a.isolate == b.isolate
+        .WillChange => a.will_change == b.will_change
+        .TransformBox => a.fill_box == b.fill_box
+        .Perspective => a.perspective == b.perspective
+        .BackfaceVisibility => a.backface_hidden == b.backface_hidden
+        .TransformStyle => a.keeps_3d == b.keeps_3d
+        .StopColor | .StopOpacity => a.stop_color == b.stop_color
+        .VectorEffect => a.vector_effect_fixed == b.vector_effect_fixed
+        .TouchAction => a.touch_none == b.touch_none
+        .AppRegion => a.drag_window == b.drag_window
+        .Opacity => a.opacity == b.opacity
+        .Rotate => a.rotate == b.rotate && a.axis_x == b.axis_x && a.axis_y == b.axis_y && a.axis_z == b.axis_z
+        .Scale => a.scale == b.scale && a.scale_z == b.scale_z
+        .Top => same_size(a, a.top, b, b.top)
+        .Right => same_size(a, a.right, b, b.right)
+        .Bottom => same_size(a, a.bottom, b, b.bottom)
+        .Left => same_size(a, a.left, b, b.left)
+        .Width => same_size(a, a.width, b, b.width)
+        .Height => same_size(a, a.height, b, b.height)
+        .MinWidth => same_size(a, a.min_width, b, b.min_width)
+        .MinHeight => same_size(a, a.min_height, b, b.min_height)
+        .MaxWidth => same_size(a, a.max_width, b, b.max_width)
+        .MaxHeight => same_size(a, a.max_height, b, b.max_height)
+        .MarginTop => same_size(a, a.margin_top, b, b.margin_top)
+        .MarginRight => same_size(a, a.margin_right, b, b.margin_right)
+        .MarginBottom => same_size(a, a.margin_bottom, b, b.margin_bottom)
+        .MarginLeft => same_size(a, a.margin_left, b, b.margin_left)
+        .FlexBasis => same_size(a, a.basis, b, b.basis)
+        .TextIndent => same_len(a, a.text.indent, b, b.text.indent)
+        .StrokeWidth => same_len(a, a.text.stroke_width, b, b.text.stroke_width)
+        .StrokeDashoffset => same_len(a, a.text.dash_offset, b, b.text.dash_offset)
+        .PaddingTop => same_len(a, a.padding_top, b, b.padding_top)
+        .PaddingRight => same_len(a, a.padding_right, b, b.padding_right)
+        .PaddingBottom => same_len(a, a.padding_bottom, b, b.padding_bottom)
+        .PaddingLeft => same_len(a, a.padding_left, b, b.padding_left)
+        .RowGap => same_len(a, a.row_gap, b, b.row_gap)
+        .ColumnGap => same_len(a, a.column_gap, b, b.column_gap)
+        .ObjectPosition => same_len(a, a.object_x, b, b.object_x) && same_len(a, a.object_y, b, b.object_y)
+        .TransformOrigin => same_len(a, a.origin_x, b, b.origin_x) && same_len(a, a.origin_y, b, b.origin_y) && a.origin_z == b.origin_z
+        .PerspectiveOrigin => same_len(a, a.perspective_x, b, b.perspective_x) && same_len(a, a.perspective_y, b, b.perspective_y)
+        .BorderTopLeftRadius => same_corner(a, a.radii.top_left, b, b.radii.top_left)
+        .BorderTopRightRadius => same_corner(a, a.radii.top_right, b, b.radii.top_right)
+        .BorderBottomRightRadius => same_corner(a, a.radii.bottom_right, b, b.radii.bottom_right)
+        .BorderBottomLeftRadius => same_corner(a, a.radii.bottom_left, b, b.radii.bottom_left)
+        .FontFamily => a.text.family == b.text.family && a.text.font == b.text.font
+        .FontKerning | .FontVariantLigatures | .FontVariantCaps | .FontVariantNumeric | .FontFeatureSettings => a.text.features == b.text.features
+        .WhiteSpaceCollapse | .TextWrapMode => a.text.white_space == b.text.white_space
+        .TextWrapStyle => a.text.text_wrap == b.text.text_wrap
+        .TextShadow => a.text.text_shadow == b.text.text_shadow
+        .Cursor => a.text.cursor == b.text.cursor
+        .Fill => a.text.fill == b.text.fill
+        .Stroke => a.text.stroke == b.text.stroke
+        .StrokeDasharray => {
+            if a.text.dashes.len() != b.text.dashes.len() { return false }
+            for i in 0..a.text.dashes.len() { if !same_len(a, a.text.dashes[i], b, b.text.dashes[i]) { return false } }
+            true
+        }
+        .AspectRatio => a.ratio == b.ratio && a.ratio_auto == b.ratio_auto
+        .ScrollbarWidth => a.scrollbar_thin == b.scrollbar_thin && a.scrollbar_hidden == b.scrollbar_hidden
+        .GridTemplateColumns => same_items(a, a.columns, b, b.columns)
+        .GridTemplateRows => same_items(a, a.rows, b, b.rows)
+        .GridTemplateAreas => a.areas == b.areas
+        .GridAutoColumns => same_tracks(a, a.auto_columns, b, b.auto_columns)
+        .GridAutoRows => same_tracks(a, a.auto_rows, b, b.auto_rows)
+        .GridAutoFlow => a.flow_column == b.flow_column && a.flow_dense == b.flow_dense
+        .GridColumnStart => a.column_start == b.column_start
+        .GridColumnEnd => a.column_end == b.column_end
+        .GridRowStart => a.row_start == b.row_start
+        .GridRowEnd => a.row_end == b.row_end
+        .BackgroundImage => same_images(a, a.backgrounds, b, b.backgrounds)
+        .BackgroundPositionX => same_layers(a, a.backgrounds, b, b.backgrounds, .X)
+        .BackgroundPositionY => same_layers(a, a.backgrounds, b, b.backgrounds, .Y)
+        .BackgroundSize => same_layers(a, a.backgrounds, b, b.backgrounds, .Size)
+        .BackgroundRepeat => same_layers(a, a.backgrounds, b, b.backgrounds, .Repeat)
+        .BackgroundOrigin => same_layers(a, a.backgrounds, b, b.backgrounds, .Origin)
+        .BackgroundClip => a.background_clip == b.background_clip && same_layers(a, a.backgrounds, b, b.backgrounds, .Clip)
+        .BackgroundBlendMode => same_layers(a, a.backgrounds, b, b.backgrounds, .Blend)
+        .MaskImage => same_images(a, a.masks, b, b.masks)
+        .MaskPositionX => same_layers(a, a.masks, b, b.masks, .X)
+        .MaskPositionY => same_layers(a, a.masks, b, b.masks, .Y)
+        .MaskSize => same_layers(a, a.masks, b, b.masks, .Size)
+        .MaskRepeat => same_layers(a, a.masks, b, b.masks, .Repeat)
+        .MaskOrigin => same_layers(a, a.masks, b, b.masks, .Origin)
+        .MaskClip => same_layers(a, a.masks, b, b.masks, .Clip)
+        .MaskComposite => same_layers(a, a.masks, b, b.masks, .Mix)
+        .BoxShadow => a.shadows == b.shadows
+        .Filter => a.filters == b.filters
+        .BackdropFilter => a.backdrop_filters == b.backdrop_filters
+        .ClipPath => same_clip(a, a.clip_path, b, b.clip_path)
+        .Transform => {
+            if a.transforms.len() != b.transforms.len() { return false }
+            for i in 0..a.transforms.len() {
+                if a.transforms[i] is .Translate(x, y, z) {
+                    if b.transforms[i] is .Translate(u, v, w) {
+                        if z != w || !same_len(a, x, b, u) || !same_len(a, y, b, v) { return false }
+                        continue
+                    }
+                }
+                if a.transforms[i] != b.transforms[i] { return false }
+            }
+            true
+        }
+        .Translate => {
+            if a.translate_z != b.translate_z { return false }
+            if a.translate is .Some(v) { if b.translate is .Some(w) { return same_len(a, v.0, b, w.0) && same_len(a, v.1, b, w.1) } }
+            a.translate.is_none() == b.translate.is_none()
+        }
+        .ColorScheme => a.text.dark == b.text.dark
+        .Content | .CounterReset | .CounterIncrement | .CounterSet | .ContainerName => true
+        .TransitionProperty | .TransitionDuration | .TransitionTimingFunction | .TransitionDelay | .TransitionBehavior => true
+        .AnimationName | .AnimationDuration | .AnimationTimingFunction | .AnimationDelay | .AnimationIterationCount | .AnimationDirection => true
+        .AnimationFillMode | .AnimationPlayState | .AnimationComposition => true
+    }
+}
+
+priv fn same_images(a: dom.Style, x: Vec<dom.Backdrop>, b: dom.Style, y: Vec<dom.Backdrop>) -> bool {
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() {
+        if x[i].image is .Gradient(g) { if y[i].image is .Gradient(h) { if !same_gradient(a, g, b, h) { return false }; continue } }
+        if x[i].image != y[i].image { return false }
+    }
+    true
+}
+
+priv fn same_gradient(a: dom.Style, x: dom.Gradient, b: dom.Style, y: dom.Gradient) -> bool {
+    if x.repeating != y.repeating || x.space != y.space || x.stops.len() != y.stops.len() { return false }
+    let shape = match (x.shape, y.shape) {
+        (.CircleOf(r), .CircleOf(s)) => same_len(a, r, b, s)
+        (.EllipseOf(r, s), .EllipseOf(t, u)) => same_len(a, r, b, t) && same_len(a, s, b, u)
+        _ => x.shape == y.shape
+    }
+    if !shape || !same_len(a, x.x, b, y.x) || !same_len(a, x.y, b, y.y) { return false }
+    for i in 0..x.stops.len() {
+        let (s, t) = (x.stops[i], y.stops[i])
+        if s.color != t.color || s.hint != t.hint || !same_radius(a, s.at, b, t.at) { return false }
+    }
+    true
+}
+
+/// For lengths that needn't be there.
+priv fn same_radius(a: dom.Style, x: Option<dom.Len>, b: dom.Style, y: Option<dom.Len>) -> bool {
+    match (x, y) { (.Some(l), .Some(m)) => same_len(a, l, b, m), (.None, .None) => true, _ => false }
+}
+
+priv fn same_clip(a: dom.Style, x: dom.ClipPath, b: dom.Style, y: dom.ClipPath) -> bool {
+    match x {
+        .Inset { top, right, bottom, left, round } => {
+            let .Inset { top: top2, right: right2, bottom: bottom2, left: left2, round: round2 } = y else { return false }
+            same_len(a, top, b, top2) && same_len(a, right, b, right2) && same_len(a, bottom, b, bottom2) && same_len(a, left, b, left2)
+                && same_corner(a, round.top_left, b, round2.top_left) && same_corner(a, round.top_right, b, round2.top_right)
+                && same_corner(a, round.bottom_right, b, round2.bottom_right) && same_corner(a, round.bottom_left, b, round2.bottom_left)
+        }
+        .Circle { r, x: across, y: down } => {
+            let .Circle { r: r2, x: across2, y: down2 } = y else { return false }
+            same_radius(a, r, b, r2) && same_len(a, across, b, across2) && same_len(a, down, b, down2)
+        }
+        .Ellipse { rx, ry, x: across, y: down } => {
+            let .Ellipse { rx: rx2, ry: ry2, x: across2, y: down2 } = y else { return false }
+            same_radius(a, rx, b, rx2) && same_radius(a, ry, b, ry2) && same_len(a, across, b, across2) && same_len(a, down, b, down2)
+        }
+        .Polygon { rule, points } => {
+            let .Polygon { rule: rule2, points: points2 } = y else { return false }
+            if rule != rule2 || points.len() != points2.len() { return false }
+            for i in 0..points.len() { if !same_corner(a, points[i], b, points2[i]) { return false } }
+            true
+        }
+        _ => x == y
+    }
+}
+
+priv fn same_breadth(a: dom.Style, x: dom.Breadth, b: dom.Style, y: dom.Breadth) -> bool {
+    match (x, y) { (.Fixed(l), .Fixed(m)) => same_len(a, l, b, m), (.FitContent(l), .FitContent(m)) => same_len(a, l, b, m), _ => x == y }
+}
+
+priv fn same_track(a: dom.Style, x: dom.Track, b: dom.Style, y: dom.Track) -> bool { same_breadth(a, x.min, b, y.min) && same_breadth(a, x.max, b, y.max) }
+
+priv fn same_tracks(a: dom.Style, x: Vec<dom.Track>, b: dom.Style, y: Vec<dom.Track>) -> bool {
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() { if !same_track(a, x[i], b, y[i]) { return false } }
+    true
+}
+
+priv fn same_items(a: dom.Style, x: Vec<dom.TrackItem>, b: dom.Style, y: Vec<dom.TrackItem>) -> bool {
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() {
+        let equal = match x[i] {
+            .One(t) => if y[i] is .One(u) { same_track(a, t, b, u) } else { false }
+            .Repeat { fit, tracks } => if y[i] is .Repeat { fit: fit2, tracks: tracks2 } { fit == fit2 && same_items(a, tracks, b, tracks2) } else { false }
+            .Names(_) => x[i] == y[i]
+        }
+        if !equal { return false }
+    }
+    true
+}
+
+priv fn same_layers(a: dom.Style, x: Vec<dom.Backdrop>, b: dom.Style, y: Vec<dom.Backdrop>, part: LayerPart) -> bool {
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() {
+        let equal = match part {
+            .X => same_len(a, x[i].x, b, y[i].x), .Y => same_len(a, x[i].y, b, y[i].y), .Size => same_bg_size(a, x[i].size, b, y[i].size)
+            .Repeat => x[i].repeat_x == y[i].repeat_x && x[i].repeat_y == y[i].repeat_y
+            .Origin => x[i].origin == y[i].origin, .Clip => x[i].clip == y[i].clip, .Blend => x[i].blend == y[i].blend, .Mix => x[i].mix == y[i].mix
+        }
+        if !equal { return false }
+    }
+    true
+}

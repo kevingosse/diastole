@@ -1,0 +1,67 @@
+namespace css
+
+priv fn tokens_of(text: str) -> Tokens {
+    let out = Tokens {}
+    let names = Names {}
+    tokenize(text, mut out, mut names)
+    out
+}
+
+/// One word per token: enough to see what the text was split into.
+priv fn sketch(text: str) -> str {
+    let t = tokens_of(text)
+    let out = ""
+    for k in t.list {
+        if out.len() > 0 { out.push(if k.spaced { " " } else { "|" }) }
+        match k.kind {
+            .Word => out.push(t.said(k))
+            .Function => out.push("${t.word(k)}(")
+            .At => out.push("@${t.word(k)}")
+            .Hash => out.push("#${t.said(k)}")
+            .Quoted => out.push("<${t.said(k)}>")
+            .Url => out.push("url<${t.said(k)}>")
+            .Number => out.push("${k.number()}")
+            .Percent => out.push("${k.number()}%")
+            .Dimension => out.push("${k.number()}${k.unit}")
+            .Delim => out.push(std.text.from_scalar(k.bits.to_u32()))
+            other => out.push("$other")
+        }
+    }
+    out
+}
+
+test "words, numbers and units" {
+    assert sketch("margin: -1.5e1px 20% .5em") == "margin|Tok.Colon -15.0Unit.Px 20.0% 0.5Unit.Em"
+    assert sketch("1e3 1em +2 -3 1.") == "1000.0 1.0Unit.Em 2.0 -3.0 1.0|."
+    assert sketch("--x-y -moz a_b") == "--x-y -moz a_b"
+    assert sketch("CALC(1Px)") == "calc(|1.0Unit.Px|Tok.CloseParen"
+}
+
+test "numbers are the nearest double" {
+    for text in ["0.1", "123456789.125", "3.14159265358979", "0.00000001", "1e22", "99999999999999999999999", "1e-30", "0.4137"] {
+        let t = tokens_of(text)
+        assert t.list[0].number() == std.num.parse_f64(text)?
+    }
+}
+
+test "strings, urls and escapes" {
+    assert sketch("\"a b\" 'it\\'s' \"\\201C x\"") == "<a b> <it's> <\u{201c}x>"
+    assert sketch("url( a.png ) url('b')") == "url<a.png> url(|<b>|Tok.CloseParen"
+    assert sketch(".sm\\:flex{}") == ".|sm:flex|Tok.OpenCurly|Tok.CloseCurly"
+    assert sketch("\"open") == "<open>"
+    assert sketch("\"open\n x") == "Tok.Bad x"
+}
+
+test "comments vanish" {
+    assert sketch("a/* , */b /* x") == "a|b"
+}
+
+test "tokens keep their text when they move" {
+    let from = tokens_of("Foo(\"x\" 1px")
+    let to = Tokens { text: "zz" }
+    for k in from.list { to.push_from(from, k) }
+    assert to.word(to.list[0]) == "foo"
+    assert to.said(to.list[0]) == "Foo"
+    assert to.said(to.list[1]) == "x"
+    assert same_tokens(from, 0, 3, to, 0, 3)
+}

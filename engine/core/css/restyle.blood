@@ -1,0 +1,665 @@
+/// Computes the style of one node and passes on to its children what concerns them.
+namespace css
+
+// Matching
+
+/// Collects the rules that match an element in `e.matched`.
+fn Engine.match_rules(mut e: Engine, d: dom.Doc, n: u32) {
+    e.matched.own.clear()
+    e.matched.before.clear()
+    e.matched.after.clear()
+    e.matched.placeholder.clear()
+    e.matched.starting.clear()
+    e.matched.asks = false
+    e.try_all(d, n, false)
+    sort_places(mut e.matched.own)
+    sort_places(mut e.matched.before)
+    sort_places(mut e.matched.after)
+    sort_places(mut e.matched.placeholder)
+    sort_places(mut e.matched.starting)
+}
+
+/// Tries the rules an element is filed under: those for its parts, or all others.
+fn Engine.try_all(mut e: Engine, d: dom.Doc, n: u32, parts: bool) {
+    let at = n.to_u64()
+    for i in 0..e.index.everywhere(parts).len { e.try_rule(d, n, e.index.everywhere(parts)[i]) }
+    e.try_rules(d, n, TAGS ^ e.entries[at].tag, parts)
+    if n == dom.ROOT {
+        e.try_rules(d, n, TAGS ^ HTML_TAG, parts)
+        e.try_rules(d, n, TAGS ^ BODY_TAG, parts)
+    }
+    if e.entries[at].id != 0 { e.try_rules(d, n, IDS ^ e.entries[at].id, parts) }
+    for i in 0..e.entries[at].classes.len() {
+        let h = e.entries[at].classes[i]
+        // The same class twice would count its rules twice.
+        let again = false
+        for j in 0..i { if e.entries[at].classes[j] == h { again = true } }
+        if !again { e.try_rules(d, n, CLASSES ^ h, parts) }
+    }
+}
+
+/// Sorts a short list that is mostly in order already.
+fn sort_places(mut v: Vec<u32>) {
+    if v.len() > 40 { v.sort_unstable(); return }
+    for i in 1..std.num.max(v.len(), 1) {
+        let x = v[i]
+        let j = i
+        while j > 0 && v[j - 1] > x {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = x
+    }
+}
+
+fn Engine.try_rules(mut e: Engine, d: dom.Doc, n: u32, feature: u64, parts: bool) {
+    let list = e.index.under(feature, parts)
+    for i in list.from..list.to { e.try_rule(d, n, e.index.rule(i, parts)) }
+}
+
+fn Engine.try_rule(mut e: Engine, d: dom.Doc, n: u32, rule: u32) {
+    let r = e.sheet.rules[rule.to_u64()]
+    let gate = e.gates[r.condition.to_u64()]
+    if gate is .Shut { return }
+    let one = e.sheet.selectors.list[r.selector.to_u64()]
+    if one.pseudo is .Placeholder && !(d.nodes[n.to_u64()].role is .Input | .TextArea) { return }
+    e.matcher.for_page = r.author
+    if !e.matcher.matches(e.sheet.selectors, e.entries, d, n, one, dom.NONE) { return }
+    if gate is .Ask | .Starting {
+        e.matched.asks = true
+        if !e.gate_opens(d, n, r.condition) { return }
+    }
+    let place = e.index.rank[rule.to_u64()]
+    if gate is .Starting {
+        if one.pseudo is .None { e.matched.starting.push(place) }
+        return
+    }
+    match one.pseudo {
+        .None | .Selection => e.matched.own.push(place)
+        .Before => e.matched.before.push(place)
+        .After => e.matched.after.push(place)
+        .Placeholder => e.matched.placeholder.push(place)
+        _ => { if part_number(one.pseudo) is .Some(i) { e.note_part_rule(d, n, i, rule, one.part_state) } }
+    }
+}
+
+/// The rule set for these rules and what the element declares itself, or for a keyframe. Made when it's new.
+fn Engine.set_for(mut e: Engine, rules: Vec<u32>, inline: u32, hints: u32, keyframe: Option<Span>) -> u32 {
+    let wanted = e.sources.owns[inline.to_u64()].props
+    let important = e.sources.owns[inline.to_u64()].important
+    let reverts = e.sources.owns[inline.to_u64()].reverts
+    let hinted = e.sources.owns[hints.to_u64()].props
+    let key = hash_of(rules, wanted, important, reverts, hinted, keyframe)
+    let first = e.set_ids.get(key) ?? 0
+    let i = first
+    while i != 0 {
+        let s = e.sets[i.to_u64()]
+        if s.rules == rules && s.inline == wanted && s.inline_important == important && s.reverts == reverts && s.hints == hinted && s.keyframe == keyframe { return i }
+        i = s.next
+    }
+    let r = RuleSet { rules: rules.clone(), inline: wanted, inline_important: important, reverts, hints: hinted, keyframe, next: first }
+    r.decide(mut e.sheet, e.index, mut e.work)
+    if r.declared.meets(COUNTED) || r.declared.holds(.Content) && (r.varies || has_counters(r.extra.content)) { e.counts = true }
+    e.sets.push(move r)
+    e.set_ids.insert(key, e.sets.len().to_u32() - 1)
+    e.sets.len().to_u32() - 1
+}
+
+@overflow(wrap) priv fn hash_of(rules: Vec<u32>, a: Set, b: Set, c: Set, hints: Set, keyframe: Option<Span>) -> u64 {
+    let h: u64 = 0x2545_f491_4f6c_dd1d
+    if keyframe is .Some(k) { h = (h ^ k.from.to_u64() << 32 ^ k.to.to_u64()) * 0x9e37_79b9_7f4a_7c15 }
+    for r in rules { h = (h ^ r.to_u64()) * 0x9e37_79b9_7f4a_7c15; h ^= h >> 29 }
+    if a.is_empty() && c.is_empty() && hints.is_empty() { return h }
+    for s in [a, b, c, hints] { for w in [s.w0, s.w1, s.w2, s.w3] { h = (h ^ w) * 0x9e37_79b9_7f4a_7c15; h ^= h >> 31 } }
+    h
+}
+
+/// Starts over with the rule sets. Every element finds its own again.
+fn Engine.drop_sets(mut e: Engine) {
+    e.sets.truncate(1)
+    e.set_ids = Map.new()
+    for f in mut e.frames { for x in mut f.list { x.set = 0 } }
+    for n in 1..e.entries.len() {
+        // Hidden elements keep their old number until they are shown again.
+        e.entries[n].set = 0
+        e.entries[n].wanted = 0
+        if e.entries[n].styled { e.queue(n.to_u32(), TODO_RULES) }
+    }
+}
+
+// Styling
+
+/// Whether children of this element are items of a flex or grid container.
+priv fn makes_items(d: dom.Doc, parent: u32) -> bool {
+    let p = parent
+    while p != dom.NONE {
+        match d.styles[p.to_u64()].display {
+            .Contents => { p = d.nodes[p.to_u64()].parent }
+            .Flex | .InlineFlex | .Grid | .InlineGrid => return true
+            _ => return false
+        }
+    }
+    false
+}
+
+fn Engine.restyle(mut e: Engine, mut d: dom.Doc, n: u32) needs { dom.Text } {
+    let at = n.to_u64()
+    let todo = e.entries[at].todo
+    let above = e.entries[at].renamed
+    let own_names = e.entries[at].own_names
+    e.entries[at].todo = 0
+    e.entries[at].renamed = Set {}
+    e.entries[at].own_names = Set {}
+    e.entries[at].inherited = Set {}
+    e.renamed_below = Set {}
+    let kind = d.nodes[at].kind
+    let p = d.nodes[at].parent
+    // Taken away or hidden since it was queued.
+    if !(kind is .Element | .Pseudo) || n != dom.ROOT && (p == dom.NONE || !e.entries[p.to_u64()].styled || e.entries[p.to_u64()].gone) { return }
+    let fresh = todo & TODO_NEW != 0 || !e.entries[at].styled
+
+    // Its rules
+    let old_set = e.entries[at].set
+    let matched = kind is .Element && (fresh || todo & TODO_RULES != 0)
+    if kind is .Pseudo { e.entries[at].set = e.entries[at].wanted } else {
+        let (inline, hints) = (e.entries[at].inline, e.entries[at].hints)
+        if matched {
+            // Below a <use>, everything but the inherited values is as it is for the original.
+            e.match_rules(d, if d.nodes[at].copy_of != dom.NONE { d.nodes[at].copy_of } else { n })
+            e.entries[at].asks = e.matched.asks
+            let rules = std.mem.take(mut e.matched.own)
+            e.entries[at].set = e.set_for(rules, inline, hints, .None)
+            e.matched.own = move rules
+        } else if todo & TODO_OWN != 0 {
+            let rules = std.mem.take(mut e.sets[old_set.to_u64()].rules)
+            let s = e.set_for(rules, inline, hints, .None)
+            e.sets[old_set.to_u64()].rules = move rules
+            e.entries[at].set = s
+        }
+    }
+    let s = e.entries[at].set.to_u64()
+    let new_rules = fresh || e.entries[at].set != old_set
+
+    // Its custom properties
+    let changed = above.or(own_names)
+    let changed_below = above
+    if fresh {
+        e.entries[at].vars = if p == dom.NONE { 0 } else { e.entries[p.to_u64()].vars }
+        e.entries[at].uses_below = Set {}
+        e.entries[at].lends = false
+    }
+    let own_vars = e.entries[at].vars != 0 && e.sources.vars[e.entries[at].vars.to_u64()].owner == n
+    let inline = e.entries[at].inline.to_u64()
+    let declares = e.sets[s].customs.len() > 0 || e.sources.owns[inline].customs
+    // Those in motion are put in again later.
+    let moves_names = e.movers[e.entries[at].motion.to_u64()].names.len() > 0
+    if own_vars || declares {
+        let needed = new_rules || e.sheet.names.counting && todo & TODO_VALUES != 0 || !own_names.is_empty() || above.meets(e.sets[s].custom_uses) || above.meets(e.sources.owns[inline].uses) || !own_vars
+        if needed || moves_names && todo & ~TODO_TICK != 0 { e.rebuild_vars(d, n, mut changed, mut changed_below, !fresh, false) }
+    }
+    let uses = e.uses_of(n)
+
+    // Its style
+    let recompute = new_rules || todo & (TODO_OWN | TODO_VALUES | TODO_ITEM) != 0 || changed.meets(uses) || moves_names && todo & ~TODO_TICK != 0
+    if !recompute && todo & TODO_TICK == 0 {
+        e.note_uses(d, p, uses)
+        if matched && !e.entries[at].gone { e.place_pseudos(mut d, n) }
+        if (matched || todo & TODO_PARTS != 0) && !e.entries[at].gone { e.place_parts(mut d, n, true) }
+        e.pass_on(d, n, Set {}, changed_below, false, false)
+        return
+    }
+    let was_gone = e.entries[at].gone
+    let old_display = d.styles[at].display
+    let old_container = d.styles[at].container
+    let moved = if recompute { e.compute_style(mut d, n, fresh, matched, old_set.to_u64()) } else { e.tick(mut d, n) }
+    e.entries[at].styled = true
+    e.note_uses(d, p, e.uses_of(n))
+    changed_below = changed_below.or(e.renamed_below)
+    if e.entries[at].part == 1 { e.measure_bars(mut d, n) }
+    if kind is .Pseudo { if has_counters(e.sets[s].extra.content) { e.recount = true } else { e.write_text(mut d, n) } }
+    if new_rules && (e.sets[s].declared.meets(COUNTED) || e.sets[old_set.to_u64()].declared.meets(COUNTED)) { e.recount = true }
+    if fresh || was_gone && !(d.styles[at].display is .None) { e.entries[at].born = e.matcher.round }
+    let gone = d.styles[at].display is .None
+    if gone && e.entries[at].motion != 0 && e.base_display(d, n) is .None { e.free_mover(n) }
+    e.entries[at].gone = gone
+    if gone != was_gone && e.counts { e.recount = true }
+    if gone {
+        if !fresh && !was_gone { e.hide_below(d, n) }
+        return
+    }
+    if e.entries[at].lends && !fresh { e.answer_children(d, n) }
+    if d.styles[at].container != old_container || fresh && d.styles[at].container != 0 { e.note_container(d, n, fresh || was_gone) }
+    if matched { e.place_pseudos(mut d, n) }
+    let shown = fresh || was_gone
+    if kind is .Element { e.place_parts(mut d, n, matched || shown || todo & TODO_PARTS != 0) }
+    // Items of a container can be further down, below elements without a box of their own.
+    let items = lays_out_items(old_display) != lays_out_items(d.styles[at].display) || todo & TODO_ITEM != 0 && d.styles[at].display is .Contents
+    e.pass_on(d, n, moved, changed_below, shown, !shown && items)
+}
+
+priv fn lays_out_items(x: dom.Display) -> u32 { match x { .Flex | .InlineFlex | .Grid | .InlineGrid => 1, .Contents => 2, _ => 0 } }
+
+/// The custom properties an element's own values depend on, as `name % 256`.
+fn Engine.uses_of(e: Engine, n: u32) -> Set {
+    let x = e.entries[n.to_u64()]
+    let s = e.sets[x.set.to_u64()]
+    s.uses.or(s.custom_uses).or(e.sources.owns[x.inline.to_u64()].uses).or(e.movers[x.motion.to_u64()].uses)
+}
+
+/// Tells the elements above that something down here uses these custom properties.
+fn Engine.note_uses(mut e: Engine, d: dom.Doc, parent: u32, uses: Set) {
+    if uses.is_empty() { return }
+    let p = parent
+    while p != dom.NONE {
+        if uses.minus(e.entries[p.to_u64()].uses_below).is_empty() { return }
+        e.entries[p.to_u64()].uses_below = e.entries[p.to_u64()].uses_below.or(uses)
+        p = d.nodes[p.to_u64()].parent
+    }
+}
+
+/// Queues the children that are affected by what changed: all of them when they had no style yet.
+fn Engine.pass_on(mut e: Engine, d: dom.Doc, n: u32, inherited: Set, names: Set, all: bool, items: bool) {
+    let at = n.to_u64()
+    let any_name = names.meets(e.entries[at].uses_below)
+    if !all && !items && inherited.is_empty() && !any_name { return }
+    for first in [d.nodes[at].parts, d.nodes[at].first] {
+        let c = first
+        while c != dom.NONE {
+            let i = c.to_u64()
+            let kind = d.nodes[i].kind
+            if kind is .Element | .Pseudo {
+                if all { e.queue(c, TODO_NEW) } else {
+                    if items { e.queue(c, TODO_ITEM) }
+                    if !inherited.is_empty() {
+                        e.entries[i].inherited = e.entries[i].inherited.or(inherited)
+                        e.queue(c, TODO_VALUES)
+                    }
+                    if any_name {
+                        if e.uses_of(c).or(e.entries[i].uses_below).meets(names) {
+                            e.entries[i].renamed = e.entries[i].renamed.or(names)
+                            e.queue(c, TODO_NAMES)
+                        }
+                    }
+                }
+            }
+            c = d.nodes[i].next
+        }
+    }
+}
+
+/// The node after `n` in document order, inside of `top`, where the parts of an element come before its children.
+fn Engine.next_styled(e: Engine, d: dom.Doc, top: u32, n: u32, inside: bool) -> u32 {
+    let at = n.to_u64()
+    if d.nodes[at].kind is .Pseudo && e.entries[at].part != 0 {
+        if d.nodes[at].next != dom.NONE { return d.nodes[at].next }
+        return next_in(d, top, d.nodes[at].parent, true)
+    }
+    if inside && d.nodes[at].parts != dom.NONE { return d.nodes[at].parts }
+    next_in(d, top, n, inside)
+}
+
+/// Queues the children that show a value of this element that isn't inherited by itself.
+fn Engine.answer_children(mut e: Engine, d: dom.Doc, n: u32) {
+    for first in [d.nodes[n.to_u64()].parts, d.nodes[n.to_u64()].first] {
+        let c = first
+        while c != dom.NONE {
+            if e.entries[c.to_u64()].styled && e.entries[c.to_u64()].borrows { e.queue(c, TODO_VALUES) }
+            c = d.nodes[c.to_u64()].next
+        }
+    }
+}
+
+/// Everything below an element that isn't displayed any more loses its style.
+fn Engine.hide_below(mut e: Engine, d: dom.Doc, n: u32) {
+    let x = e.next_styled(d, n, n, true)
+    while x != dom.NONE {
+        let styled = e.entries[x.to_u64()].styled
+        if styled { e.release(d, x) }
+        x = e.next_styled(d, n, x, styled)
+    }
+}
+
+/// The custom properties an element declares changed, or they get a set of their own. `moving`: with those in motion.
+fn Engine.rebuild_vars(mut e: Engine, d: dom.Doc, n: u32, mut changed: Set, mut changed_below: Set, has_children: bool, moving: bool) {
+    let at = n.to_u64()
+    let old = e.entries[at].vars
+    let owned = old != 0 && e.sources.vars[old.to_u64()].owner == n
+    let p = d.nodes[at].parent
+    e.work.vars.next.outer = if p == dom.NONE { 0 } else { e.entries[p.to_u64()].vars }
+    // Rules first, then the style attribute on top.
+    e.work.vars.sources.clear()
+    for v in e.sets[e.entries[at].set.to_u64()].customs { e.work.vars.sources.push(v) }
+    let inline = e.entries[at].inline.to_u64()
+    if e.sources.owns[inline].customs {
+        for x in e.sources.owns[inline].decls {
+            if x.custom == 0 { continue }
+            let found = false
+            for v in mut e.work.vars.sources {
+                if v.name != x.custom { continue }
+                found = true
+                if !v.decl.important || x.important { v = VarSource { name: x.custom, decl: x, inline: true } }
+            }
+            if !found { e.work.vars.sources.push(VarSource { name: x.custom, decl: x, inline: true }) }
+        }
+    }
+    if moving {
+        for x in e.movers[e.entries[at].motion.to_u64()].names {
+            let next = VarSource { name: x.name, decl: if x.value.is_some() { Decl {} } else { e.sheet.decls[x.decl.to_u64()] }, typed: x.value }
+            let found = false
+            for v in mut e.work.vars.sources {
+                if v.name != x.name { continue }
+                found = true
+                if !v.decl.important { v = next }
+            }
+            if !found { e.work.vars.sources.push(next) }
+        }
+    }
+    if moving || e.sources.owns[inline].customs { e.work.vars.sources.sort_by({ (a: VarSource, b: VarSource) -> Ordering => a.name.cmp(b.name) }) }
+    // Registered lengths may be written in `em`.
+    let sized = if e.entries[at].styled || p == dom.NONE { at } else { p.to_u64() }
+    e.work.p.env.em = d.styles[sized].text.size.to_f64()
+    let (index, count) = e.siblings_of(d, n)
+    e.work.p.env.index = index.to_f64()
+    e.work.p.env.count = count.to_f64()
+    e.work.vars.build(e.sources.vars, e.sheet, e.sources.owns[inline].tokens, mut e.work.p)
+    let i = old
+    if !owned {
+        if e.free_vars.try_pop() is .Some(k) { i = k } else {
+            e.sources.vars.push(VarSet {})
+            i = e.sources.vars.len().to_u32() - 1
+        }
+        e.sources.vars[i.to_u64()].list.clear()
+        e.sources.vars[i.to_u64()].names = Set {}
+    }
+    let outer = e.work.vars.next.outer
+    // What an outer set said until now counts as the old value: without it the names count as new, which is safe.
+    renamed(e.sources.vars[i.to_u64()], e.work.vars.next, mut changed, mut changed_below)
+    std.mem.swap(mut e.sources.vars[i.to_u64()], mut e.work.vars.next)
+    e.sources.vars[i.to_u64()].owner = n
+    e.sources.vars[i.to_u64()].outer = outer
+    e.vars_round = e.vars_round.wrapping_add(1)
+    if owned { return }
+    e.entries[at].vars = i
+    if !has_children { return }
+    // Everything below that used the set above now uses this one.
+    let x = e.next_styled(d, n, n, true)
+    while x != dom.NONE {
+        let y = x.to_u64()
+        let inside = false
+        if e.entries[y].styled {
+            if e.entries[y].vars == old { e.entries[y].vars = i; inside = true }
+            else if e.entries[y].vars != 0 && e.sources.vars[e.entries[y].vars.to_u64()].owner == x { e.sources.vars[e.entries[y].vars.to_u64()].outer = i }
+        }
+        x = e.next_styled(d, n, x, inside)
+    }
+}
+
+/// What sibling-index() and sibling-count() are. A pseudo-element counts as its element.
+fn Engine.siblings_of(mut e: Engine, d: dom.Doc, n: u32) -> (u32, u32) {
+    if !e.sheet.names.counting { return (1, 1) }
+    e.matcher.place_among(d, if d.nodes[n.to_u64()].kind is .Pseudo { d.nodes[n.to_u64()].parent } else { n })
+}
+
+/// What the style of an element depends on besides its rule set.
+fn Engine.context(mut e: Engine, d: dom.Doc, n: u32) -> Context {
+    let at = n.to_u64()
+    let p = d.nodes[at].parent
+    let (index, count) = e.siblings_of(d, n)
+    let c = Context {
+        index, count
+        stamp: 1, vars: e.entries[at].vars, own_vars: e.entries[at].vars != 0 && e.sources.vars[e.entries[at].vars.to_u64()].owner == n
+        inline: e.entries[at].inline, hints: e.entries[at].hints, vars_round: e.vars_round, window_round: e.window_round, item: true, root: n == dom.ROOT, drawing: d.nodes[at].role is .SvgChild
+        look: look_of(d.nodes[at])
+        cqw: e.work.p.env.vw, cqh: e.work.p.env.vh
+        own_varies: !e.sources.owns[e.entries[at].inline.to_u64()].uses.is_empty()
+        own_text: e.sources.owns[e.entries[at].inline.to_u64()].text ^ e.sources.owns[e.entries[at].hints.to_u64()].text.rotate_left(1)
+    }
+    if p != dom.NONE {
+        c.stamp = e.entries[p.to_u64()].stamp
+        c.under = e.entries[p.to_u64()].under
+        c.item = makes_items(d, p)
+        e.note_containers_above(d, n)
+        let (w, h) = (e.entries[at].wide, e.entries[at].high)
+        if w != dom.NONE { c.cqw = content_size(d.boxes[w.to_u64()]).0.to_f64() / 100.0 }
+        if h != dom.NONE { c.cqh = content_size(d.boxes[h.to_u64()]).1.to_f64() / 100.0 }
+    }
+    c
+}
+
+/// Computes the style and writes what changed into the document. Returns the inherited properties that changed.
+/// `matched`: `e.matched` holds its rules.
+fn Engine.compute_style(mut e: Engine, mut d: dom.Doc, n: u32, fresh: bool, matched: bool, old_set: u64) -> Set needs { dom.Text } {
+    let at = n.to_u64()
+    let p = d.nodes[at].parent
+    let s = e.entries[at].set.to_u64()
+    let c = e.context(d, n)
+    // What keeps a mover while it isn't displayed is hidden by an animation, not new.
+    let shown = fresh || e.entries[at].gone && e.entries[at].motion == 0
+    let start_set = if shown && e.entries[at].asks { e.starting_set(d, n, matched, c) } else { 0 }
+    e.compute_set(d, s, p, c)
+    if n == dom.ROOT && e.note_root(d, s) {
+        // Its own `rem` lengths were computed with the old size.
+        c.window_round = e.window_round
+        e.compute_set(d, s, p, c)
+    }
+    e.entries[at].borrows = e.sets[s].borrows
+    if e.sets[s].borrows && p != dom.NONE { e.entries[p.to_u64()].lends = true }
+    if (e.entries[at].motion != 0 || e.sets[s].moves || e.entries[at].called) && !e.entries[at].stands_still() { e.change_motion(mut d, n, c, shown, fresh, start_set, old_set) } else { e.write_plain(mut d, n, s, c, fresh) }
+}
+
+/// The style a new element starts from (@starting-style), in `e.start_style`. Returns its rule set, or 0 for none.
+priv fn Engine.starting_set(mut e: Engine, d: dom.Doc, n: u32, matched: bool, c: Context) -> u64 needs { dom.Text } {
+    if !matched { e.match_rules(d, n) }
+    if e.matched.starting.len() == 0 { return 0 }
+    let rules = std.mem.take(mut e.matched.starting)
+    rules.append_copy(e.matched.own)
+    sort_places(mut rules)
+    let s = e.set_for(rules, e.entries[n.to_u64()].inline, e.entries[n.to_u64()].hints, .None).to_u64()
+    e.matched.starting = move rules
+    e.compute_set(d, s, d.nodes[n.to_u64()].parent, c)
+    fill_style(e.sets[s].style, mut e.start_style)
+    s
+}
+
+/// Writes the style of an element that nothing moves on.
+fn Engine.write_plain(mut e: Engine, mut d: dom.Doc, n: u32, s: u64, c: Context, fresh: bool) -> Set {
+    let at = n.to_u64()
+    let moved = Set {}
+    let dirt: u32 = 0
+    if fresh {
+        d.styles[at] = e.sets[s].style.clone()
+        moved = INHERITED
+        dirt = dom.DIRTY_LAYOUT | dom.DIRTY_PAINT
+    } else {
+        let lifted = has_effect(d.styles[at])
+        let different = e.differences(d.styles[at], s)
+        dirt = only_needed(write_style(e.sets[s].style, mut d.styles[at], different))
+        if has_effect(d.styles[at]) != lifted && holds_placed_boxes(d, n) { dirt |= dom.DIRTY_LAYOUT }
+        // A checkbox only has a size of its own as long as it looks like one, and so does the thumb of a slider.
+        if different.holds(.Appearance) && (e.entries[at].part != 0 || c.look is .Stays && d.nodes[at].role is .Input) { dirt |= dom.DIRTY_LAYOUT }
+        moved = different.and(INHERITED)
+        e.tidy_node(mut d, at)
+    }
+    e.stamp_style(d, n, e.sets[s].extra.under, mut moved, fresh)
+    e.mark(mut d, n, dirt)
+    moved
+}
+
+/// Gives the inherited values of an element a new number when they changed. An element that adds nothing of its own has
+/// the number of its parent.
+fn Engine.stamp_style(mut e: Engine, d: dom.Doc, n: u32, under: Under, mut moved: Set, fresh: bool) {
+    let at = n.to_u64()
+    let p = d.nodes[at].parent
+    if !fresh && moved.is_empty() && under == e.entries[at].under { return }
+    if under != e.entries[at].under { moved = moved.or(UNDER) }
+    e.entries[at].under = under
+    let affected = e.movers[e.entries[at].motion.to_u64()].affected
+    if !fresh || p == dom.NONE || e.sets[e.entries[at].set.to_u64()].declared.or(affected).meets(INHERITED) {
+        e.stamps = e.stamps.wrapping_add(1)
+        e.entries[at].stamp = e.stamps
+    } else { e.entries[at].stamp = e.entries[p.to_u64()].stamp }
+}
+
+/// How far up `inherit` is followed for values that `dom.Style` doesn't hold.
+const MOST_ASKED: u32 = 30
+
+fn Engine.compute_set(mut e: Engine, d: dom.Doc, s: u64, p: u32, c: Context) needs { dom.Text } {
+    let asked = e.sets[s].asks_parent
+    if !asked.is_empty() {
+        e.work.above = Extra {}
+        if p != dom.NONE && e.asked_above < MOST_ASKED {
+            // The parent's rule set is shared, and may be computed for another element by now.
+            let q = e.entries[p.to_u64()].set.to_u64()
+            let above = e.context(d, p)
+            e.asked_above += 1
+            e.compute_set(d, q, d.nodes[p.to_u64()].parent, above)
+            e.asked_above -= 1
+            while asked.pull() is .Some(prop) { copy_extra(prop, e.sets[q].extra, mut e.work.above) }
+        }
+    }
+    if p == dom.NONE { e.sets[s].compute(mut e.work, mut e.sheet, mut e.sources, e.initial, c) }
+    else { e.sets[s].compute(mut e.work, mut e.sheet, mut e.sources, d.styles[p.to_u64()], c) }
+}
+
+/// The properties whose value in rule set `s` isn't the one in `old`.
+fn Engine.differences(e: Engine, old: dom.Style, s: u64) -> Set {
+    let out = Set {}
+    if old.exprs.len() == 0 && old == e.sets[s].style { return out }
+    let all = STYLED
+    while all.pull() is .Some(prop) { if !same(prop, old, e.sets[s].style) { out.add(prop) } }
+    out
+}
+
+/// Copies properties. Returns the dirty bits they need.
+fn write_style(from: dom.Style, mut to: dom.Style, different: Set) -> u32 {
+    let dirt: u32 = 0
+    let some = different
+    while some.pull() is .Some(prop) {
+        dirt |= prop.dirt()
+        copy(prop, from, mut to)
+    }
+    dirt
+}
+
+/// DIRTY_MOVE means that nothing else changed. Layout clears its own bit, so a move that comes with new sizes is painted.
+fn only_needed(dirt: u32) -> u32 { if dirt & dom.DIRTY_MOVE == 0 || dirt == dom.DIRTY_MOVE { dirt } else { dirt & ~dom.DIRTY_MOVE | dom.DIRTY_PAINT } }
+
+/// Transforms and filters make an element the containing block of everything inside.
+fn has_effect(s: dom.Style) -> bool {
+    s.transforms.len() > 0 || s.translate.is_some() || s.rotate.is_some() || s.scale.is_some() || s.perspective.is_some() || s.keeps_3d || s.filters.len() > 0 || s.backdrop_filters.len() > 0 || s.will_change
+}
+
+fn holds_placed_boxes(d: dom.Doc, n: u32) -> bool {
+    let x = d.nodes[n.to_u64()].first
+    while x != dom.NONE {
+        if d.styles[x.to_u64()].position is .Absolute | .Fixed { return true }
+        x = next_in(d, n, x, true)
+    }
+    false
+}
+
+/// After the root got a style: what `rem` means. True when that changed.
+fn Engine.note_root(mut e: Engine, d: dom.Doc, s: u64) -> bool needs { dom.Text } {
+    let font = e.work.metrics_of(e.sets[s].style.text.font)
+    let size = e.sets[s].style.text.size.to_f64()
+    let line = line_of(e.sets[s].style.text, font, e.work.p.env.pixel)
+    if size == e.work.p.env.rem && line == e.work.p.env.root_line && font == e.work.p.env.root_font { return false }
+    e.work.p.env.rem = size
+    e.work.p.env.root_line = line
+    e.work.p.env.root_font = font
+    e.window_round += 1
+    for n in 2..e.entries.len() { if e.entries[n].styled && e.used_by(n) & USED_ROOT_FONT != 0 { e.queue(n.to_u32(), TODO_VALUES) } }
+    true
+}
+
+// Containers
+
+/// Remembers the nearest containers above that know their width and their height.
+fn Engine.note_containers_above(mut e: Engine, d: dom.Doc, n: u32) {
+    let p = d.nodes[n.to_u64()].parent
+    let kind = d.styles[p.to_u64()].container
+    e.entries[n.to_u64()].wide = if kind != 0 { p } else { e.entries[p.to_u64()].wide }
+    e.entries[n.to_u64()].high = if kind == 2 { p } else { e.entries[p.to_u64()].high }
+}
+
+/// The element became a container, or it isn't one any more.
+fn Engine.note_container(mut e: Engine, d: dom.Doc, n: u32, new_below: bool) {
+    if d.styles[n.to_u64()].container != 0 {
+        let known = false
+        for c in e.containers { if c.node == n { known = true } }
+        let (w, h) = content_size(d.boxes[n.to_u64()])
+        if !known { e.containers.push(Container { node: n, w, h }) }
+    }
+    if new_below { return }
+    let x = e.next_styled(d, n, n, true)
+    while x != dom.NONE {
+        if e.entries[x.to_u64()].styled { e.queue(x, TODO_RULES | TODO_VALUES) }
+        x = e.next_styled(d, n, x, e.entries[x.to_u64()].styled)
+    }
+}
+
+// Pseudo-elements
+
+/// Makes, changes and removes the pseudo-elements of an element that was just matched.
+fn Engine.place_pseudos(mut e: Engine, mut d: dom.Doc, n: u32) {
+    let at = n.to_u64()
+    let node = d.nodes[at]
+    // Elements that show something else than their children have none. Checkboxes do.
+    let able = match node.role {
+        .Plain | .Button => !(node.tag is "select" | "video" | "iframe" | "br" | "img" | "canvas" | "textarea")
+        .Input => (node.attr("type") ?? "text") is "checkbox" | "radio"
+        _ => false
+    }
+    let before = std.mem.take(mut e.matched.before)
+    let after = std.mem.take(mut e.matched.after)
+    let first = if able && before.len() > 0 { e.set_for(before, 0, 0, .None) } else { 0 }
+    let last = if able && after.len() > 0 { e.set_for(after, 0, 0, .None) } else { 0 }
+    e.matched.before = move before
+    e.matched.after = move after
+    let shows = shows_placeholder(node)
+    let hint = std.mem.take(mut e.matched.placeholder)
+    let middle = if shows { e.set_for(hint, 0, 0, .None) } else { 0 }
+    e.matched.placeholder = move hint
+    e.entries[at].before = e.place_pseudo(mut d, n, e.entries[at].before, if e.says_something(first) { first } else { 0 }, .Before)
+    e.entries[at].placeholder = e.place_pseudo(mut d, n, e.entries[at].placeholder, middle, .Placeholder)
+    e.entries[at].after = e.place_pseudo(mut d, n, e.entries[at].after, if e.says_something(last) { last } else { 0 }, .After)
+}
+
+/// Whether `content` can be something else than `none`.
+fn Engine.says_something(e: Engine, s: u32) -> bool {
+    let r = e.sets[s.to_u64()]
+    if !r.declared.holds(.Content) { return false }
+    for w in r.dynamic { if w.prop is .Content { return true } }
+    r.extra.generated
+}
+
+/// `old` is the node there is, `s` the rule set it should have or 0 for none. Returns the node there is now.
+fn Engine.place_pseudo(mut e: Engine, mut d: dom.Doc, n: u32, old: u32, s: u32, which: Pseudo) -> u32 {
+    if s == 0 {
+        if old == 0 { return 0 }
+        d.detach(old)
+        d.nodes[n.to_u64()].dirty &= ~dom.DIRTY_TREE
+        e.release(d, old)
+        e.entries[old.to_u64()] = Entry {}
+        d.drop_tree(old)
+        return 0
+    }
+    if old != 0 {
+        if e.entries[old.to_u64()].wanted != s || !e.entries[old.to_u64()].styled {
+            e.entries[old.to_u64()].wanted = s
+            e.queue(old, TODO_RULES)
+        }
+        return old
+    }
+    let tag = match which { .After => "after", .Placeholder => "placeholder", _ => "before" }
+    let made = d.add(dom.Node { kind: .Pseudo, tag })
+    let front = if which is .After { dom.NONE } else { d.nodes[n.to_u64()].first }
+    d.insert(n, made, front)
+    d.nodes[made.to_u64()].dirty &= ~(dom.DIRTY_STYLE | dom.DIRTY_TREE)
+    while e.entries.len() < d.nodes.len() { e.entries.push(Entry {}) }
+    e.release(d, made)
+    e.free_own(made)
+    e.entries[made.to_u64()] = Entry { tag: 1, parent: n, depth: e.entries[n.to_u64()].depth + 1, wanted: s }
+    e.queue(made, TODO_NEW)
+    made
+}

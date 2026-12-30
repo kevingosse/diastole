@@ -1,0 +1,160 @@
+/// Drawings: what one step of the painting order puts into the frame, kept from frame to frame.
+///
+/// Most of a UI stays the same between two frames, or only moves. So everything is built once, relative to a whole
+/// device pixel, and then copied into each frame with the current position added.
+namespace paint
+
+/// A box's decoration is measured in the box's space, so it stays valid whatever the transform does. Text, masks and
+/// everything that contains them is measured in device pixels on screen, because it has to fit the pixel grid.
+pub struct Drawing {
+    pub on_screen: bool = false
+    /// Numbers in `Inst.xform`, `Inst.clip` and `Inst.paint` count from 1 and refer to the lists below. 0 means: no
+    /// further transform, only the clip of the box itself, no gradient.
+    pub insts: Vec<Inst> = []
+    pub xforms: Vec<dom.Affine> = []
+    /// `inverse` starts from the drawing's own coordinates.
+    pub clips: Vec<ClipShape> = [], pub points: Vec<dom.Point> = []
+    pub paints: Vec<GradientPaint> = [], pub stops: Vec<ColorStop> = []
+    /// Instances that are blended in a special way or belong to a layer. Empty when there are none.
+    pub cmds: Vec<Cmd> = [], pub filters: Vec<FilterStep> = []
+    /// Around everything, shadows included.
+    pub seen: Bounds = NOTHING
+    pub made_for: Conditions = Conditions {}
+    /// Unique to this content: a new number each time it's drawn.
+    pub stamp: u64 = 0
+    /// Part of it is only good enough while things move, and should be drawn again when they rest.
+    pub rough: bool = false
+    /// It uses masks that exist only during the frame it was drawn in.
+    pub transient: bool = false
+    /// Its content changes in every frame.
+    pub hot: bool = false
+    /// The number of the frame in which its content last changed, and of the one it was last drawn for.
+    pub changed_at: u64 = 0, pub drawn_at: u64 = 0
+    /// How many instances the commands cover so far.
+    settled: u32 = 0
+}
+
+pub const NOTHING: Bounds = Bounds { x0: 1000000.0, y0: 1000000.0, x1: -1000000.0, y1: -1000000.0 }
+
+/// What a drawing depends on besides the document. When the box moves by whole pixels, nothing here changes.
+@derive(Copy, Eq) pub struct Conditions {
+    /// The position's part after the decimal point, and the size.
+    pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0
+    /// The transform without its shift, and what `Atlas.generation` said. Only for drawings `on_screen`.
+    pub a: f32 = 1.0, pub b: f32 = 0.0, pub c: f32 = 0.0, pub d: f32 = 1.0
+    pub generation: u32 = 0, pub moving: bool = false
+    /// Goes up when the document changed. Never 0 for a finished drawing.
+    pub version: u32 = 0
+}
+
+pub fn Drawing.clear(mut g: Drawing) {
+    g.insts.clear()
+    g.xforms.clear()
+    g.clips.clear()
+    g.points.clear()
+    g.paints.clear()
+    g.stops.clear()
+    g.cmds.clear()
+    g.filters.clear()
+    g.seen = NOTHING
+    g.rough = false
+    g.transient = false
+    g.settled = 0
+}
+
+/// With a gradient, the colour's alpha is the opacity, and the rest of it isn't used.
+@inline fn Drawing.add(mut g: Drawing, i: Inst, seen: Bounds) {
+    g.insts.push(if i.paint == 0 { i } else { Inst { opacity: i.opacity * i.color.lane(3).to_f32(), ..i } })
+    g.seen = g.seen.around(seen)
+}
+
+// ---------------------------------------------------------------- groups inside a drawing
+
+/// Gives the instances that no command covers yet a plain one.
+fn Drawing.settle(mut g: Drawing) {
+    let count = g.insts.len().to_u32() - g.settled
+    if count != 0 { g.cmds.push(Cmd { op: DRAW, first: g.settled, count }) }
+    g.settled = g.insts.len().to_u32()
+}
+/// At the end: a drawing without groups needs no commands at all.
+fn Drawing.settle_all(mut g: Drawing) { if g.cmds.len() != 0 { g.settle() } }
+
+/// What happens to a group as a whole. `clip` counts from 1, like that of an instance.
+@derive(Copy) struct Finish {
+    opacity: f32 = 1.0, blend: u32 = 0, clip: u32 = 0
+    /// Filters from number `first` on, the last ones there are, and how far they spread.
+    first: u64 = 0, count: u32 = 0, reach: f32 = 0.0
+}
+
+/// Until the group ends, its command says which instance is the first one.
+fn Drawing.open_group(mut g: Drawing) -> u64 {
+    g.settle()
+    g.cmds.push(Cmd { op: PUSH, first: g.settled })
+    g.cmds.len() - 1
+}
+
+/// Blends what was drawn since `open_group` as one.
+fn Drawing.close_group(mut g: Drawing, from: u64, opacity: f32, blend: u32) { g.finish_group(from, Finish { opacity, blend }) }
+
+/// A single instance is blended by itself, if nothing else has to happen to it.
+fn Drawing.finish_group(mut g: Drawing, from: u64, f: Finish) {
+    let first = g.cmds[from].first
+    let nested = g.cmds.len() > from + 1
+    g.settle()
+    let count = g.insts.len().to_u32() - first
+    let direct = f.blend == BLEND_NORMAL || f.blend == BLEND_MULTIPLY || f.blend == BLEND_SCREEN || f.blend == BLEND_PLUS_LIGHTER || f.blend == BLEND_DEST_OUT
+    if count == 0 || (count == 1 && !nested && direct && f.count == 0 && f.clip == 0) {
+        g.cmds.truncate(from)
+        if f.count != 0 { g.filters.truncate(f.first) }
+        if count == 1 {
+            g.insts[first.to_u64()].opacity *= f.opacity
+            g.cmds.push(Cmd { op: DRAW, first, count, blend: f.blend })
+        }
+        return
+    }
+    let seen = g.seen_since(first.to_u64())
+    let b = Bounds { x0: (seen.x0 - f.reach).floor(), y0: (seen.y0 - f.reach).floor(), x1: (seen.x1 + f.reach).ceil(), y1: (seen.y1 + f.reach).ceil() }
+    if f.reach > 0.0 { g.seen = g.seen.around(b) }
+    g.cmds[from] = Cmd { op: PUSH, x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0 }
+    g.cmds.push(Cmd { op: POP, blend: f.blend, opacity: f.opacity, clip: f.clip, first: f.first.to_u32(), count: f.count, x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0 })
+}
+
+/// Around all instances from this one on, whatever clips them.
+fn Drawing.seen_since(g: Drawing, first: u64) -> Bounds {
+    let seen = NOTHING
+    for i in first..g.insts.len() {
+        let inst = g.insts[i]
+        seen = seen.around(bounds_with(inst, if inst.xform == 0 { dom.Affine {} } else { g.xforms[(inst.xform - 1).to_u64()] }))
+    }
+    seen
+}
+
+/// Cuts everything drawn since then to clip `by`. The numbers say how many instances and clips there were.
+fn Drawing.cut_since(mut g: Drawing, insts: u64, clips: u64, by: u32) {
+    for i in insts..g.insts.len() { if g.insts[i].clip == 0 { g.insts[i].clip = by } }
+    for i in clips..g.clips.len() { if g.clips[i].parent == 0 { g.clips[i].parent = by } }
+}
+
+/// Like `close_group`, with a shadow around it. `room`: nothing outside of it can be seen.
+fn Drawing.close_shadow(mut g: Drawing, from: u64, step: FilterStep, blend: u32, room: Bounds) {
+    let first = g.cmds[from].first
+    g.settle()
+    let seen = g.seen_since(first.to_u64())
+    let far = step.sigma * 3.0
+    seen = seen.around(Bounds { x0: seen.x0 + step.dx - far, y0: seen.y0 + step.dy - far, x1: seen.x1 + step.dx + far, y1: seen.y1 + step.dy + far })
+    let wide = Bounds { x0: room.x0 - far - step.dx.abs(), y0: room.y0 - far - step.dy.abs(), x1: room.x1 + far + step.dx.abs(), y1: room.y1 + far + step.dy.abs() }
+    let b = seen.common(wide)
+    if first == g.insts.len().to_u32() || b.empty() {
+        // Nothing to see, but the instances stay where they are: later commands count from there.
+        g.cmds.truncate(from)
+        return
+    }
+    let x = b.x0.floor()
+    let y = b.y0.floor()
+    let w = b.x1.ceil() - x
+    let h = b.y1.ceil() - y
+    g.seen = g.seen.around(b)
+    g.cmds[from] = Cmd { op: PUSH, x, y, w, h }
+    g.filters.push(step)
+    g.cmds.push(Cmd { op: POP, blend, first: (g.filters.len() - 1).to_u32(), count: 1, x, y, w, h })
+}

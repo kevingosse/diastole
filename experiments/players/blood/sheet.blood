@@ -1,0 +1,359 @@
+/// The sleeve (a playlist, an album, or the crate of albums) and the index beside it.
+namespace player
+
+fn same(a: Page, b: Page) -> bool { a == b }
+
+/// Rows of the index and the vertical place of each, so the marker can slide between them.
+fn nav_y(s: State, page: Page) -> f32 {
+    match page {
+        .Songs => 0.0
+        .Crate | .Album(_) => 34.0
+        .Liked => 68.0
+        .Playlist(i) => 142.0 + i.to_f32() * 34.0
+    }
+}
+
+fn sidebar(s: State, g: Geo, k: Inks, mut v: ui.View<Msg>) {
+    let fade = v.style(ui.Style { opacity: 1.0 - ui.clamp01(g.d * 2.2) })
+    if g.d > 0.45 { return }
+    v.col("side", ui.Box { w: .Fixed(g.side), h: .Fixed(g.floor), style: fade, pad: ui.Insets { left: 22.0, top: 26.0, right: 14.0, bottom: 18.0 } }) { mut v =>
+        v.row("mark", ui.Box { h: .Fixed(30.0), align: .Center, gap: 9.0 }) { mut v =>
+            // The mark is a tiny record that keeps time with the kick.
+            v.canvas("disc", ui.Size { w: 24.0, h: 24.0 }) { mut c, _ =>
+                let m = ui.canvas.Pt.new(12.0, 12.0)
+                c.arc(m, 7.6, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: 7.4, ink: k.ink })
+                c.arc(m, 3.2 + s.kick * 1.6, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: 1.6, ink: k.paper })
+                let a = s.angle * std.f32.PI / 180.0
+                c.arc(m, 8.6, a, a + 0.9, ui.canvas.StrokeStyle { width: 1.6, ink: k.spot, caps: ui.CAP_ROUND })
+            }
+            let st = tx(mut v, k.ink, 22.0, BOLD)
+            v.text("t", "Deadwax", st)
+        }
+        v.spacer("s0", .Fill, .Fixed(26.0))
+        v.stack("nav", ui.Box { h: .Fixed(142.0 + 34.0 * 4.0) }) { mut v =>
+            // The marker is one ink block; the names under it turn to paper as it passes.
+            let my = v.spring("marker", nav_y(s, s.page), motion.REFLOW)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(-10.0, my, g.side - 26.0, 32.0), fill: k.ink, radius: 3.0 })
+            nav_row(mut v, k, 0, "Songs", "${TRACKS.len()}", nav_y(s, .Songs), my, .Go(.Songs), g.side)
+            nav_row(mut v, k, 1, "Albums", "${s.albums.len()}", nav_y(s, .Crate), my, .Go(.Crate), g.side)
+            nav_row(mut v, k, 2, "Liked", "${s.p.liked.len()}", nav_y(s, .Liked), my, .Go(.Liked), g.side)
+            let hd = tx(mut v, k.mute, 12.0, SEMI)
+            at(mut v, "ph", 0.0, 120.0, 120.0, 18.0) { mut v => v.text("t", "Playlists", hd) }
+            for i in 0..PLAYLISTS.len() {
+                nav_row(mut v, k, 3 + i, PLAYLISTS[i].name, "${PLAYLISTS[i].count}", nav_y(s, .Playlist(i)), my, .Go(.Playlist(i)), g.side)
+            }
+        }
+        v.space()
+        strobe(s, k, g.side - 44.0, mut v)
+    }
+}
+
+fn nav_row(mut v: ui.View<Msg>, k: Inks, i: u64, name: str, count: str, y: f32, marker: f32, msg: Msg, side: f32) {
+    let under = ui.clamp01(1.0 - (marker - y).abs() / 20.0)
+    let c = k.ink.mix_srgb(k.paper, under)
+    let me = v.id_at("n", i)
+    let near = v.spring("near${i}", if v.is_hovered(me) { 1.0 } else { 0.0 }, motion.SNAP)
+    v.stack_at("n", i, ui.Box { w: .Fixed(side - 36.0), h: .Fixed(y + 32.0), pad: ui.Insets { top: y } }) { mut v =>
+        v.row("r", ui.Box { h: .Fixed(32.0), align: .Center, gap: 8.0, pad: ui.Insets { left: near * 5.0 * (1.0 - under), right: 8.0 } }) { mut v =>
+            v.on_click(msg)
+            v.text_box("t", name, .Fill, .Hug, v.style(ui.Style { color: .Some(c), font: ui.Font.sized(15.0, SEMI) }))
+            v.text("n", count, v.style(ui.Style { color: .Some(c.with_alpha(0.62)), font: ui.Font.sized(12.0, REG) }))
+        }
+    }
+}
+
+/// The dots on a platter's rim: they stream past while it turns and coast when it stops.
+fn strobe(s: State, k: Inks, w: f32, mut v: ui.View<Msg>) {
+    v.col("strobe", ui.Box { h: .Hug, gap: 7.0 }) { mut v =>
+        v.canvas("dots", ui.Size { w, h: 14.0 }) { mut c, _ =>
+            let gap: f32 = 9.0
+            let n = (w / gap).to_u64()
+            let off = std.f32.rem_euclid(s.angle / 360.0 * gap * 10.0, gap)
+            for i in 0..n {
+                let x = i.to_f32() * gap + off
+                let edge = ui.clamp01(x / 14.0) * ui.clamp01((w - x) / 14.0)
+                for row in 0..2u64 {
+                    let yy = 3.0 + row.to_f32() * 7.0
+                    let size: f32 = if row == 0 { 3.4 } else { 2.2 }
+                    c.line(ui.canvas.Pt.new(x, yy), ui.canvas.Pt.new(x + 0.05, yy), ui.canvas.StrokeStyle { width: size, ink: k.ink.with_alpha(0.85 * edge), caps: ui.CAP_ROUND })
+                }
+            }
+        }
+        let st = tx(mut v, k.mute, 11.5, REG)
+        v.text("t", if s.p.playing { "Turning" } else if s.spin > 0.04 { "Slowing down" } else { "Stopped" }, st)
+    }
+}
+
+fn sheet(s: State, g: Geo, k: Inks, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(k.paper), shadow_blur: 36.0, shadow_dy: 14.0, shadow_alpha: 0.34, clip_children: true })
+    at(mut v, "sheet", g.sx, g.sy, g.sw, g.sh) { mut v =>
+        // Ring wear: the mark a record leaves on the board it is kept in.
+        v.rect("board", ui.Box { style: st, w: .Fill, h: .Fill })
+        at(mut v, "wear", 0.0, 0.0, g.sw, g.sh) { mut v =>
+            v.canvas("ring", ui.Size { w: g.sw, h: g.sh }) { mut c, _ =>
+                c.set_clip(ui.Rect.new(0.0, 0.0, g.sw, g.sh))
+                let m = ui.canvas.Pt.new(g.sw * 0.5, g.sh - g.sw * 0.40)
+                let rr = g.sw * 0.46
+                for j in 0..7 { c.arc(m, rr - j.to_f32() * 3.1, 0.35 * j.to_f32(), 0.35 * j.to_f32() + 5.4 - 0.4 * j.to_f32(), ui.canvas.StrokeStyle { width: 2.2, ink: k.ink.with_alpha(0.055 - 0.006 * j.to_f32()), tail_feather_px: 240.0 }) }
+                c.arc(m, rr * 0.35, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: 2.0, ink: k.ink.with_alpha(0.035) })
+            }
+        }
+        v.col("card", ui.Box { style: v.style(ui.Style { clip_children: true }), h: .Fill }) { mut v =>
+            match s.page {
+                .Crate => crate_page(s, g, k, mut v)
+                _ => song_page(s, g, k, mut v)
+            }
+        }
+    }
+    // The mouth of the sleeve: a shaded lip along the edge the record comes out of.
+    if g.sy < g.floor {
+        at(mut v, "lip", g.sx + g.sw - 14.0, g.sy, 14.0, std.f32.max(0.0, std.f32.min(g.sh, g.floor - g.sy))) { mut v =>
+            v.rect("l", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: k.ink.with_alpha(0.0), to: k.ink.with_alpha(0.16) }) }) })
+        }
+    }
+}
+
+fn page_head(s: State, page: Page) -> (str, str, str) {
+    match page {
+        .Playlist(i) => ("Playlist", PLAYLISTS[i].name.clone(), PLAYLISTS[i].description.clone())
+        .Liked => ("Library", "Liked", "Every song with a heart on it")
+        .Songs => ("Library", "Songs", "Everything on the shelf")
+        .Crate => ("Library", "Albums", "Pull one out")
+        .Album(i) => ("Album", s.albums[i].name.clone(), "${s.albums[i].artist}, ${s.albums[i].year}")
+    }
+}
+
+fn song_page(s: State, g: Geo, k: Inks, mut v: ui.View<Msg>) {
+    let ids = page_ids(s, s.page)
+    let (kind, name, about) = page_head(s, s.page)
+    let art: f32 = if g.sh < 520.0 { 112.0 } else { 138.0 }
+    let pt = ease_out(s.page_t / 0.45)
+    let total: f32 = 0.0
+    for id in ids { total += TRACKS[(id - 1).to_u64()].secs }
+    v.row("head", ui.Box { h: .Fixed(art + 44.0), gap: 20.0, pad: ui.Insets { left: 24.0, top: 24.0, right: 26.0, bottom: 20.0 } }) { mut v =>
+        front(s, ids, art, pt, mut v)
+        let rise = v.style(ui.Style { opacity: pt })
+        v.col("txt", ui.Box { style: rise, h: .Fill, justify: .SpaceBetween, pad: ui.Insets { left: (1.0 - pt) * 18.0 } }) { mut v =>
+            v.col("up", ui.Box { gap: 1.0 }) { mut v =>
+                let tw = g.sw - art - 78.0
+                let kd = tx(mut v, k.mute, 12.5, SEMI)
+                v.text("k", kind, kd)
+                // The longest names step down a size instead of being cut.
+                let size: f32 = if art < 120.0 { 32.0 } else { 42.0 }
+                while size > 24.0 && v.measure_text(name, ui.Font.sized(size, BOLD)) > tw { size -= 2.0 }
+                line_text(mut v, "n", name, k.ink, size, BOLD, tw)
+                line_text(mut v, "a", about, k.mute, 13.5, REG, tw)
+            }
+            v.row("acts", ui.Box { h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                v.row("play", ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 13.0, right: 16.0 }, style: v.style(ui.Style { bg: .Some(k.ink), hover_bg: .Some(k.ink2), pressed_bg: .Some(k.deep), corners: .Capsule }) }) { mut v =>
+                    v.on_click(.PlayAll)
+                    glyph(mut v, "g", "\u{F5B0}", 11.0, k.spot)
+                    let st = tx(mut v, k.paper, 13.5, SEMI)
+                    v.text("t", "Play all", st)
+                }
+                let st = tx(mut v, k.mute, 12.5, REG)
+                v.text("sum", "${songs(ids.len())}, ${mmss(total)}", st)
+            }
+        }
+    }
+    v.rect("rule", ui.Box { h: .Fixed(1.5), style: v.style(ui.Style { bg: .Some(k.ink) }) })
+    v.scroll("songs", ui.Box { h: .Fill }) { mut v =>
+        for i in 0..ids.len() { song_row(s, g, k, i, ids[i], mut v) }
+        if ids.len() > 0 { notes(s, k, ids, mut v) }
+        if ids.len() == 0 {
+            v.col("none", ui.Box { pad: ui.Insets.all(26.0) }) { mut v =>
+                let st = tx(mut v, k.mute, 14.0, REG)
+                v.text("t", "Nothing here yet. Press the heart on a song to keep it.", st)
+            }
+        }
+    }
+}
+
+/// Small print at the foot of a sleeve: who plays on it and when it was made.
+fn notes(s: State, k: Inks, ids: Vec<u32>, mut v: ui.View<Msg>) {
+    let who: Vec<str> = []
+    let lo: u32 = 9999
+    let hi: u32 = 0
+    for id in ids {
+        let t = TRACKS[(id - 1).to_u64()]
+        lo = std.num.min(lo, t.year)
+        hi = std.num.max(hi, t.year)
+        let seen = false
+        for w in who { if w == t.artist { seen = true } }
+        if !seen { who.push(t.artist.clone()) }
+    }
+    let line: str = "Played by "
+    for i in 0..who.len() {
+        if i > 0 { line.push(if i + 1 == who.len() { " and " } else { ", " }) }
+        line.push(who[i])
+    }
+    line.push(if lo == hi { ". Made in ${lo}." } else { ". Made between ${lo} and ${hi}." })
+    let come = ease_out((s.page_t - 0.4) / 0.5)
+    v.col("notes", ui.Box { pad: ui.Insets { left: 24.0, top: 18.0, right: 40.0, bottom: 26.0 }, style: v.style(ui.Style { opacity: come }) }) { mut v =>
+        let st = tx(mut v, k.mute, 12.0, REG)
+        v.text("t", line, st)
+    }
+}
+
+/// The front of the sleeve: one cover for an album, four for a list.
+fn front(s: State, ids: Vec<u32>, art: f32, pt: f32, mut v: ui.View<Msg>) {
+    let edge = v.style(ui.Style { shadow_blur: 14.0, shadow_dy: 5.0, shadow_alpha: 0.30, bg: .Some(ui.Color.from_rgb(0x111111u32, 1.0)), opacity: pt })
+    v.stack("front", ui.Box { w: .Fixed(art), h: .Fixed(art), style: edge }) { mut v =>
+        let one = ids.len() < 4 || s.page is .Album(_)
+        if ids.len() > 0 && one { v.image("c", ui.Size { w: art, h: art }, s.covers[(ids[0] - 1).to_u64()]) }
+        if !one {
+            let half = art * 0.5
+            for j in 0..4u64 {
+                let x = (j % 2).to_f32() * half
+                let y = (j / 2).to_f32() * half
+                at(mut v, "c${j}", x, y, half, half) { mut v => v.image("i", ui.Size { w: half, h: half }, s.covers[(ids[j] - 1).to_u64()]) }
+            }
+        }
+    }
+}
+
+fn song_row(s: State, g: Geo, k: Inks, i: u64, id: u32, mut v: ui.View<Msg>) {
+    let t = TRACKS[(id - 1).to_u64()]
+    let here = id == s.p.current
+    // Rows arrive one after another when the sleeve changes.
+    let come = ease_out((s.page_t - 0.05 - 0.028 * std.f32.min(i.to_f32(), 14.0)) / 0.36)
+    let me = v.id_at("row", i)
+    let over = v.hover_within(me)
+    let wide = g.sw > 500.0
+    let hh: f32 = 47.0
+    let st = v.style(ui.Style { opacity: come, bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(k.ink.with_alpha(0.06)) })
+    v.stack_at("row", i, ui.Box { h: .Fixed(hh), style: st }) { mut v =>
+        v.on_click(if here { .Toggle } else { .PlayIx(i) })
+        let near = v.spring("near", if over { 1.0 } else { 0.0 }, motion.SNAP)
+        let on_k = v.spring("on", if here { 1.0 } else { 0.0 }, motion.REFLOW)
+        // The row of the playing song is printed in the spot colour as far as the song has got.
+        if on_k > 0.001 {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, g.sw, hh), fill: k.spot.with_alpha(0.26 * on_k), radius: 0.0 })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, g.sw * s.needle * on_k, hh), fill: k.spot.with_alpha(on_k), radius: 0.0 })
+        }
+        if near > 0.001 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, hh * 0.5 - hh * 0.5 * near, 4.0, hh * near), fill: k.ink, radius: 0.0 }) }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(24.0, hh - 1.0, g.sw - 50.0, 1.0), fill: k.line, radius: 0.0 })
+        v.row("r", ui.Box { h: .Fill, align: .Center, gap: 12.0, pad: ui.Insets { left: 24.0 + near * 5.0 + (1.0 - come) * 26.0, right: 24.0 } }) { mut v =>
+            v.row("no", ui.Box { w: .Fixed(22.0), h: .Fill, align: .Center, justify: .Start }) { mut v =>
+                if here {
+                    small_bars(s, k.ink, mut v)
+                } else if over {
+                    glyph(mut v, "g", "\u{F5B0}", 11.0, k.ink)
+                } else {
+                    let st = tx(mut v, k.mute, 13.0, REG)
+                    v.text("n", "${i + 1}", st)
+                }
+            }
+            v.image("c", ui.Size { w: 32.0, h: 32.0 }, s.covers[(id - 1).to_u64()])
+            let tw: f32 = if wide { g.sw * 0.365 } else { g.sw - 48.0 - 178.0 }
+            v.col("tt", ui.Box { w: .Fixed(tw), gap: 0.0 }) { mut v =>
+                line_text(mut v, "t", t.title, k.ink, 15.0, SEMI, tw)
+                line_text(mut v, "a", t.artist, k.mute, 12.0, REG, tw)
+            }
+            if wide {
+                let aw = g.sw - tw - 238.0
+                v.row("al", ui.Box { w: .Fixed(aw) }) { mut v => line_text(mut v, "x", t.album, k.mute, 12.5, REG, aw) }
+            }
+            v.space()
+            let kept = s.p.is_liked(id)
+            v.stack("keep", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0) }) { mut v =>
+                if over || kept { heart(mut v, k, id, kept, 14.0, k.ink) }
+            }
+            v.row("end", ui.Box { w: .Fixed(34.0), h: .Fill, align: .Center, justify: .End }) { mut v =>
+                if over && !here {
+                    v.stack("add", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(k.ink.with_alpha(0.10)), hover_bg: .Some(k.ink), pressed_bg: .Some(k.deep) }) }) { mut v =>
+                        v.on_click(.Enqueue(id))
+                        v.describe_label("Add to queue")
+                        v.row("c", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            v.text("g", "\u{E710}", v.style(ui.Style { color: .Some(k.ink), hover_color: .Some(k.paper), inherit_hover: true, font: ui.Font.sized(11.0, GLYPH) }))
+                        }
+                    }
+                } else {
+                    let st = tx(mut v, k.mute, 13.0, REG)
+                    v.text("d", mmss(t.secs), st)
+                }
+            }
+        }
+    }
+}
+
+/// Four bars of the real spectrum, for the row that is playing.
+fn small_bars(s: State, c: ui.Color, mut v: ui.View<Msg>) {
+    v.canvas("eq", ui.Size { w: 18.0, h: 18.0 }) { mut x, _ =>
+        for b in 0..4u64 {
+            let m = std.f32.max(s.p.spectrum[b * 5 + 1], s.p.spectrum[b * 5 + 3])
+            let bh = 2.0 + m * 14.0
+            let bx = 2.0 + b.to_f32() * 4.6
+            x.line(ui.canvas.Pt.new(bx, 16.0), ui.canvas.Pt.new(bx, 16.0 - bh), ui.canvas.StrokeStyle { width: 2.8, ink: c })
+        }
+    }
+}
+
+fn heart(mut v: ui.View<Msg>, k: Inks, id: u32, kept: bool, pt: f32, c: ui.Color) {
+    let pop = v.spring("pop", if kept { 1.0 } else { 0.0 }, motion.Token { enter: motion.Spring { duration: 0.42, bounce: 0.55 }, exit: motion.Spring { duration: 0.2, bounce: 0.0 } })
+    let st = v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.clear()), hover_bg: .Some(c.with_alpha(0.10)), pressed_bg: .Some(c.with_alpha(0.2)), scale: 0.86 + 0.14 * pop })
+    v.stack("heart", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), style: st }) { mut v =>
+        v.on_click(.Like(id))
+        v.describe_label(if kept { "Unlike" } else { "Like" })
+        v.row("c", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.text("g", if kept { "\u{EB52}" } else { "\u{EB51}" }, v.style(ui.Style { color: .Some(c.with_alpha(if kept { 1.0 } else { 0.6 })), font: ui.Font.sized(pt, GLYPH) }))
+        }
+    }
+}
+
+/// Albums as sleeves in a crate. Point at one and its record slides out to be taken.
+fn crate_page(s: State, g: Geo, k: Inks, mut v: ui.View<Msg>) {
+    let cols: u64 = if g.sw > 480.0 { 3 } else { 2 }
+    let gap: f32 = 26.0
+    let tile = (g.sw - 48.0 - 14.0 - gap * (cols - 1).to_f32()) / cols.to_f32()
+    let pt = ease_out(s.page_t / 0.4)
+    v.col("hd", ui.Box { h: .Fixed(98.0), pad: ui.Insets { left: 24.0, top: 20.0, right: 24.0 }, style: v.style(ui.Style { opacity: pt }) }) { mut v =>
+        let big = tx(mut v, k.ink, 42.0, BOLD)
+        v.text("n", "Albums", big)
+        let sub = tx(mut v, k.mute, 13.5, REG)
+        v.text("a", "${s.albums.len()} records, ${TRACKS.len()} songs", sub)
+    }
+    v.rect("rule", ui.Box { h: .Fixed(1.5), style: v.style(ui.Style { bg: .Some(k.ink) }) })
+    v.scroll("crate", ui.Box { h: .Fill }) { mut v =>
+        let rows = (s.albums.len() + cols - 1) / cols
+        v.spacer("top", .Fill, .Fixed(20.0))
+        for r in 0..rows {
+            v.row_at("r", r, ui.Box { h: .Fixed(tile + 58.0), gap, pad: ui.Insets { left: 24.0, right: 24.0 } }) { mut v =>
+                for c in 0..cols {
+                    let i = r * cols + c
+                    if i < s.albums.len() { album_tile(s, k, i, tile, mut v) }
+                }
+            }
+        }
+    }
+}
+
+fn album_tile(s: State, k: Inks, i: u64, tile: f32, mut v: ui.View<Msg>) {
+    let a = s.albums[i]
+    let first = a.ids[0]
+    let come = ease_out((s.page_t - 0.04 * i.to_f32()) / 0.42)
+    let me = v.id_at("al", i)
+    let out = v.spring("out${i}", if v.hover_within(me) { 1.0 } else { 0.0 }, motion.Token { enter: motion.Spring { duration: 0.42, bounce: 0.2 }, exit: motion.Spring { duration: 0.3, bounce: 0.0 } })
+    v.stack_at("al", i, ui.Box { w: .Fixed(tile), h: .Fill, style: v.style(ui.Style { opacity: come }) }) { mut v =>
+        v.on_click(.Go(.Album(i)))
+        let lift = (1.0 - come) * 24.0 + 6.0 - out * 5.0
+        let d = tile * 0.92
+        if out > 0.004 {
+            at(mut v, "wax", tile - d + out * tile * 0.17, lift + tile * 0.04, d, d) { mut v => v.image("w", ui.Size { w: d, h: d }, s.vinyl) }
+        }
+        at(mut v, "cv", 0.0, lift, tile, tile) { mut v =>
+            v.rect("sh", ui.Box { w: .Fixed(tile), h: .Fixed(tile), style: v.style(ui.Style { bg: .Some(k.ink), shadow_blur: 8.0 + 12.0 * out, shadow_dy: 3.0 + 6.0 * out, shadow_alpha: 0.28 }) })
+            v.image("c", ui.Size { w: tile, h: tile }, s.covers[(first - 1).to_u64()])
+        }
+        at(mut v, "tx", 0.0, tile + 12.0 + (1.0 - come) * 24.0, tile, 36.0) { mut v =>
+            v.col("c", ui.Box {}) { mut v =>
+                v.row("nm", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    let playing = a.ids.contains(s.p.current)
+                    if playing { small_bars(s, k.ink, mut v) }
+                    line_text(mut v, "n", a.name, k.ink, 14.0, SEMI, if playing { tile - 24.0 } else { tile })
+                }
+                line_text(mut v, "a", a.artist, k.mute, 12.0, REG, tile)
+            }
+        }
+    }
+}
