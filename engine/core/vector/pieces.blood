@@ -1,0 +1,316 @@
+/// Strokes as straight pieces. A graphics card draws each of them on its own and keeps the larger coverage where they
+/// overlap. So a wide line that crosses itself everywhere is no more work than any other.
+///
+/// At a joint, both pieces know how much the way turns there. Each covers its side of the line in the middle between
+/// them and a little more, so that no seam can be seen.
+namespace vector
+
+/// `dia_piece` in engine/include/dia_gpu.h, field for field.
+@derive(Copy, Eq, Show) @repr(C) pub struct Piece {
+    /// Where it starts, in pixels from the corner of the mask, and its direction as a unit vector.
+    pub x: f32 = 0.0, pub y: f32 = 0.0, pub ux: f32 = 1.0, pub uy: f32 = 0.0
+    pub length: f32 = 0.0, pub half: f32 = 0.0
+    /// tan(angle / 2) of the way's turn at the start and at the end. Positive if the outer side of the turn is the one
+    /// that (-uy, ux) points to. At `END_BUTT` it says how slanted the end is: tan(angle).
+    pub turn_in: f32 = 0.0, pub turn_out: f32 = 0.0
+    /// What is at the start, and 256 times what is at the end.
+    pub ends: u32 = 0
+    /// For the other side: the slot it is drawn into.
+    pub pad0: u32 = 0, pub pad1: u32 = 0, pub pad2: u32 = 0
+}
+
+// dia_end: what is at the end of a piece.
+/// The way goes on, in nearly the same direction.
+pub const END_SMOOTH: u32 = 0
+pub const END_MITER: u32 = 1
+pub const END_BEVEL: u32 = 2
+pub const END_ROUND: u32 = 3
+/// The way ends here.
+pub const END_BUTT: u32 = 4
+pub const END_CAP: u32 = 5
+
+/// Strokes with more pieces or pixels than this are left to the graphics card. Smaller ones are drawn exactly.
+priv const MANY_PIECES: u64 = 48
+priv const MANY_PIXELS: u64 = 65536
+
+/// How far a curve may bulge out over a piece, in pixels.
+priv const COARSE: f32 = 0.1
+/// Up to this tan(angle / 2), the outer side of a curve may have a corner instead of being round.
+priv const GENTLE_TURN: f64 = 0.15
+/// When the last step of a curve has another direction than its end, by more than this tan(angle / 2), sharp corners notice.
+priv const EXACT_TURN: f64 = 0.004
+
+/// Cuts ways into pieces, in pixels.
+priv struct Splitter {
+    /// If not, the pen makes outlines.
+    priv on: bool = false
+    priv pieces: Vec<Piece> = []
+    /// From the path's units to pixels.
+    priv a: f64 = 1.0, priv b: f64 = 0.0, priv c: f64 = 0.0, priv d: f64 = 1.0, priv e: f64 = 0.0, priv f: f64 = 0.0
+    priv size: f64 = 1.0, priv half: f64 = 0.5
+    /// Nothing outside of this can be seen.
+    priv area: Area = Area { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+}
+
+/// Circles stay circles.
+pub fn is_even(m: dom.Affine) -> bool {
+    let area = (m.a * m.d - m.b * m.c).abs()
+    (m.a * m.a + m.b * m.b - m.c * m.c - m.d * m.d).abs() <= 0.0001 * area && (m.a * m.c + m.b * m.d).abs() <= 0.0001 * area
+}
+
+/// Like `stroke`, but `out.pieces` takes the place of `out.coverage`. Returns false, and leaves both empty, if the exact
+/// way is better: for small and simple strokes, and under transforms that distort them.
+pub fn stroke_in_pieces(p: Path, s: Stroke, m: dom.Affine, within: Clip, mut out: Mask) -> bool {
+    out.pieces.clear()
+    out.coverage.clear()
+    out.w = 0
+    out.h = 0
+    let half = s.width * 0.5 * largest_scale(m)
+    if !(is_even(m) && half < 4096.0) { return false }
+    let .Some(area) = visible_area(s, m, within) else { return false }
+    split(p, s, m, within, area, mut out)
+    place_pieces(within, mut out)
+    if out.pieces.len() > MANY_PIECES || out.w.to_u64() * out.h.to_u64() > MANY_PIXELS { return true }
+    out.pieces.clear()
+    false
+}
+
+/// Makes the pieces, in pixels from the corner of `within`.
+priv fn split(p: Path, s: Stroke, m: dom.Affine, within: Clip, area: Area, mut out: Mask) {
+    let work = std.mem.replace(mut out.stroke, StrokeWork {})
+    let outline = std.mem.replace(mut out.outline, Path {})
+    out.pieces.clear()
+    std.mem.swap(mut work.pen.split.pieces, mut out.pieces)
+    let axis = most(hypot(m.a, m.b), hypot(m.c, m.d))
+    let size = largest_scale(m)
+    let half = s.width.to_f64() * 0.5 * size.to_f64()
+    // As far as miters and square caps can reach, and the soft edge around them.
+    let reach = half * (if s.join is .Miter { s.miter_limit.to_f64().clamp(1.5, 1000.0) } else { 1.5 }) + 2.0
+    work.pen.split.on = true
+    work.pen.split.a = m.a.to_f64()
+    work.pen.split.b = m.b.to_f64()
+    work.pen.split.c = m.c.to_f64()
+    work.pen.split.d = m.d.to_f64()
+    work.pen.split.e = m.e.to_f64() - within.x0.to_f64()
+    work.pen.split.f = m.f.to_f64() - within.y0.to_f64()
+    work.pen.split.size = size.to_f64()
+    work.pen.split.half = half
+    work.pen.split.area = Area { x0: -reach, y0: -reach, x1: (within.x1.to_i64() - within.x0.to_i64()).to_f64() + reach, y1: (within.y1.to_i64() - within.y0.to_i64()).to_f64() + reach }
+    stroke_with(mut work, p, s, Precision { scale: size, chord: CHORD / axis, visible: .Some(area), bulge: COARSE }, mut outline)
+    work.pen.split.on = false
+    std.mem.swap(mut work.pen.split.pieces, mut out.pieces)
+    out.outline = outline
+    out.stroke = work
+}
+
+/// Drops the pieces that can't be seen and gives the mask the size of the others.
+priv fn place_pieces(within: Clip, mut out: Mask) {
+    let wide = std.num.min(within.x1.to_i64() - within.x0.to_i64(), MAX_SIDE).to_f32()
+    let high = std.num.min(within.y1.to_i64() - within.y0.to_i64(), MAX_SIDE).to_f32()
+    let all = Bounds {}
+    let kept: u64 = 0
+    for k in 0..out.pieces.len() {
+        let p = out.pieces[k]
+        let b = p.bounds()
+        // Written so that NaN is dropped as well.
+        if !(p.half > 0.0 && b.x1 > 0.0 && b.y1 > 0.0 && b.x0 < wide && b.y0 < high) { continue }
+        all = Bounds { x0: least(all.x0, b.x0), y0: least(all.y0, b.y0), x1: most(all.x1, b.x1), y1: most(all.y1, b.y1) }
+        out.pieces[kept] = p
+        kept += 1
+    }
+    out.pieces.truncate(kept)
+    if kept == 0 { return }
+    let left = most(all.x0, 0.0).floor()
+    let top = most(all.y0, 0.0).floor()
+    out.w = (least(all.x1, wide).ceil() - left).to_u32()
+    out.h = (least(all.y1, high).ceil() - top).to_u32()
+    out.x = within.x0 + left.to_i32()
+    out.y = within.y0 + top.to_i32()
+    for k in 0..kept {
+        out.pieces[k].x -= left
+        out.pieces[k].y -= top
+    }
+}
+
+/// Around everything that it covers.
+priv fn Piece.bounds(p: Piece) -> Bounds {
+    let x = p.x + p.ux * p.length
+    let y = p.y + p.uy * p.length
+    let b = Bounds { x0: least(p.x, x) - p.half, y0: least(p.y, y) - p.half, x1: most(p.x, x) + p.half, y1: most(p.y, y) + p.half }
+    if p.ends & 0xff == END_MITER { include_tip(mut b, p.x, p.y, -p.ux, -p.uy, -p.turn_in, p.half) }
+    if p.ends >> 8 == END_MITER { include_tip(mut b, x, y, p.ux, p.uy, p.turn_out, p.half) }
+    b
+}
+/// The tip of a miter at (`x`, `y`), where a line arrives in the direction (`ux`, `uy`).
+priv fn include_tip(mut b: Bounds, x: f32, y: f32, ux: f32, uy: f32, turn: f32, half: f32) {
+    let side = if turn < 0.0 { -half } else { half }
+    include(mut b, x - uy * side + ux * turn.abs() * half, y + ux * side + uy * turn.abs() * half)
+}
+
+// ---------------------------------------------------------------- one way
+
+@inline priv fn Splitter.at(s: Splitter, x: f64, y: f64) -> (f64, f64) { (s.a * x + s.c * y + s.e, s.b * x + s.d * y + s.f) }
+@inline priv fn Splitter.direction(s: Splitter, x: f64, y: f64) -> (f64, f64) { ((s.a * x + s.c * y) / s.size, (s.b * x + s.d * y) / s.size) }
+
+/// Cuts a way into pieces, one for each of its steps.
+priv fn split_way(mut pen: Pen, way: Skeleton) {
+    let n = way.nodes.len()
+    let steps = if way.closed { n } else { n - 1 }
+    let first = pen.split.pieces.len()
+    let from = pen.split.at(way.nodes[0].x, way.nodes[0].y)
+    for k in 1..=steps {
+        let node = way.nodes[if k == n { 0u64 } else { k }]
+        if node.turn is .Smooth && k < steps { move_out(mut node, way.nodes[k - 1], way.nodes[if k + 1 == n { 0u64 } else { k + 1 }], way_between(way, k - 1, k) + way_between(way, k, if k + 1 == n { 0 } else { k + 1 })) }
+        let to = pen.split.at(node.x, node.y)
+        pen.split.add(from, to, way.nodes[k - 1], node)
+        from = to
+    }
+    for k in 1..steps { connect(mut pen, first + k - 1, way.nodes[k], first + k) }
+    let last = first + steps - 1
+    if way.closed {
+        connect(mut pen, last, way.nodes[0], first)
+        return
+    }
+    if pen.cap is .Round {
+        pen.split.pieces[first].ends |= END_CAP
+        pen.split.pieces[last].ends |= END_CAP << 8
+        return
+    }
+    let a = way.nodes[0]
+    let b = way.nodes[n - 1]
+    let p = pen.split.pieces[first]
+    let q = pen.split.pieces[last]
+    let (sx, sy) = pen.split.direction(a.out_x, a.out_y)
+    let (ex, ey) = pen.split.direction(b.in_x, b.in_y)
+    pen.split.pieces[first].turn_in = slant(sx, sy, p.ux.to_f64(), p.uy.to_f64()).to_f32()
+    pen.split.pieces[last].turn_out = slant(q.ux.to_f64(), q.uy.to_f64(), ex, ey).to_f32()
+    if pen.cap is .Butt {
+        pen.split.pieces[first].ends |= END_BUTT
+        pen.split.pieces[last].ends |= END_BUTT << 8
+        return
+    }
+    // Square caps go on in the direction of the way's end.
+    let half = pen.split.half
+    let (ax, ay) = pen.split.at(a.x, a.y)
+    let (bx, by) = pen.split.at(b.x, b.y)
+    let cap = Piece { length: half.to_f32() }
+    pen.split.pieces.push(Piece { x: (ax - sx * half).to_f32(), y: (ay - sy * half).to_f32(), ux: sx.to_f32(), uy: sy.to_f32(), half: p.half, turn_out: pen.split.pieces[first].turn_in, ends: END_BUTT, ..cap })
+    pen.split.pieces.push(Piece { x: bx.to_f32(), y: by.to_f32(), ux: ex.to_f32(), uy: ey.to_f32(), half: q.half, turn_in: pen.split.pieces[last].turn_out, ends: END_BUTT << 8, ..cap })
+}
+
+/// The tangent of the angle between a piece and the way's end, which isn't the same on curves. Its sign is that of `half_turn`.
+priv fn slant(ux: f64, uy: f64, vx: f64, vy: f64) -> f64 {
+    let along = ux * vx + uy * vy
+    if along > 0.2 { (uy * vx - ux * vy) / along } else { 0.0 }
+}
+
+/// Lines between points on a curve all lie on its inner side. Moving the points out by 1/12 of radius * turn^2 makes up for
+/// it, like in `Pen.pass`. `length` is that of both steps.
+@inline priv fn move_out(mut b: Node, a: Node, c: Node, length: f64) {
+    let turn = 0.5 * (a.out_x * b.in_y - a.out_y * b.in_x + b.out_x * c.in_y - b.out_y * c.in_x)
+    let far = turn * length / 24.0
+    b.x += b.in_y * far
+    b.y -= b.in_x * far
+}
+
+/// The step from node `a` to node `b`.
+priv fn Splitter.add(mut s: Splitter, from: (f64, f64), to: (f64, f64), a: Node, b: Node) {
+    let (x0, y0) = from
+    let (x1, y1) = to
+    let length = hypot64(x1 - x0, y1 - y0)
+    let ux = (x1 - x0) / length
+    let uy = (y1 - y0) / length
+    // The direction of a tiny step, like the last one of a dash, is only noise. The curve knows better.
+    if !(length > 0.25) {
+        let (x, y) = s.direction(a.out_x + b.in_x, a.out_y + b.in_y)
+        let far = hypot64(x, y)
+        if far > 0.1 {
+            ux = x / far
+            uy = y / far
+        } else if !(length > 0.0) { return s.pieces.push(Piece {}) }
+    }
+    let v = s.area
+    let piece = Piece { x: x0.to_f32(), y: y0.to_f32(), ux: ux.to_f32(), uy: uy.to_f32(), length: length.to_f32(), half: s.half.to_f32() }
+    if !(x0.min(x1) >= v.x0 && y0.min(y1) >= v.y0 && x0.max(x1) <= v.x1 && y0.max(y1) <= v.y1) {
+        // Only the part that could be seen, so that the numbers stay small.
+        let (t0, t1) = inside(x0, x1, v.x0, v.x1, 0.0, 1.0)
+        let (t0, t1) = inside(y0, y1, v.y0, v.y1, t0, t1)
+        if t0 <= t1 {
+            piece.x = (x0 + (x1 - x0) * t0).to_f32()
+            piece.y = (y0 + (y1 - y0) * t0).to_f32()
+            piece.length = (length * (t1 - t0)).to_f32()
+        } else {
+            piece.half = 0.0
+        }
+    }
+    s.pieces.push(piece)
+}
+
+/// tan(angle / 2) between two directions. See `Piece.turn_in` for the sign.
+priv fn half_turn(ux: f64, uy: f64, vx: f64, vy: f64) -> f64 {
+    let cos = ux * vx + uy * vy
+    let sin = uy * vx - ux * vy
+    // Two ways to say the same, of which one is exact.
+    if cos >= 0.0 { sin / (1.0 + cos) } else if sin.abs() < 0.00002 { 100000.0 } else { (1.0 - cos) / sin }
+}
+
+/// Tells two pieces, one after the other, what their joint at `node` is like.
+priv fn connect(mut pen: Pen, before: u64, node: Node, after: u64) {
+    let p = pen.split.pieces[before]
+    let q = pen.split.pieces[after]
+    let (ux, uy) = (p.ux.to_f64(), p.uy.to_f64())
+    let (vx, vy) = (q.ux.to_f64(), q.uy.to_f64())
+    let turn = half_turn(ux, uy, vx, vy)
+    let end = match node.turn {
+        .Smooth => if turn.abs() <= GENTLE_TURN { END_SMOOTH } else { END_ROUND }
+        .Tip => END_ROUND
+        .Corner => corner(pen, node)
+    }
+    if end == END_MITER || end == END_BEVEL {
+        let (ix, iy) = pen.split.direction(node.in_x, node.in_y)
+        let (ox, oy) = pen.split.direction(node.out_x, node.out_y)
+        let arriving = half_turn(ux, uy, ix, iy)
+        let leaving = half_turn(ox, oy, vx, vy)
+        if arriving.abs() > EXACT_TURN || leaving.abs() > EXACT_TURN {
+            // Two pieces without length have the exact directions.
+            let (x, y) = pen.split.at(node.x, node.y)
+            let corner = half_turn(ix, iy, ox, oy).to_f32()
+            let at = Piece { x: x.to_f32(), y: y.to_f32(), half: if p.half == 0.0 || q.half == 0.0 { 0.0 } else { p.half } }
+            pen.split.pieces.push(Piece { ux: ix.to_f32(), uy: iy.to_f32(), turn_in: arriving.to_f32(), turn_out: corner, ends: END_SMOOTH | end << 8, ..at })
+            pen.split.pieces.push(Piece { ux: ox.to_f32(), uy: oy.to_f32(), turn_in: corner, turn_out: leaving.to_f32(), ends: end | END_SMOOTH << 8, ..at })
+            pen.split.pieces[before].turn_out = arriving.to_f32()
+            pen.split.pieces[after].turn_in = leaving.to_f32()
+            return
+        }
+    }
+    pen.split.pieces[before].turn_out = turn.to_f32()
+    pen.split.pieces[before].ends |= end << 8
+    pen.split.pieces[after].turn_in = turn.to_f32()
+    pen.split.pieces[after].ends |= end
+}
+
+/// The kind of joint between two segments.
+priv fn corner(pen: Pen, b: Node) -> u32 {
+    let cos = b.in_x * b.out_x + b.in_y * b.out_y
+    let sin = b.in_x * b.out_y - b.in_y * b.out_x
+    if cos > 0.0 && sin.abs() <= pen.gentle { return END_SMOOTH }
+    if pen.join is .Round { END_ROUND } else if pen.join is .Miter && cos > -0.999999 && cos >= pen.miter_cos { END_MITER } else { END_BEVEL }
+}
+
+/// A point without direction.
+priv fn split_dot(mut pen: Pen, x: f64, y: f64) {
+    let half = pen.split.half.to_f32()
+    let (ux, uy) = pen.split.direction(1.0, 0.0)
+    let dot = Piece { ux: ux.to_f32(), uy: uy.to_f32(), half }
+    match pen.cap {
+        .Butt => {}
+        .Square => {
+            let (px, py) = pen.split.at(x - pen.half, y)
+            pen.split.pieces.push(Piece { x: px.to_f32(), y: py.to_f32(), length: 2.0 * half, ends: END_BUTT | END_BUTT << 8, ..dot })
+        }
+        .Round => {
+            let (px, py) = pen.split.at(x, y)
+            pen.split.pieces.push(Piece { x: px.to_f32(), y: py.to_f32(), ends: END_CAP | END_CAP << 8, ..dot })
+        }
+    }
+}

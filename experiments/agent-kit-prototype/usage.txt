@@ -1,0 +1,11 @@
+node kit.mjs check   App.svelte                     compile + strict checks, no rendering
+node kit.mjs shot    App.svelte [options]           render to PNG (runs check first)
+    --out shot.png        output file
+    --size 1200x800       window size
+    --do "click .play; hover .card; type .search blue; key Escape; drag .seek 0.7; scroll .list 400; wait 300"
+                          actions run in order after the UI has settled (selectors with spaces: quote them, click ".list .row")
+    --at 0,80,160,240     capture times in ms after the last action; several times give one film strip
+    --settle 900          ms before the first action (use --settle 0 --at 0,100,200,400 to see the opening animation)
+    --clip ".sidebar"     capture only this element
+node kit.mjs explain App.svelte ".selector" [--do "..."]
+                          why this element has its size, position, visibility, and which rule won for each property

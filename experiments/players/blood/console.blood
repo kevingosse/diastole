@@ -1,0 +1,233 @@
+/// The black bar: a ruler of the song you can scrub, the transport, and the volume wedge.
+namespace player
+
+const RULER_H: f32 = 50.0
+
+fn console(s: State, g: Geo, k: Inks, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(k.ink) })
+    at(mut v, "console", 0.0, g.floor, g.w, CONSOLE_H) { mut v =>
+        v.col("c", ui.Box { style: bar, h: .Fill }) { mut v =>
+            ruler(s, g, k, mut v)
+            v.row("row", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 24.0, right: 24.0, bottom: 8.0 } }) { mut v =>
+                let side = (g.w - 48.0 - 290.0) * 0.5
+                now_block(s, k, side, mut v)
+                transport(s, k, mut v)
+                v.row("rt", ui.Box { w: .Fixed(side), h: .Fill, align: .Center, justify: .End, gap: 14.0 }) { mut v =>
+                    volume(s, k, mut v)
+                    deck_btn(s, k, mut v)
+                }
+            }
+        }
+    }
+}
+
+/// One tick for every two seconds, taller on the half minute. Ticks near the needle move with
+/// the music; ticks near the pointer rise to meet it.
+fn ruler(s: State, g: Geo, k: Inks, mut v: ui.View<Msg>) {
+    let t = s.p.track()
+    let pad: f32 = 24.0
+    let w = g.w - pad * 2.0
+    let base: f32 = 44.0
+    let secs = t.secs
+    let head = s.needle * w
+    let mouse = s.ruler_x * w
+    v.stack("ruler", ui.Box { h: .Fixed(RULER_H), pad: ui.Insets { left: pad, right: pad } }) { mut v =>
+        let n = (secs / 2.0).to_u64()
+        v.canvas("ticks", ui.Size { w, h: RULER_H }) { mut c, _ =>
+            let gap = w / (secs / 2.0)
+            for i in 0..(n + 1) {
+                let x = i.to_f32() * gap
+                let minute = i % 30 == 0
+                let half = i % 15 == 0
+                let len: f32 = if minute { 13.0 } else if half { 10.0 } else { 6.0 }
+                // Live sound, falling away on both sides of the needle.
+                let away = (x - head).abs() / gap
+                let bi = away.to_u64()
+                if bi < 34 { len += s.p.spectrum[bi] * 19.0 * (1.0 - away / 34.0) }
+                let q = (x - mouse) / 34.0
+                let rise = std.f32.exp(-q * q) * s.ruler_hot
+                len = std.f32.min(len + rise * 13.0, 25.0)
+                let past = x <= head
+                let ink = if past { k.spot.mix_srgb(k.paper, rise * 0.5) } else { k.paper.with_alpha(0.30 + 0.55 * rise + (if minute { 0.25 } else { 0.0 })) }
+                c.line(ui.canvas.Pt.new(x, base), ui.canvas.Pt.new(x, base - len), ui.canvas.StrokeStyle { width: 2.0, ink })
+            }
+            // The needle.
+            let hot = 1.0 + 0.35 * s.ruler_hot
+            c.line(ui.canvas.Pt.new(head, base + 1.0), ui.canvas.Pt.new(head, 5.0), ui.canvas.StrokeStyle { width: 2.6, ink: k.paper })
+            c.line(ui.canvas.Pt.new(head, base + 1.0), ui.canvas.Pt.new(head + 0.05, base + 1.0), ui.canvas.StrokeStyle { width: 9.0 * hot, ink: k.paper, caps: ui.CAP_ROUND })
+        }
+        v.on_input { move ev =>
+            let f = ui.clamp01(ev.x / w)
+            match ev.kind {
+                .Down { button: _, clicks: _ } => .Send(.Scrub(f))
+                .Move => if s.scrub >= 0.0 { .Send(.Scrub(f)) } else { .Send(.RulerAt(f)) }
+                .Up { button: _ } => .Send(.ScrubEnd)
+                .Cancel => .Send(.ScrubEnd)
+                .Leave => .Send(.RulerOut)
+                .Wheel { dx: _, dy, precise: _ } => .Send(.Nudge(if dy > 0.0 { -5.0 } else { 5.0 }))
+                _ => .Pass
+            }
+        }
+        // Time flags: elapsed beside the needle, and the time under the pointer.
+        let side_w: f32 = 74.0
+        let left = head + 10.0 + side_w < w
+        let fx = if left { head + 9.0 } else { head - side_w - 9.0 }
+        let flag = v.style(ui.Style { color: .Some(k.paper), font: ui.Font.aligned(13.0, SEMI, if left { .Left } else { .Right }) })
+        let shown = if s.scrub >= 0.0 { s.scrub * secs } else { s.p.pos }
+        at(mut v, "flag", fx, 1.0, side_w, 17.0) { mut v => v.text_box("t", "${mmss(shown)} / ${mmss(secs)}", .Fill, .Fill, flag) }
+        if s.ruler_hot > 0.02 && s.scrub < 0.0 && (mouse - head).abs() > 64.0 {
+            // A text leaf does not paint `bg`, so the label sits in a filled row.
+            let tag = v.style(ui.Style { bg: .Some(k.spot), radius: 3.0, opacity: s.ruler_hot })
+            let rise = (1.0 - s.ruler_hot) * 6.0
+            at(mut v, "tip", std.f32.clamp(mouse - 20.0, 0.0, w - 40.0), 1.0 + rise, 40.0, 16.0) { mut v =>
+                v.row("tag", ui.Box { h: .Fill, align: .Center, justify: .Center, style: tag }) { mut v =>
+                    let st = tx(mut v, k.ink, 12.0, SEMI)
+                    v.text("t", mmss(s.ruler_x * secs), st)
+                }
+            }
+        }
+    }
+}
+
+fn now_block(s: State, k: Inks, w: f32, mut v: ui.View<Msg>) {
+    let t = s.p.track()
+    let id = s.p.current
+    v.row("now", ui.Box { w: .Fixed(w), h: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+        v.image("c", ui.Size { w: 44.0, h: 44.0 }, s.covers[(id - 1).to_u64()])
+        let tw = std.f32.min(w - 110.0, 260.0)
+        let e = ease_out(s.turn_t / 0.45)
+        v.col("tt", ui.Box { w: .Hug, gap: 0.0, pad: ui.Insets { left: (1.0 - e) * 16.0 }, style: v.style(ui.Style { opacity: e }) }) { mut v =>
+            line_text(mut v, "t", t.title, k.paper, 17.0, BOLD, tw)
+            line_text(mut v, "a", "${t.artist}, ${t.album}", k.paper.with_alpha(0.62), 12.5, REG, tw)
+        }
+        heart(mut v, k, id, s.p.is_liked(id), 15.0, k.spot)
+    }
+}
+
+/// A round button: lights on hover, holds a dot while on, and answers a press with a ring.
+fn round_btn(mut v: ui.View<Msg>, k: Inks, key: str, ch: str, pt: f32, on: bool, ring: f32, label: str, msg: Msg) {
+    let c = if on { k.spot } else { k.paper.with_alpha(0.86) }
+    let st = v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.clear()), hover_bg: .Some(k.paper.with_alpha(0.12)), pressed_bg: .Some(k.paper.with_alpha(0.24)) })
+    v.stack(key, ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), style: st }) { mut v =>
+        v.on_click(msg)
+        v.describe_label(label)
+        if ring > 0.0 && ring < 1.0 {
+            let r = 14.0 + 16.0 * ease_out(ring)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(20.0 - r, 20.0 - r, r * 2.0, r * 2.0), fill: ui.Color.clear(), radius: r, border_w: 2.0, border_color: k.spot.with_alpha(1.0 - ring) })
+        }
+        if on { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(18.0, 34.0, 4.0, 4.0), fill: k.spot, radius: 2.0 }) }
+        v.row("c", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => glyph(mut v, "g", ch, pt, c) }
+    }
+}
+
+/// Opens the deck: a record and arm in miniature.
+fn deck_btn(s: State, k: Inks, mut v: ui.View<Msg>) {
+    let ink = if s.deck { k.spot } else { k.paper.with_alpha(0.86) }
+    v.stack("deck", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.clear()), hover_bg: .Some(k.paper.with_alpha(0.12)), pressed_bg: .Some(k.paper.with_alpha(0.24)) }) }) { mut v =>
+        v.on_click(.Deck)
+        v.describe_label(if s.deck { "Close the deck" } else { "Open the deck" })
+        if s.deck { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(18.0, 34.0, 4.0, 4.0), fill: k.spot, radius: 2.0 }) }
+        v.canvas("i", ui.Size { w: 40.0, h: 40.0 }) { mut c, _ =>
+            let m = ui.canvas.Pt.new(18.5, 20.5)
+            c.arc(m, 7.6, -0.75, 4.9, ui.canvas.StrokeStyle { width: 1.7, ink, caps: ui.CAP_ROUND })
+            c.arc(m, 1.5, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: 2.2, ink })
+            c.line(ui.canvas.Pt.new(21.5, 12.0), ui.canvas.Pt.new(28.5, 12.0), ui.canvas.StrokeStyle { width: 1.7, ink, caps: ui.CAP_ROUND })
+        }
+    }
+}
+
+fn State.ring(s: State, which: u64) -> f32 { if s.tap == which { s.tap_t / 0.45 } else { 0.0 } }
+
+fn transport(s: State, k: Inks, mut v: ui.View<Msg>) {
+    v.row("tp", ui.Box { w: .Fixed(290.0), h: .Fill, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+        round_btn(mut v, k, "sh", "\u{E8B1}", 15.0, s.p.shuffle, s.ring(4), "Shuffle", .Shuffle)
+        round_btn(mut v, k, "pv", "\u{F8AC}", 17.0, false, s.ring(3), "Previous", .Prev)
+        play_btn(s, k, mut v)
+        round_btn(mut v, k, "nx", "\u{F8AD}", 17.0, false, s.ring(2), "Next", .Next)
+        round_btn(mut v, k, "rp", if s.p.repeat == .One { "\u{E8ED}" } else { "\u{E8EE}" }, 15.0, s.p.repeat != .Off, s.ring(5), "Repeat", .Repeat)
+    }
+}
+
+/// Play turns into pause by moving its four corners, not by swapping pictures.
+fn play_btn(s: State, k: Inks, mut v: ui.View<Msg>) {
+    let size: f32 = 54.0
+    let me = v.scope_id().child("play")
+    let near = v.spring("play-near", if v.is_hovered(me) { 1.0 } else { 0.0 }, motion.POP)
+    let ring = s.ring(1)
+    v.stack("play", ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        v.on_click(.Toggle)
+        v.describe_label(if s.p.playing { "Pause" } else { "Play" })
+        let dip = if ring > 0.0 && ring < 1.0 { std.f32.sin(ring * std.f32.PI) * 2.4 * (1.0 - ring) } else { 0.0 }
+        let r = 23.0 + near * 2.0 + s.kick * 1.8 - dip
+        // The disc is a mark under the canvas: a canvas draws its triangles below its strokes.
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(size * 0.5 - r, size * 0.5 - r, r * 2.0, r * 2.0), fill: k.spot, radius: r })
+        v.canvas("b", ui.Size { w: size, h: size }) { mut c, _ =>
+            let m = ui.canvas.Pt.new(size * 0.5, size * 0.5)
+            if ring > 0.0 && ring < 1.0 {
+                c.arc(m, r + 10.0 * ease_out(ring), 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: 2.4, ink: k.spot.with_alpha(1.0 - ring) })
+            }
+            let p = s.play_k
+            let hh: f32 = 9.5
+            // Each half is a four-cornered plate: (top left, top right, bottom right, bottom left).
+            let x0 = std.f32.lerp(-6.5, -8.0, p)
+            let x1 = std.f32.lerp(1.6, -2.6, p)
+            let x2 = std.f32.lerp(1.5, 2.6, p)
+            let x3 = std.f32.lerp(10.5, 8.0, p)
+            let in_y = std.f32.lerp(hh * 0.53, hh, p)
+            let tip_y = std.f32.lerp(0.2, hh, p)
+            plate(mut c, m, x0, hh, x1, in_y, k.ink)
+            plate(mut c, m, x2, in_y, x3, tip_y, k.ink)
+        }
+    }
+}
+
+/// A symmetric plate from half-height `ya` at `xa` to `yb` at `xb`, edges stroked so they stay smooth.
+fn plate(mut c: ui.canvas.Ctx, m: ui.canvas.Pt, xa: f32, ya: f32, xb: f32, yb: f32, ink: ui.Color) {
+    let a = ui.canvas.Pt.new(m.x + xa, m.y - ya)
+    let b = ui.canvas.Pt.new(m.x + xb, m.y - yb)
+    let d = ui.canvas.Pt.new(m.x + xb, m.y + yb)
+    let e = ui.canvas.Pt.new(m.x + xa, m.y + ya)
+    c.tri_solid(a, b, d, ink, 0u32)
+    c.tri_solid(a, d, e, ink, 0u32)
+    // Each triangle is antialiased on its own, so two of them show a seam; the other pair hides it.
+    c.tri_solid(a, b, e, ink, 0u32)
+    c.tri_solid(b, d, e, ink, 0u32)
+    let st = ui.canvas.StrokeStyle { width: 1.2, ink, caps: ui.CAP_ROUND }
+    c.line(a, b, st)
+    c.line(b, d, st)
+    c.line(d, e, st)
+    c.line(e, a, st)
+}
+
+/// Volume is a wedge of ticks, like the ruler: drag or scroll over it.
+fn volume(s: State, k: Inks, mut v: ui.View<Msg>) {
+    let n: u64 = 20
+    let gap: f32 = 6.0
+    let w = gap * n.to_f32()
+    let sym = if s.p.volume <= 0.001 { "\u{E74F}" } else if s.p.volume < 0.4 { "\u{E993}" } else if s.p.volume < 0.75 { "\u{E994}" } else { "\u{E995}" }
+    round_btn(mut v, k, "mute", sym, 15.0, false, 0.0, "Mute", .Mute)
+    v.stack("vol", ui.Box { w: .Fixed(w), h: .Fixed(40.0) }) { mut v =>
+        v.canvas("w", ui.Size { w, h: 40.0 }) { mut c, _ =>
+            for i in 0..n {
+                let f = (i.to_f32() + 0.5) / n.to_f32()
+                let lit = ui.clamp01((s.vol_k - i.to_f32() / n.to_f32()) * n.to_f32())
+                let q = (f - s.vol_k) * 6.0
+                let len = 4.0 + 17.0 * f + s.vol_hot_k * 6.0 * std.f32.exp(-q * q)
+                let x = i.to_f32() * gap + 2.0
+                c.line(ui.canvas.Pt.new(x, 30.0), ui.canvas.Pt.new(x, 30.0 - len), ui.canvas.StrokeStyle { width: 3.0, ink: k.paper.with_alpha(0.24).mix_srgb(k.spot, lit) })
+            }
+        }
+    }
+    v.on_input { move ev =>
+        let f = ui.clamp01(ev.x / w)
+        match ev.kind {
+            .Down { button: _, clicks: _ } => .Send(.Vol(f))
+            .Move => if s.vol_drag { .Send(.Vol(f)) } else { .Send(.VolHot(true)) }
+            .Up { button: _ } => .Send(.VolEnd)
+            .Cancel => .Send(.VolEnd)
+            .Leave => .Send(.VolHot(false))
+            .Wheel { dx: _, dy, precise: _ } => .Send(.VolBy(if dy > 0.0 { -0.04 } else { 0.04 }))
+            _ => .Pass
+        }
+    }
+}

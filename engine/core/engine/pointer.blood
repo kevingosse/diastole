@@ -1,0 +1,254 @@
+/// The mouse, and fingers.
+namespace engine
+
+/// `dia_pointer` in engine/include/dia_engine.h.
+@derive(Copy, Eq, Show) @repr(C) pub struct PointerInput {
+    /// MOVE, DOWN, UP, CANCEL, LEAVE or WHEEL.
+    pub what: u32 = 0
+    /// Device pixels.
+    pub x: f32 = 0.0, pub y: f32 = 0.0
+    /// The wheel, in CSS px.
+    pub dx: f32 = 0.0, pub dy: f32 = 0.0
+    pub button: i32 = 0, pub buttons: u32 = 0, pub mods: u32 = 0
+    /// TOUCH for fingers. Also set for wheels that report single pixels, which need no smoothing.
+    pub flags: u32 = 0
+}
+
+struct PointerState {
+    last: PointerInput = PointerInput {}
+    inside: bool = false
+    over: u32 = 0
+    /// What the button went down on.
+    pressed: u32 = 0
+    captured: u32 = 0
+    drag: Drag = Drag {}
+    /// Parts of scrollbars and sliders that are :hover and :active.
+    over_parts: Parts = Parts {}, pressed_parts: Parts = Parts {}
+    clicks: u32 = 0, clicked: PointerInput = PointerInput {}, clicked_at: f64 = -10000.0
+}
+
+/// `Hold`: the button is down on a scrollbar, but not on its thumb.
+@derive(Copy, Eq) enum DragKind { None, VerticalBar, HorizontalBar, Hold, Select, Slider }
+@derive(Copy) struct Drag {
+    kind: DragKind = .None, node: u32 = 0
+    /// Where the pointer began, and the scroll position there.
+    from: f32 = 0.0, start: f32 = 0.0, ratio: f32 = 0.0
+    /// For `Hold`: on what, and when it scrolls again.
+    spot: paint.BarSpot = .None, vertical: bool = false, next: f64 = 0.0
+}
+
+const CLICK_TIME: f64 = 500.0
+const CLICK_DISTANCE: f32 = 4.0
+
+pub fn Engine.pointer(mut e: Engine, p: PointerInput, now: f64) needs { dom.Text } { e.take(.Pointer(p, now)) }
+
+fn Engine.point(mut e: Engine, p: PointerInput, now: f64) needs { dom.Text } {
+    e.by_keyboard = false
+    e.pointer.last = p
+    if p.what == LEAVE || p.what == CANCEL {
+        e.pointer.inside = false
+        e.pointer.drag = Drag {}
+        e.pointer.captured = dom.NONE
+        e.press_down(dom.NONE)
+        e.press_parts(Parts {})
+        e.light_up(Parts {})
+        let over = e.pointer.over
+        e.go_over(dom.NONE)
+        if e.wants & (G_MOVE | G_UP) != 0 { e.tell_pointer(over, p, 0, 0) }
+        return
+    }
+    e.pointer.inside = true
+    if !(e.pointer.drag.kind is .None) && p.what == MOVE { e.drag_on(p) }
+    let bar = e.pointer.drag.kind is .VerticalBar | .HorizontalBar | .Hold
+    if bar {
+        if p.what == UP {
+            e.pointer.drag = Drag {}
+            e.press_parts(Parts {})
+            e.update_hover()
+        }
+        return
+    }
+    let hit = e.painter.hit(e.doc, p.x, p.y)
+    if e.pointer.drag.kind is .None { e.light_up(e.parts_at(hit, p.x, p.y)) }
+    let under = if e.pointer.captured != dom.NONE { e.pointer.captured } else { hit.node }
+    e.go_over(under)
+    match p.what {
+        MOVE => {
+            if e.wants & G_MOVE == 0 { return }
+            // Only the latest position counts.
+            let target = e.name(under)
+            let count = e.events.list.len()
+            if count != 0 && e.events.list[count - 1].kind == POINTER && e.events.list[count - 1].what == MOVE && e.events.list[count - 1].target == target { let _ = e.events.list.pop() ?? Event {} }
+            e.tell_pointer(under, p, 0, 0)
+        }
+        DOWN => e.button_down(p, hit, under, now)
+        UP => e.button_up(p, under)
+        WHEEL => {
+            let turned = if p.mods & SHIFT != 0 && p.dx == 0.0 { PointerInput { dx: p.dy, dy: 0.0, ..p } } else { p }
+            if e.wants & G_WHEEL == 0 {
+                e.scroll_by(under, turned.dx, turned.dy, p.flags & TOUCH == 0)
+                return
+            }
+            let number = e.wait_for(Pending { then: .Wheel, node: under, input: turned })
+            e.tell_pointer(under, turned, number, 0)
+        }
+        _ => {}
+    }
+}
+
+fn Engine.tell_pointer(mut e: Engine, n: u32, p: PointerInput, number: u32, clicks: u32) {
+    let k = e.doc.scale
+    let target = e.name(n)
+    e.events.list.push(Event { kind: POINTER, target, number, what: p.what, x: p.x / k, y: p.y / k, dx: p.dx, dy: p.dy, button: p.button, buttons: p.buttons, mods: p.mods, clicks, flags: p.flags & TOUCH })
+}
+
+fn Engine.button_down(mut e: Engine, p: PointerInput, hit: paint.Hit, under: u32, now: f64) needs { dom.Text } {
+    if p.button == 0 { e.press_parts(e.pointer.over_parts) }
+    if !(hit.part is .Content) && p.button == 0 {
+        // The page hears of it, but can't stop it.
+        if e.wants & G_DOWN != 0 { e.tell_pointer(under, p, 0, 1) }
+        e.grab_scrollbar(hit, p, now)
+        return
+    }
+    let last = e.pointer.clicked
+    let again = last.button == p.button && now - e.pointer.clicked_at <= CLICK_TIME && (last.x - p.x).abs() <= CLICK_DISTANCE && (last.y - p.y).abs() <= CLICK_DISTANCE
+    e.pointer.clicks = if again { e.pointer.clicks + 1 } else { 1 }
+    e.pointer.clicked = p
+    e.pointer.clicked_at = now
+    if p.button == 0 { e.press_down(under) } else { e.pointer.pressed = under }
+    let then = Pending { then: .Down, node: under, input: p, clicks: e.pointer.clicks }
+    let number: u32 = 0
+    if e.wants & G_DOWN != 0 {
+        number = e.wait_for(then)
+        e.tell_pointer(under, p, number, e.pointer.clicks)
+    } else { e.after_down(then) }
+    if p.button != 0 || under == dom.NONE || !e.doc.styles[under.to_u64()].drag_window || e.is_control(under) { return }
+    // Like on a title bar: the fourth quick click undoes what the second one did.
+    e.events.list.push(Event { kind: if e.pointer.clicks % 2 == 0 { MAXIMIZE } else { DRAG } })
+}
+
+/// Whether the user pressed on something that does more than sit there.
+fn Engine.is_control(e: Engine, n: u32) -> bool {
+    let at = n
+    while at != dom.NONE {
+        if can_focus(e.doc, at, false) { return true }
+        at = e.doc.nodes[at.to_u64()].parent
+    }
+    false
+}
+
+/// What usually happens when a button goes down.
+fn Engine.after_down(mut e: Engine, w: Pending) needs { dom.Text } {
+    let n = w.node
+    while n != dom.NONE && !can_focus(e.doc, n, false) { n = e.doc.nodes[n.to_u64()].parent }
+    e.set_focus(n, n != dom.NONE && e.doc.nodes[n.to_u64()].is_text_field())
+    if n == dom.NONE || w.input.button != 0 { return }
+    if e.focus.field == n {
+        e.settle()
+        e.put_caret(w.input, w.clicks)
+        if e.pointer.pressed != dom.NONE { e.pointer.drag = Drag { kind: .Select, node: n } }
+    } else if is_slider(e.doc.nodes[n.to_u64()]) {
+        if e.pointer.pressed != dom.NONE { e.pointer.drag = Drag { kind: .Slider, node: n } }
+        e.settle()
+        e.slide_to(n, w.input)
+    }
+}
+
+fn Engine.button_up(mut e: Engine, p: PointerInput, under: u32) needs { dom.Text } {
+    let pressed = e.pointer.pressed
+    let drag = e.pointer.drag
+    e.pointer.drag = Drag {}
+    e.pointer.captured = dom.NONE
+    e.press_down(dom.NONE)
+    e.press_parts(Parts {})
+    if drag.kind is .Slider && e.doc.nodes[drag.node.to_u64()].kind is .Element { e.tell_edited(drag.node, "", true) }
+    // A click goes to what's around both ends.
+    let clicked = pressed
+    while clicked != dom.NONE && !e.is_inside(under, clicked) { clicked = e.doc.nodes[clicked.to_u64()].parent }
+    let acts = p.button == 0 && e.click_does_something(clicked)
+    if e.wants & G_UP == 0 {
+        if acts { e.after_click(clicked) }
+    } else {
+        let number = if acts { e.wait_for(Pending { then: .Click, node: clicked, input: p }) } else { 0 }
+        e.tell_pointer(under, p, number, e.pointer.clicks)
+    }
+    // Capturing kept the old one highlighted.
+    e.update_hover()
+}
+
+fn Engine.is_inside(e: Engine, n: u32, around: u32) -> bool {
+    let at = n
+    while at != dom.NONE {
+        if at == around { return true }
+        at = e.doc.nodes[at.to_u64()].parent
+    }
+    false
+}
+
+// ---------------------------------------------------------------- hover and active
+
+fn Engine.update_hover(mut e: Engine) needs { dom.Text } {
+    if !e.pointer.inside || e.pointer.captured != dom.NONE || !(e.pointer.drag.kind is .None) { return }
+    let p = e.pointer.last
+    let hit = e.painter.hit(e.doc, p.x, p.y)
+    e.light_up(e.parts_at(hit, p.x, p.y))
+    let under = hit.node
+    if under == e.pointer.over { return }
+    e.go_over(under)
+    if e.wants & G_MOVE != 0 { e.tell_pointer(under, PointerInput { what: MOVE, dx: 0.0, dy: 0.0, ..p }, 0, 0) }
+}
+
+fn Engine.go_over(mut e: Engine, n: u32) {
+    if n == e.pointer.over { return }
+    let old = e.pointer.over
+    e.pointer.over = n
+    e.move_state(old, n, dom.HOVER)
+}
+
+fn Engine.press_down(mut e: Engine, n: u32) {
+    let old = e.pointer.pressed
+    e.pointer.pressed = n
+    e.move_state(old, n, dom.ACTIVE)
+}
+
+/// Takes a state from `old` and everything around it, and gives it to `new` and everything around that.
+fn Engine.move_state(mut e: Engine, old: u32, new: u32, bit: u32) {
+    let n = old
+    while n != dom.NONE && !e.is_inside(new, n) {
+        e.set_state(n, bit, false)
+        n = e.doc.nodes[n.to_u64()].parent
+    }
+    n = new
+    while n != dom.NONE && e.doc.nodes[n.to_u64()].state & bit == 0 {
+        e.set_state(n, bit, true)
+        n = e.doc.nodes[n.to_u64()].parent
+    }
+}
+
+// ---------------------------------------------------------------- dragging
+
+fn Engine.drag_on(mut e: Engine, p: PointerInput) needs { dom.Text } {
+    let drag = e.pointer.drag
+    match drag.kind {
+        .Select => e.select_to(p)
+        .Slider => e.slide_to(drag.node, p)
+        .None | .Hold => {}
+        _ => {
+            let .Some(q) = paint.point_in_box(e.doc, drag.node, p.x / e.doc.scale, p.y / e.doc.scale) else { return }
+            let (most_x, most_y) = e.scroll_range(drag.node)
+            let x = e.doc.nodes[drag.node.to_u64()].scroll_x
+            let y = e.doc.nodes[drag.node.to_u64()].scroll_y
+            if drag.kind is .VerticalBar { e.set_scroll(drag.node, x, std.f32.clamp(drag.start + (q.y - drag.from) * drag.ratio, 0.0, most_y)) }
+            else { e.set_scroll(drag.node, std.f32.clamp(drag.start + (q.x - drag.from) * drag.ratio, 0.0, most_x), y) }
+        }
+    }
+}
+
+/// The CSS cursor keyword for where the pointer is.
+pub fn Engine.cursor(e: Engine) -> str {
+    let n = e.pointer.over
+    if n == dom.NONE || !(e.pointer.over_parts.spot is .None) { return "default" }
+    let said = e.doc.styles[n.to_u64()].text.cursor
+    if said != "auto" { return said.clone() }
+    if e.doc.nodes[n.to_u64()].is_text_field() { "text" } else { "default" }
+}

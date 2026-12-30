@@ -1,0 +1,251 @@
+/// Small documents for the tests of this package.
+namespace css
+
+struct Page { d: dom.Doc, e: Engine, now: f64 = 0.0 }
+
+/// Makes the elements of `html` children of `parent`, in front of `before`. Knows start and end tags with quoted
+/// attributes, `<br/>` and text.
+fn add_html(mut d: dom.Doc, html: str, parent: u32, before: u32) {
+    let b: [u8] = html
+    let i: u64 = 0
+    let open = parent
+    while i < b.len {
+        if b[i] != '<' {
+            let from = i
+            while i < b.len && b[i] != '<' { i += 1 }
+            if std.text.trim(html[from..i]) != "" {
+                let t = d.add(dom.Node { kind: .Text, text: html[from..i].clone() })
+                d.insert(open, t, if open == parent { before } else { dom.NONE })
+            }
+            continue
+        }
+        let to = i
+        while b[to] != '>' { to += 1 }
+        let tag = html[i + 1..to].clone()
+        i = to + 1
+        if tag.starts_with("/") { open = d.nodes[open.to_u64()].parent; continue }
+        let single = tag.ends_with("/")
+        if single { tag = tag[0..tag.len() - 1].clone() }
+        let name_end: u64 = 0
+        while name_end < tag.len() && tag.byte(name_end) != ' ' { name_end += 1 }
+        let name = tag[0..name_end].clone()
+        let above = d.nodes[open.to_u64()].role
+        let node = dom.Node { kind: .Element, role: role_of(name, above is .Svg | .SvgChild), tag: move name }
+        let at = name_end
+        while at < tag.len() {
+            while at < tag.len() && tag.byte(at) == ' ' { at += 1 }
+            let from = at
+            while at < tag.len() && tag.byte(at) != '=' && tag.byte(at) != ' ' { at += 1 }
+            if from == at { break }
+            let key = tag[from..at].clone()
+            let value = ""
+            if at < tag.len() && tag.byte(at) == '=' {
+                let quote = at + 2
+                at = quote
+                while tag.byte(at) != '"' { at += 1 }
+                value = tag[quote..at].clone()
+                at += 1
+            }
+            match key {
+                "id" => { node.id = move value }
+                "class" => { node.classes = words(value) }
+                "style" => { node.inline = move value }
+                _ => {
+                    if key == "disabled" { node.state |= dom.DISABLED }
+                    if key == "checked" { node.state |= dom.CHECKED }
+                    node.attrs.push(dom.Attr { name: move key, value: move value })
+                }
+            }
+        }
+        if node.role is .Input | .TextArea && node.attr("value").is_none() { node.state |= dom.EMPTY_VALUE }
+        let n = d.add(move node)
+        d.insert(open, n, if open == parent { before } else { dom.NONE })
+        if !single { open = n }
+    }
+}
+
+/// A window of 1000 by 500 px with these elements in its root, styled once.
+fn page(css: str, html: str) -> Page needs { dom.Text } {
+    let d = dom.Doc.new(1000.0, 500.0, 1.0)
+    add_html(mut d, html, dom.ROOT, dom.NONE)
+    let p = Page { d: move d, e: Engine.new(Sheet.parse(css), Media { hover: true }) }
+    let _ = p.e.update(mut p.d, 0.0)
+    p
+}
+
+/// Styles what changed, `seconds` later.
+fn Page.pass(mut p: Page, seconds: f64) -> bool needs { dom.Text } {
+    p.now += seconds
+    p.e.update(mut p.d, p.now)
+}
+
+fn Page.node(p: Page, id: str) -> u32 {
+    for i in 1..p.d.nodes.len() { if p.d.nodes[i].id == id && !(p.d.nodes[i].kind is .Free) { return i.to_u32() } }
+    0
+}
+
+fn Page.style(p: Page, id: str) -> dom.Style { p.d.styles[p.node(id).to_u64()].clone() }
+fn Page.set_class(mut p: Page, id: str, classes: str) { let n = p.node(id); p.d.nodes[n.to_u64()].classes = words(classes); p.d.mark(n, dom.DIRTY_STYLE) }
+fn Page.set_style(mut p: Page, id: str, inline: str) { let n = p.node(id); p.d.nodes[n.to_u64()].inline = inline.clone(); p.d.mark(n, dom.DIRTY_STYLE) }
+fn Page.set_state(mut p: Page, id: str, bits: u32) { let n = p.node(id); p.d.nodes[n.to_u64()].state = bits; p.d.mark(n, dom.DIRTY_STYLE) }
+
+/// Which of the elements with an id have width 1px, which is how the selector tests mark a match.
+fn Page.hits(p: Page) -> str {
+    let out = ""
+    for i in 1..p.d.nodes.len() {
+        if p.d.nodes[i].id == "" || p.d.styles[i].width != dom.Size.Fixed(dom.Len { px: 1.0 }) { continue }
+        if out != "" { out.push(" ") }
+        out.push(p.d.nodes[i].id)
+    }
+    out
+}
+
+/// The ids of the elements that `selector` matches in `html`.
+fn matched(selector: str, html: str) -> str needs { dom.Text } { page("[hidden] { display: block } ${selector} { width: 1px }", html).hits() }
+
+test "classes that go away take their rules with them" {
+    provide { dom.Text.Ahem } {
+        let p = page(".a i { width: 1px } .b > i { width: 1px }", "<div id=\"x\" class=\"a\"><i id=\"y\"></i></div>")
+        assert p.hits() == "y"
+        p.set_class("x", "c")
+        let _ = p.pass(0.0)
+        assert p.hits() == ""
+        p.set_class("x", "b c")
+        let _ = p.pass(0.0)
+        assert p.hits() == "y"
+    }
+}
+
+test "controls and scrollbars learn about dark colour schemes" {
+    provide { dom.Text.Ahem } {
+        let p = page(":root { color-scheme: light dark } #a { color-scheme: dark } #a.on { color-scheme: light }", "<div id=\"a\"><b id=\"b\"></b></div><i id=\"c\"></i>")
+        let _ = p.dirt("a")
+        assert p.style("a").text.dark && p.style("b").text.dark && !p.style("c").text.dark
+        p.set_class("a", "on")
+        let _ = p.pass(0.0)
+        assert !p.style("a").text.dark && !p.style("b").text.dark
+        assert p.dirt("b") & dom.DIRTY_PAINT != 0
+        p.e.set_media(Media { dark: true, hover: true })
+        let _ = p.pass(0.0)
+        assert p.style("c").text.dark && !p.style("b").text.dark
+    }
+}
+
+test "revert in a style attribute" {
+    provide { dom.Text.Ahem } {
+        let p = page("button { color: red; border-width: 9px; padding: 9px }", "<button id=\"a\" style=\"color: revert; border-width: revert-layer; padding: 7px; padding: revert\"></button>")
+        let _ = p.pass(0.0)
+        let s = p.style("a")
+        assert s.text.color == dom.Color { a: 1.0 } && s.border_top.width == 9.0 && s.padding_left == dom.Len { px: 6.0 }
+    }
+}
+
+test "logical names" {
+    provide { dom.Text.Ahem } {
+        let p = page("", "<p id=\"a\" style=\"margin-inline-start: 1px; padding-block-end: 2px; inset-inline-end: 3px; max-inline-size: 4px; border-start-end-radius: 5px; border-block-start-color: red; overflow-block: hidden\"></p>")
+        let _ = p.pass(0.0)
+        let s = p.style("a")
+        assert s.margin_left == dom.Size.Fixed(dom.Len { px: 1.0 }) && s.padding_bottom == dom.Len { px: 2.0 } && s.right == dom.Size.Fixed(dom.Len { px: 3.0 })
+        assert s.max_width == dom.Size.Fixed(dom.Len { px: 4.0 }) && s.radii.top_right.x == dom.Len { px: 5.0 } && s.border_top.color.r == 1.0
+        assert s.overflow_y is .Hidden && s.overflow_x is .Auto
+    }
+}
+
+/// Does what the engine does for <use>: puts a copy of an element into another one.
+fn Page.show_copy(mut p: Page, original: str, holder: str, id: str) needs { dom.Text } {
+    let from = p.node(original)
+    let source = p.d.nodes[from.to_u64()]
+    let made = p.d.add(dom.Node { kind: .Element, role: .SvgChild, tag: source.tag.clone(), id: id.clone(), classes: source.classes.clone(), inline: source.inline.clone(), copy_of: from })
+    p.d.insert(p.node(holder), made, dom.NONE)
+    let _ = p.pass(0.0)
+}
+
+test "a copy has the rules of its original and inherits from where it is" {
+    provide { dom.Text.Ahem } {
+        let css = """
+            .icons { display: none }
+            .icons path { stroke-width: 3px }
+            .icons path:first-child { opacity: 0.5 }
+            .icons.bold path { stroke-width: 6px }
+            #there path { stroke-width: 9px; color: green }
+            #there { color: red; stroke: blue }
+            #there:hover { stroke: lime }
+        """
+        let p = page(css, "<svg><use id=\"there\"></use><g class=\"icons\" id=\"icons\"><path id=\"star\" class=\"star\" style=\"fill: currentcolor\"></path></g></svg>")
+        p.show_copy("star", "there", "copy")
+        let s = p.style("copy")
+        assert s.text.stroke_width == dom.Len { px: 3.0 } && s.opacity == 0.5
+        assert s.text.color == dom.Color { r: 1.0, a: 1.0 }
+        assert s.text.stroke == dom.SvgPaint.Color(dom.Color { b: 1.0, a: 1.0 }) && s.text.fill == dom.SvgPaint.Color(dom.Color { r: 1.0, a: 1.0 })
+
+        // Around the original, which isn't displayed itself.
+        p.set_class("icons", "icons bold")
+        let _ = p.pass(0.0)
+        assert p.style("copy").text.stroke_width == dom.Len { px: 6.0 }
+
+        // Around the copy.
+        p.set_state("there", dom.HOVER)
+        let _ = p.pass(0.0)
+        assert p.style("copy").text.stroke == dom.SvgPaint.Color(dom.Color { g: 1.0, a: 1.0 })
+        assert p.style("copy").text.stroke_width == dom.Len { px: 6.0 }
+    }
+}
+
+/// Declared colour, the lighter and the darker side: pixels of Chromium.
+const SHADED: [[str; 3]; 16] = [
+    ["#cc3333", "#ff3f3f", "#781e1e"], ["#767676", "#cacaca", "#212121"], ["#000000", "#a8a8a8", "#545454"], ["#ffffff", "#ffffff", "#ababab"]
+    ["#858585", "#dadada", "#313131"], ["#0000ff", "#0000ff", "#0000ab"], ["#3355aa", "#4c7fff", "#192b56"], ["#101010", "#b8b8b8", "#646464"]
+    ["#202020", "#c8c8c8", "#747474"], ["#212121", "#757575", "#000000"], ["#303030", "#848484", "#000000"], ["#2a0000", "#d20000", "#7e0000"]
+    ["#000824", "#002ccc", "#001a78"], ["#ebebeb", "#ffffff", "#979797"], ["#ececec", "#ececec", "#989898"], ["#1e90ff", "#1e90ff", "#1460ab"]
+]
+
+test "raised and sunken borders" {
+    provide { dom.Text.Ahem } {
+        for row in SHADED {
+            let css = "i { border: 3px solid } #a { border-style: outset; border-color: ${row[0]} } #grey { border-style: inset; color: ${row[0]} } #b { border-style: inset; border-color: ${row[0]} } #light { border-color: ${row[1]} } #dark { border-color: ${row[2]} } #hr { border-color: #9a9a9a #eeeeee }"
+            let p = page(css, "<i id=\"a\"></i><i id=\"b\"></i><i id=\"c\" style=\"border-color: ${row[0]}; border-style: solid groove ridge none\"></i><i id=\"light\"></i><i id=\"dark\"></i><i id=\"grey\"></i><i id=\"hr\"></i>")
+            // A second element with the same rules, and a second time: nothing may be shaded twice.
+            add_html(mut p.d, "<i id=\"a\" class=\"again\"></i>", dom.ROOT, dom.NONE)
+            p.set_style("b", "opacity: 0.5")
+            let _ = p.pass(0.0)
+            let (light, dark) = (p.style("light").border_top.color, p.style("dark").border_top.color)
+            for n in 1..p.d.nodes.len() {
+                let s = p.d.styles[n]
+                if p.d.nodes[n].id == "a" { assert s.border_top.color == light && s.border_left.color == light && s.border_right.color == dark && s.border_bottom.color == dark }
+                if p.d.nodes[n].id == "b" { assert s.border_top.color == dark && s.border_left.color == dark && s.border_right.color == light && s.border_bottom.color == light }
+            }
+            // Without a colour of their own, the text's doesn't count.
+            let (grey, hr) = (p.style("grey"), p.style("hr"))
+            assert grey.border_top.color == hr.border_top.color && grey.border_left.color == hr.border_top.color
+            assert grey.border_right.color == hr.border_right.color && grey.border_bottom.color == hr.border_right.color
+            let c = p.style("c")
+            assert c.border_right.color == light && c.border_bottom.color == dark && c.border_left.style is .None
+            assert c.border_top.color == c.border_left.color && c.border_top.style is .Solid && c.border_right.style is .Solid
+        }
+    }
+}
+
+test "a sunken border in motion" {
+    provide { dom.Text.Ahem } {
+        let css = "@keyframes k { from { border-color: #cc3333 } to { border-color: #cc3333 } } #a { border: 1px inset #767676; animation: k 1s both } #b { border: 1px inset #767676; transition: border-color 1s linear } #b.on { border-color: #cc3333 } #c { border: 1px inset #cc3333 }"
+        let p = page(css, "<i id=\"a\"></i><i id=\"b\"></i><i id=\"c\"></i>")
+        let _ = p.pass(0.5)
+        let there = p.style("c")
+        assert p.style("a").border_top.color == there.border_top.color && p.style("a").border_right.color == there.border_right.color
+        p.set_class("b", "on")
+        let _ = p.pass(0.0)
+        let _ = p.pass(2.0)
+        assert p.style("b").border_top.color == there.border_top.color && p.style("b").border_right.color == there.border_right.color
+    }
+}
+
+test "bare is appearance: none" {
+    provide { dom.Text.Ahem } {
+        let p = page("#b, #e { appearance: none } #c { background: red } #f { -webkit-appearance: button }", "<select id=\"a\"></select><select id=\"b\"></select><select id=\"c\"></select><p id=\"d\"></p><p id=\"e\"></p><p id=\"f\"></p><input id=\"g\" style=\"appearance: initial\"><input id=\"h\" style=\"all: revert\">")
+        let _ = p.pass(0.0)
+        let seen = ""
+        for id in ["a", "b", "c", "d", "e", "f", "g", "h"] { if p.style(id).bare { seen.push(id) } }
+        assert seen == "bdeg"
+        assert p.style("a").native_look && !p.style("b").native_look && !p.style("c").native_look && !p.style("g").native_look && p.style("h").native_look
+    }
+}

@@ -1,0 +1,532 @@
+namespace layout
+
+// A grid container: section numbers are those of CSS Grid. Places its items (grid_place.blood), sizes the columns, then
+// the rows (grid_tracks.blood), and lays the items out in their areas.
+
+/// Where the parts of the container being laid out are in the shared lists of `Layout`.
+@derive(Copy) struct GridParts {
+    items: u64 = 0
+    /// Columns are `columns` to `rows`, rows are `rows` to `end`.
+    columns: u64 = 0, rows: u64 = 0, end: u64 = 0
+    size: GridSize = GridSize {}
+    column_gap: f32 = 0.0, row_gap: f32 = 0.0
+    explicit_columns: u32 = 0, explicit_rows: u32 = 0
+    /// Bits of `Answer.is` for the absolute children.
+    leaks: u32 = 0
+}
+
+/// Collects items and tracks. `inner_w`, `inner_h` are UNKNOWN when they depend on the content.
+fn start_grid(mut l: Layout, d: dom.Doc, f: Frame) -> GridParts needs { dom.Text } {
+    let s = d.styles[f.node.to_u64()]
+    let g = GridParts { items: l.grid_items.len(), column_gap: max(px(s, s.column_gap, f.inner_w), 0.0), row_gap: max(px(s, s.row_gap, f.inner_h), 0.0) }
+    let columns = template_in(d, f, true, g.column_gap)
+    let rows = template_in(d, f, false, g.row_gap)
+    g.explicit_columns = columns.explicit
+    g.explicit_rows = rows.explicit
+
+    let ordered = true
+    let last_flow: u32 = 0
+    let own = own_text(d, f.node)
+    let n = if own { f.node } else { first_child(l, d, f.node) }
+    while n != dom.NONE {
+        let t = traits(l, n)
+        if own && n == f.node || t & (TEXT | BREAK | WORD_BREAK) != 0 {
+            if t & TEXT != 0 && is_spaces(d.nodes[n.to_u64()].text) { n = next_child(l, d, f.node, n); continue }
+            let k = next_flow(mut l, d, f.node, last_flow, n, true)
+            last_flow = k
+            l.grid_items.push(GridItem { flow: k })
+            n = if own && n == f.node { first_child(l, d, f.node) } else { l.flows[k.to_u64()].after }
+            continue
+        }
+        if t & OUT != 0 { g.leaks |= if t & FIXED != 0 { LEAKS_FIXED } else { LEAKS_ABSOLUTE } }
+        else {
+            let c = d.styles[n.to_u64()]
+            if c.order != 0 { ordered = false }
+            let item = GridItem { node: n, order: c.order, columns: reach_of(s, columns, c.column_start, c.column_end, mut l.lines_found), rows: reach_of(s, rows, c.row_start, c.row_end, mut l.lines_found) }
+            l.grid_items.push(item)
+        }
+        n = next_child(l, d, f.node, n)
+    }
+    drop_flows(mut l, f.node, last_flow)
+    if !ordered {
+        for i in g.items + 1..l.grid_items.len() {
+            let item = l.grid_items[i]
+            let k = i
+            while k > g.items && l.grid_items[k - 1].order > item.order { l.grid_items[k] = l.grid_items[k - 1]; k -= 1 }
+            l.grid_items[k] = item
+        }
+    }
+    g.size = place_items(mut l, s.flow_column, s.flow_dense, g.items, columns.explicit, rows.explicit)
+
+    g.columns = l.tracks.len()
+    add_tracks(mut l, s, columns, s.auto_columns, g.size.columns, g.size.columns_before, g.items)
+    g.rows = l.tracks.len()
+    add_tracks(mut l, s, rows, s.auto_rows, g.size.rows, g.size.rows_before, g.items)
+    g.end = l.tracks.len()
+    g
+}
+
+fn end_grid(mut l: Layout, g: GridParts) { l.grid_items.truncate(g.items); l.tracks.truncate(g.columns) }
+
+/// The template of one axis. An auto-repeat fills the container, or its smallest or largest size.
+fn template_in(d: dom.Doc, f: Frame, column: bool, gap: f32) -> Template {
+    let s = d.styles[f.node.to_u64()]
+    let size = if column { f.inner_w } else { f.inner_h }
+    let least = UNKNOWN
+    let most = UNKNOWN
+    if !known(size) {
+        let pad = if column { sum_x(f.pad) } else { sum_y(f.pad) }
+        let edge = if column { sum_x(f.edge) } else { sum_y(f.edge) }
+        let base = if column { f.space.base_w } else { f.space.base_h }
+        least = border_box(s, if column { s.min_width } else { s.min_height }, base, pad)
+        most = border_box(s, if column { s.max_width } else { s.max_height }, base, pad)
+        if known(least) { least = max(least - edge, 0.0) }
+        if known(most) { most = max(most - edge, 0.0) }
+        // A definite height counts even where percentages don't resolve against it.
+        let own = if column { UNKNOWN } else { border_box(s, s.height, base, pad) }
+        if known(own) { size = max(own - edge, 0.0) }
+    }
+    template_of(s, column, size, least, most, gap)
+}
+
+fn add_tracks(mut l: Layout, s: dom.Style, t: Template, more: Vec<dom.Track>, count: u32, before: u32, items: u64) {
+    let from = l.tracks.len()
+    for k in 0..count {
+        let track = GridTrack {}
+        if k >= before && k < before + t.written {
+            let found = explicit_track(s, t, k - before)
+            track.track = found.track
+            track.gone = found.fit
+        }
+        else if more.len() > 0 {
+            let n = more.len().to_u32()
+            track.track = more[(if k < before { n - 1 - (before - 1 - k) % n } else { (k - before - t.written) % n }).to_u64()]
+        }
+        l.tracks.push(track)
+    }
+    // Repeated tracks of an auto-fit stay only if something is in them.
+    for i in items..l.grid_items.len() {
+        let r = if t.column { l.grid_items[i].columns } else { l.grid_items[i].rows }
+        for k in from + r.start.to_u64()..from + r.end().to_u64() { l.tracks[k].gone = false }
+    }
+}
+
+/// Size of the area that `r` covers on the axis whose tracks begin at `t0`.
+fn area_size(l: Layout, t0: u64, r: Reach) -> f32 {
+    let sum: f32 = 0.0
+    for k in t0 + r.start.to_u64()..t0 + r.end().to_u64() { sum += l.tracks[k].size + if k > t0 + r.start.to_u64() { l.tracks[k].gap } else { 0.0 } }
+    sum
+}
+
+/// Whether the item crosses a track that asks for its content, and how its automatic minimum is limited (12.5, "minimum
+/// contribution"): 0 if it has none, else the most it can be.
+@derive(Copy) struct Crossing { asks: bool = false, automatic: f32 = 0.0 }
+fn crossing(l: Layout, t0: u64, r: Reach, room: Room) -> Crossing {
+    let out = Crossing {}
+    let flexible = false
+    let auto_min = false
+    let capped = true
+    let sum: f32 = 0.0
+    for k in t0 + r.start.to_u64()..t0 + r.end().to_u64() {
+        let t = l.tracks[k]
+        if t.high is .Flex { flexible = true; if !known(room.size) { out.asks = true } }
+        else if !(t.high is .Fixed) { out.asks = true }
+        if !(t.low is .Fixed) { out.asks = true }
+        if t.low is .Auto { auto_min = true }
+        if t.high is .Fixed { sum += t.limit + if k > t0 + r.start.to_u64() { t.gap } else { 0.0 } } else { capped = false }
+    }
+    if auto_min && !(flexible && r.span > 1) { out.automatic = if capped { max(sum, 0.001) } else { ENDLESS } }
+    out
+}
+
+/// Whether there's one automatic track that takes all the room the others leave, so that only the smallest size of its
+/// items matters.
+fn one_fills(l: Layout, t0: u64, t1: u64, room: Room) -> bool {
+    if !room.stretch || !known(room.size) { return false }
+    let count: u32 = 0
+    for k in t0..t1 {
+        let t = l.tracks[k]
+        if t.low is .Auto && t.high is .Auto { count += 1 } else if !(t.low is .Fixed && t.high is .Fixed) { return false }
+    }
+    count == 1
+}
+
+/// How an item fills its area horizontally and vertically, as bits of `Space.how`.
+fn grid_fill(d: dom.Doc, parent: u32, n: u32, t: u32) -> u32 {
+    let s = d.styles[n.to_u64()]
+    let natural = t & REPLACED != 0
+    let x = if is_auto(s.margin_left) || is_auto(s.margin_right) || is_content(s.width) { FIT_W }
+        else { match justify_of(d, parent, n) { .Normal | .Auto => if natural { FIT_W } else { 0u32 }, .Stretch => FILL_W, _ => FIT_W } }
+    let y = if is_auto(s.margin_top) || is_auto(s.margin_bottom) { 0u32 }
+        else { match align_of(d, parent, n) { .Normal | .Auto => if natural { 0u32 } else { FILL_H_SOFT }, .Stretch => FILL_H, _ => 0u32 } }
+    x | y
+}
+
+/// Notes what every item asks of the columns. `rows`: whether the rows have a size already. Returns whether that matters.
+fn ask_columns(mut l: Layout, d: dom.Doc, f: Frame, g: GridParts, i1: u64, room: Room, rows: bool) -> bool needs { dom.Text } {
+    let by_height = false
+    let fills = one_fills(l, g.columns, g.rows, room)
+    for i in g.items..i1 {
+        let item = l.grid_items[i]
+        let c = crossing(l, g.columns, item.columns, room)
+        if !c.asks { continue }
+        if item.node == 0 {
+            let w = flow_wants(mut l, d, item.flow, indent_of(d, f.node), UNKNOWN)
+            item.min = w.min
+            item.max = w.max
+            item.low = if c.automatic > 0.0 { min(w.min, c.automatic) } else { 0.0 }
+        } else {
+            let s = d.styles[item.node.to_u64()]
+            let t = traits(l, item.node)
+            let m = sum_x(margins(s, UNKNOWN))
+            if fills && s.width is .Auto && t & RATIO == 0 && (s.min_width is .Fixed(_) || s.min_width is .Auto | .None && (c.automatic == 0.0 || t & SCROLLS_X != 0)) {
+                item.low = least_box(s, s.min_width, UNKNOWN, sum_x(plus(borders(s), paddings(s, UNKNOWN)))) + m
+                item.min = item.low
+                item.max = item.low
+                l.grid_items[i] = item
+                continue
+            }
+            let h = if rows { area_size(l, g.rows, item.rows) } else { UNKNOWN }
+            let how = grid_fill(d, f.node, item.node, t)
+            let w = contribution(mut l, d, item.node, Space { h, base_h: h, how: how & (FILL_H | FILL_H_SOFT) })
+            if w.by_height { by_height = true }
+            item.min = max(w.min + m, 0.0)
+            item.max = max(w.max + m, 0.0)
+            item.low = item.min
+            // Its own size, or what stands for it as long as the size of the area isn't known.
+            if s.width is .MinContent | .MaxContent { item.low = item.max }
+            else if !(s.width is .Fixed(v) && !relative(s, v)) {
+                let edges = sum_x(plus(borders(s), paddings(s, UNKNOWN)))
+                if s.min_width is .Auto | .None { item.low = if c.automatic > 0.0 && t & SCROLLS_X == 0 { max(min(item.min, c.automatic), min(edges + m, item.min)) } else { edges + m } }
+                else if s.min_width is .Fixed(_) { item.low = least_box(s, s.min_width, UNKNOWN, edges) + m }
+            }
+        }
+        l.grid_items[i] = item
+    }
+    by_height
+}
+
+/// The question an item is asked about its height, when only its columns are known and those rows that depend on nothing.
+fn row_question(l: Layout, d: dom.Doc, f: Frame, g: GridParts, item: GridItem) -> Space {
+    let w = area_size(l, g.columns, item.columns)
+    Space { w, base_w: w, base_h: if in_fixed_rows(l, g, item) { area_size(l, g.rows, item.rows) } else { UNKNOWN }, how: grid_fill(d, f.node, item.node, traits(l, item.node)) & (FIT_W | FILL_W) }
+}
+
+/// The question an item is asked once its area has its final size.
+fn area_question(l: Layout, d: dom.Doc, f: Frame, g: GridParts, item: GridItem) -> Space {
+    let w = snap_near(area_size(l, g.columns, item.columns))
+    let h = snap_near(area_size(l, g.rows, item.rows))
+    Space { w, h, base_w: w, base_h: h, how: if item.node == 0 { 0u32 } else { grid_fill(d, f.node, item.node, traits(l, item.node)) } }
+}
+
+/// Notes what every item asks of the rows, and lines up baselines.
+fn ask_rows(mut l: Layout, d: dom.Doc, f: Frame, g: GridParts, i1: u64, room: Room) needs { dom.Text } {
+    let baselines = false
+    for i in g.items..i1 {
+        let item = l.grid_items[i]
+        let c = crossing(l, g.rows, item.rows, room)
+        item.aligned = grid_baseline(d, f.node, item.node)
+        if !c.asks && !item.aligned { l.grid_items[i] = item; continue }
+        let low = UNKNOWN
+        let edges: f32 = 0.0
+        let a = Answer {}
+        let m = dom.Edges {}
+        if item.node == 0 { a = lay_text(mut l, d, f, item.flow, text_width(mut l, d, f, item.flow, area_size(l, g.columns, item.columns)), 0.0, 0.0, .Measure) }
+        else {
+            let s = d.styles[item.node.to_u64()]
+            let t = traits(l, item.node)
+            let q = row_question(l, d, f, g, item)
+            a = lay(mut l, d, item.node, q, .Measure)
+            m = margins(s, q.w)
+            if s.height is .MinContent | .MaxContent || s.height is .Fixed(v) && !relative(s, v) { c.automatic = 0.0 }
+            else {
+                edges = sum_y(plus(borders(s), paddings(s, q.w)))
+                if s.min_height is .Auto | .None { if c.automatic == 0.0 || t & SCROLLS_Y != 0 { low = edges } }
+                else { low = least_box(s, s.min_height, UNKNOWN, edges) }
+            }
+        }
+        item.max = max(a.h + sum_y(m), 0.0)
+        item.min = item.max
+        item.low = if known(low) { max(min(low + sum_y(m), item.max), 0.0) } else if c.automatic > 0.0 { min(item.max, max(c.automatic, edges + sum_y(m))) } else { item.max }
+        // Chromium doesn't count what baseline alignment adds to a smallest size that doesn't look at the content.
+        item.low_shifts = !known(low)
+        // A bottom edge can't stand in for the baseline if it depends on the height of the row.
+        if item.aligned && item.node != 0 && !known(a.first) && !in_fixed_rows(l, g, item) && height_is_relative(d.styles[item.node.to_u64()]) { item.aligned = false }
+        // For now the distance from the top to the baseline.
+        item.rise = if item.aligned { m.top + if known(a.first) { a.first } else { a.h } } else { 0.0 }
+        if item.aligned { baselines = true }
+        l.grid_items[i] = item
+    }
+    if !baselines { return }
+    share_baselines(mut l, g, i1)
+    for i in g.items..i1 {
+        let item = l.grid_items[i]
+        if !item.aligned { continue }
+        if item.low_shifts { item.low += item.rise }
+        item.min += item.rise
+        item.max += item.rise
+        l.grid_items[i] = item
+    }
+}
+
+/// Turns the distance from the top of each item to its baseline into how far it has to move down.
+fn share_baselines(mut l: Layout, g: GridParts, i1: u64) {
+    for k in 0..g.size.rows {
+        let above: f32 = UNKNOWN
+        for i in g.items..i1 { let item = l.grid_items[i]; if item.rows.start == k.to_i32() && item.aligned { above = max(above, item.rise) } }
+        if !known(above) { continue }
+        for i in g.items..i1 { if l.grid_items[i].rows.start == k.to_i32() && l.grid_items[i].aligned { l.grid_items[i].rise = above - l.grid_items[i].rise } }
+    }
+}
+
+/// Lines up baselines once more when some have moved, because heights refer to rows that have their final size now.
+fn align_again(mut l: Layout, d: dom.Doc, f: Frame, g: GridParts, i1: u64) needs { dom.Text } {
+    let moved = false
+    for i in g.items..i1 { let item = l.grid_items[i]; if item.aligned && item.node != 0 && height_is_relative(d.styles[item.node.to_u64()]) { moved = true } }
+    if !moved { return }
+    for i in g.items..i1 {
+        let item = l.grid_items[i]
+        if !item.aligned { continue }
+        let q = area_question(l, d, f, g, item)
+        let a = if item.node == 0 { lay_text(mut l, d, f, item.flow, text_width(mut l, d, f, item.flow, q.w), 0.0, 0.0, .Measure) } else { lay(mut l, d, item.node, q, .Measure) }
+        l.grid_items[i].rise = (if item.node == 0 { 0.0 } else { margins(d.styles[item.node.to_u64()], q.w).top }) + if known(a.first) { a.first } else { a.h }
+    }
+    share_baselines(mut l, g, i1)
+}
+
+fn height_is_relative(s: dom.Style) -> bool { relative_size(s, s.height) || relative_size(s, s.min_height) || relative_size(s, s.max_height) }
+
+/// Whether the item should be lined up with others in its first row.
+fn grid_baseline(d: dom.Doc, parent: u32, n: u32) -> bool {
+    if n == 0 { d.styles[parent.to_u64()].align_items is .Baseline } else { align_of(d, parent, n) is .Baseline && !has_auto_margin(d, n, false) }
+}
+
+fn in_fixed_rows(l: Layout, g: GridParts, item: GridItem) -> bool {
+    for k in g.rows + item.rows.start.to_u64()..g.rows + item.rows.end().to_u64() { if !(l.tracks[k].low is .Fixed && l.tracks[k].high is .Fixed) { return false } }
+    true
+}
+
+/// Width of text directly in the container, in an area `w` px wide.
+fn text_width(mut l: Layout, d: dom.Doc, f: Frame, k: u32, w: f32) -> f32 needs { dom.Text } {
+    if d.styles[f.node.to_u64()].justify_items is .Normal | .Stretch | .Auto { w } else { fit(flow_wants(mut l, d, k, indent_of(d, f.node), UNKNOWN), w) }
+}
+
+/// Puts the tracks where justify-content or align-content want them.
+fn line_up(mut l: Layout, t0: u64, t1: u64, size: f32, how: dom.Align) {
+    let count: u64 = 0
+    for k in t0..t1 { if !l.tracks[k].gone { count += 1 } }
+    let s = spread(how, size - tracks_sum(l, t0, t1), count, false)
+    let at = s.start
+    let before = false
+    for k in t0..t1 {
+        let t = l.tracks[k]
+        if !t.gone {
+            t.gap += if before { s.between } else { 0.0 }
+            before = true
+        }
+        at += t.gap
+        t.at = at
+        at += t.size
+        l.tracks[k] = t
+    }
+}
+
+fn is_stretch(how: dom.Align) -> bool { how is .Normal | .Stretch | .Auto }
+
+fn lay_grid(mut l: Layout, d: dom.Doc, f: Frame) -> Content needs { dom.Text } {
+    let s = d.styles[f.node.to_u64()]
+    // A height that children can't refer to only counts once the rows have their natural sizes.
+    let given = if known(f.base_h) { f.inner_h } else { UNKNOWN }
+    let g = start_grid(mut l, d, Frame { inner_h: given, ..f })
+    let i1 = l.grid_items.len()
+    let out = Content { held: true, is: g.leaks }
+
+    let across = Room { size: f.inner_w, stretch: is_stretch(s.justify_content) }
+    let by_height = size_columns(mut l, d, f, g, i1, across, false)
+    line_up(mut l, g.columns, g.rows, f.inner_w, s.justify_content)
+
+    let down = Room { size: given, least: if known(given) { 0.0 } else { inner_height(l, d, f, 0.0) }, stretch: is_stretch(s.align_content) }
+    // With boxes that get their width from their height, the columns are sized again once the rows have a height.
+    size_rows(mut l, d, f, g, i1, if by_height && known(f.inner_h) && !known(given) { Room { least: 0.0, ..down } } else { down })
+    out.h = tracks_sum(l, g.rows, g.end) + sum_y(f.edge)
+    let inner_h = inner_height(l, d, f, out.h)
+    if by_height {
+        let _ = size_columns(mut l, d, f, g, i1, across, true)
+        line_up(mut l, g.columns, g.rows, f.inner_w, s.justify_content)
+        // Like in Chromium, the container doesn't follow when that changes the rows.
+        g.row_gap = max(px(s, s.row_gap, inner_h), 0.0)
+        size_rows(mut l, d, f, g, i1, Room { size: inner_h, ..down })
+    }
+    else if (!known(given) || traits(l, f.node) & RATIO != 0) && inner_h != given && rows_need_height(l, s, g) {
+        // Now that the height is known, percentages have something to refer to, and flexible tracks share it out.
+        g.row_gap = max(px(s, s.row_gap, inner_h), 0.0)
+        size_rows(mut l, d, f, g, i1, Room { size: inner_h, ..down })
+    }
+    line_up(mut l, g.rows, g.end, inner_h, s.align_content)
+
+    align_again(mut l, d, f, g, i1)
+    for i in g.items..i1 { place_grid_item(mut l, d, f, g, i, mut out) }
+    find_baseline(l, d, f, g, mut out)
+    out.end_x = f.edge.left + end_of(l, g.columns, g.rows)
+    out.end_y = f.edge.top + end_of(l, g.rows, g.end)
+    if f.mode is .Place && out.is & LEAKS != 0 { stand_in_grid(mut l, d, Frame { h: inner_h + sum_y(f.edge), inner_h, ..f }, g) }
+    end_grid(mut l, g)
+    out
+}
+
+fn end_of(l: Layout, t0: u64, t1: u64) -> f32 { if t1 > t0 { l.tracks[t1 - 1].at + l.tracks[t1 - 1].size } else { 0.0 } }
+
+fn size_columns(mut l: Layout, d: dom.Doc, f: Frame, g: GridParts, i1: u64, room: Room, rows: bool) -> bool needs { dom.Text } {
+    let asks = start_tracks(mut l, d.styles[f.node.to_u64()], g.columns, g.rows, room, g.column_gap)
+    let by_height = asks && ask_columns(mut l, d, f, g, i1, room, rows)
+    size_tracks(mut l, g.columns, g.rows, g.items, i1, true, room)
+    by_height
+}
+
+fn size_rows(mut l: Layout, d: dom.Doc, f: Frame, g: GridParts, i1: u64, room: Room) needs { dom.Text } {
+    let s = d.styles[f.node.to_u64()]
+    let asks = start_tracks(mut l, s, g.rows, g.end, room, g.row_gap)
+    if !asks { for i in g.items..i1 { if grid_baseline(d, f.node, l.grid_items[i].node) { asks = true } } }
+    if asks { ask_rows(mut l, d, f, g, i1, room) }
+    size_tracks(mut l, g.rows, g.end, g.items, i1, false, room)
+}
+
+/// Whether the rows depend on the height of the container.
+fn rows_need_height(l: Layout, s: dom.Style, g: GridParts) -> bool {
+    if relative(s, s.row_gap) { return true }
+    for k in g.rows..g.end { let t = l.tracks[k].track; if breadth_needs(s, t.min) || breadth_needs(s, t.max) { return true } }
+    false
+}
+fn breadth_needs(s: dom.Style, b: dom.Breadth) -> bool { match b { .Fixed(v) | .FitContent(v) => relative(s, v), .Fr(_) => true, _ => false } }
+
+/// Offset in an area with `free` px around the item, whose automatic margins come first.
+fn offset_in_area(how: dom.Align, free: f32, auto_start: bool, auto_end: bool) -> f32 {
+    if auto_start || auto_end { return if free > 0.0 && auto_start { if auto_end { snap(free / 2.0) } else { free } } else { 0.0 } }
+    offset_of(how, free)
+}
+
+/// The baseline comes from the first row that has items: from those aligned to it, or else from the leftmost item.
+fn find_baseline(l: Layout, d: dom.Doc, f: Frame, g: GridParts, mut out: Content) {
+    let best = GridItem {}
+    for i in g.items..l.grid_items.len() {
+        let item = l.grid_items[i]
+        if known(out.first) {
+            if item.rows.start > best.rows.start { continue }
+            if item.rows.start == best.rows.start && (best.aligned || !item.aligned && item.columns.start >= best.columns.start) { continue }
+        }
+        best = item
+        out.first = item.baseline
+    }
+}
+
+fn place_grid_item(mut l: Layout, d: dom.Doc, f: Frame, g: GridParts, i: u64, mut out: Content) needs { dom.Text } {
+    let item = l.grid_items[i]
+    let w = area_size(l, g.columns, item.columns)
+    let h = area_size(l, g.rows, item.rows)
+    let x = f.edge.left + l.tracks[g.columns + item.columns.start.to_u64()].at
+    let y = f.edge.top + l.tracks[g.rows + item.rows.start.to_u64()].at
+    let a = Answer {}
+    let shift = dom.Point {}
+    let m = dom.Edges {}
+    if item.node == 0 {
+        let justify = d.styles[f.node.to_u64()].justify_items
+        let align = d.styles[f.node.to_u64()].align_items
+        let own = text_width(mut l, d, f, item.flow, w)
+        x = snap_near(x + offset_of(justify, w - own))
+        if align is .Baseline { y += item.rise }
+        if align is .Center | .End | .FlexEnd { y += offset_of(align, h - lay_text(mut l, d, f, item.flow, own, 0.0, 0.0, .Measure).h) }
+        y = snap_near(y)
+        a = lay_text(mut l, d, f, item.flow, own, x, y, f.mode)
+    } else {
+        let s = d.styles[item.node.to_u64()]
+        let t = traits(l, item.node)
+        a = lay(mut l, d, item.node, area_question(l, d, f, g, item), f.mode)
+        m = margins(s, w)
+        x = snap_near(x + m.left + offset_in_area(justify_of(d, f.node, item.node), w - a.w - sum_x(m), is_auto(s.margin_left), is_auto(s.margin_right)))
+        y = snap_near(y + m.top + if item.aligned { item.rise } else { offset_in_area(align_of(d, f.node, item.node), h - a.h - sum_y(m), is_auto(s.margin_top), is_auto(s.margin_bottom)) })
+        if t & SHIFTED != 0 { shift = relative_shift(s, snap_near(w), snap_near(h)) }
+        if f.mode is .Place { put(mut l, f.node, item.node, x + shift.x, y + shift.y) }
+    }
+    out.is |= a.is & (LEAKS | UNSURE)
+    out.reach(x + shift.x, y + shift.y, a)
+    l.grid_items[i].baseline = y + if known(a.first) { a.first } else { a.h }
+}
+
+/// Notes where absolute children would stand, and the area of those that are placed in this container.
+fn stand_in_grid(mut l: Layout, d: dom.Doc, f: Frame, g: GridParts) {
+    let s = d.styles[f.node.to_u64()]
+    let border = borders(s)
+    let columns = template_in(d, f, true, g.column_gap)
+    let rows = template_in(d, f, false, g.row_gap)
+    let whole = dom.Rect { x: border.left, y: border.top, w: max(f.w - sum_x(border) - (f.edge.right - f.pad.right), 0.0), h: max(f.h - sum_y(border) - (f.edge.bottom - f.pad.bottom), 0.0) }
+    let n = first_child(l, d, f.node)
+    while n != dom.NONE {
+        let t = traits(l, n)
+        if t & OUT != 0 {
+            let i = n.to_u64()
+            let c = d.styles[i]
+            // For a container that only passes the box on, lines mean nothing and the content box counts.
+            let area = dom.Rect { x: f.edge.left, y: f.edge.top, w: f.inner_w, h: f.inner_h }
+            l.cells[i].state &= ~IN_AREA
+            if traits(l, f.node) & (if t & FIXED != 0 { HOLDS_FIXED } else { HOLDS_ABSOLUTE }) != 0 {
+                let x = out_span(mut l, s, columns, c.column_start, c.column_end, g.columns, g.rows, g.size.columns_before, f.edge.left, whole.x, whole.x + whole.w)
+                let y = out_span(mut l, s, rows, c.row_start, c.row_end, g.rows, g.end, g.size.rows_before, f.edge.top, whole.y, whole.y + whole.h)
+                area = dom.Rect { x: x.from, y: y.from, w: x.size, h: y.size }
+                l.cells[i].area = area
+                l.cells[i].state |= IN_AREA
+            }
+            let side_x = side_of(justify_of(d, f.node, n))
+            let side_y = side_of(align_of(d, f.node, n))
+            stand(mut l, n, area.x + area.w * side_x, area.y + area.h * side_y, side_x, side_y)
+        }
+        n = next_child(l, d, f.node, n)
+    }
+}
+
+/// The part of an axis between the lines of an absolute child. `auto` means the padding edge of the container.
+fn out_span(mut l: Layout, s: dom.Style, t: Template, first: dom.GridLine, last: dom.GridLine, t0: u64, t1: u64, before: u32, origin: f32, low: f32, high: f32) -> Stay {
+    let none_first = !(first is .Line(_) | .Named(_, _))
+    let none_last = !(last is .Line(_) | .Named(_, _))
+    let from = low
+    let to = high
+    if !(none_first && none_last) {
+        let r = reach_of(s, t, first, last, mut l.lines_found)
+        let a = r.start + before.to_i32()
+        let b = r.end() + before.to_i32()
+        let count = (t1 - t0).to_i32()
+        // Lines outside the grid count as auto.
+        if !(none_first && !(first is .Span(_) | .SpanNamed(_, _))) && a >= 0 && a <= count { from = origin + line_at(l, t0, t1, a, true) }
+        if !(none_last && !(last is .Span(_) | .SpanNamed(_, _))) && b >= 0 && b <= count { to = origin + line_at(l, t0, t1, b, false) }
+    }
+    Stay { from, size: max(to - from, 0.0) }
+}
+
+/// Position of a grid line. In front of a gap for the end of an area, behind it for the start.
+fn line_at(l: Layout, t0: u64, t1: u64, line: i32, start: bool) -> f32 {
+    if t1 == t0 { return 0.0 }
+    let k = t0 + line.to_u64()
+    if start && k < t1 { l.tracks[k].at } else if k > t0 { l.tracks[k - 1].at + l.tracks[k - 1].size } else { l.tracks[t0].at }
+}
+
+/// Content widths a grid container wants.
+fn grid_wants(mut l: Layout, d: dom.Doc, n: u32, inner_h: f32) -> Wants needs { dom.Text } {
+    let s = d.styles[n.to_u64()]
+    let pad = plus(borders(s), paddings(s, UNKNOWN))
+    let f = Frame { node: n, inner_w: UNKNOWN, inner_h, base_h: inner_h, pad, edge: pad }
+    let g = start_grid(mut l, d, f)
+    let i1 = l.grid_items.len()
+    let out = Wants {}
+    let least = max(least_box(s, s.min_height, UNKNOWN, sum_y(pad)) - sum_y(pad), 0.0)
+    for goal in [Goal.Narrowest, Goal.Widest] {
+        let room = Room { goal }
+        if size_columns(mut l, d, f, g, i1, room, false) {
+            out.by_height = true
+            size_rows(mut l, d, f, g, i1, Room { size: inner_h, least, goal, stretch: is_stretch(s.align_content) })
+            let _ = size_columns(mut l, d, f, g, i1, room, true)
+        }
+        let sum = tracks_sum(l, g.columns, g.rows)
+        if goal is .Narrowest { out.min = sum } else { out.max = max(sum, out.min) }
+    }
+    end_grid(mut l, g)
+    out
+}

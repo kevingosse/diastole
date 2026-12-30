@@ -1,0 +1,246 @@
+/// CSS gradients: where they run, and their colours in a form the renderer can mix.
+namespace paint
+
+/// Adds a gradient for a box of `w` by `h` device pixels whose corner is at (x, y). Returns its number in `out`.
+fn add_gradient(g: dom.Gradient, s: dom.Style, x: f32, y: f32, w: f32, h: f32, k: f32, mut out: Drawing) -> u32 {
+    let cx = s.resolve(g.x, w / k) * k
+    let cy = s.resolve(g.y, h / k) * k
+    let kind = LINEAR
+    let p = NONE4
+    // What 100% means for the stops, in device pixels.
+    let length: f32 = 1.0
+    match g.shape {
+        .Linear(angle) => {
+            let (sin, cos) = sin_cos_of(angle)
+            length = (w * sin).abs() + (h * cos).abs()
+            p = line_through(w, h, sin, -cos, length)
+        }
+        .Corner(dx, dy) => {
+            // Towards a corner, the middle colour goes through the two corners beside it.
+            let ux = if dy == 0.0 { dx } else { dx * h }
+            let uy = if dx == 0.0 { dy } else { dy * w }
+            let n = most((ux * ux + uy * uy).sqrt(), 0.000001)
+            length = (w * ux / n).abs() + (h * uy / n).abs()
+            p = line_through(w, h, ux / n, uy / n, length)
+        }
+        .Conic(from) => {
+            kind = CONIC
+            p = f4(cx, cy, from * std.f32.PI / 180.0, 0.0)
+        }
+        _ => {
+            kind = RADIAL
+            let (rx, ry) = radii_of(g.shape, s, cx, cy, w, h, k)
+            // A radius of 0 shows the last colour everywhere. A tiny one does the same without dividing by zero.
+            p = f4(cx, cy, most(rx, 0.001), most(ry, 0.001))
+            length = most(rx, 0.001)
+        }
+    }
+    let shift = if kind == LINEAR { f4(x, y, x, y) } else { f4(x, y, 0.0, 0.0) }
+    let first = out.stops.len().to_u32()
+    let mixed_in_oklab = add_stops(g, s, length, k, kind == CONIC, mut out.stops)
+    let flags = (if g.repeating { REPEATING } else { 0 }) | (if mixed_in_oklab { OKLAB } else { 0 })
+    out.paints.push(GradientPaint { kind, flags, first, count: out.stops.len().to_u32() - first, p: p + shift })
+    out.paints.len().to_u32()
+}
+
+/// The gradient line through the middle of the box, in direction (dx, dy).
+fn line_through(w: f32, h: f32, dx: f32, dy: f32, length: f32) -> simd<f32, 4> {
+    let half = length * 0.5
+    f4(w * 0.5 - dx * half, h * 0.5 - dy * half, w * 0.5 + dx * half, h * 0.5 + dy * half)
+}
+
+fn radii_of(shape: dom.GradientShape, s: dom.Style, cx: f32, cy: f32, w: f32, h: f32, k: f32) -> (f32, f32) {
+    // Distances to the sides.
+    let near_x = least(cx.abs(), (w - cx).abs())
+    let near_y = least(cy.abs(), (h - cy).abs())
+    let far_x = most(cx.abs(), (w - cx).abs())
+    let far_y = most(cy.abs(), (h - cy).abs())
+    let root2: f32 = 1.4142135
+    match shape {
+        .CircleOf(r) => { let x = s.resolve(r, 0.0) * k; (x, x) }
+        .EllipseOf(a, b) => (s.resolve(a, w / k) * k, s.resolve(b, h / k) * k)
+        .Circle(e) => {
+            let r = match e {
+                .ClosestSide => least(near_x, near_y)
+                .FarthestSide => most(far_x, far_y)
+                .ClosestCorner => (near_x * near_x + near_y * near_y).sqrt()
+                .FarthestCorner => (far_x * far_x + far_y * far_y).sqrt()
+            }
+            (r, r)
+        }
+        .Ellipse(e) => match e {
+            .ClosestSide => (near_x, near_y)
+            .FarthestSide => (far_x, far_y)
+            .ClosestCorner => (near_x * root2, near_y * root2)
+            .FarthestCorner => (far_x * root2, far_y * root2)
+        }
+        _ => (0.0, 0.0)
+    }
+}
+
+// ---------------------------------------------------------------- colour stops
+
+/// Appends the stops with their final positions. Returns whether they are Oklab colours.
+fn add_stops(g: dom.Gradient, s: dom.Style, length: f32, k: f32, conic: bool, mut out: Vec<ColorStop>) -> bool {
+    let n = g.stops.len()
+    if n == 0 { return false }
+    let from = out.len()
+    // Colours in the newer notations mix in Oklab unless the author says otherwise.
+    let modern = false
+    for stop in g.stops { if stop.color.modern { modern = true } }
+    let space = if modern && g.space is .Srgb { dom.MixSpace.Oklab } else { g.space }
+
+    // Positions: what the author gave, never smaller than the one before. The rest is spread evenly in between.
+    let at: Vec<f32> = Vec.with_capacity<f32>(n)
+    let known: u64 = 0
+    for i in 0..n {
+        let given = match g.stops[i].at {
+            .Some(l) => if conic { l.pct } else { s.resolve(l, length / k) * k / length }
+            .None => if i == 0 { 0.0 } else if i == n - 1 { 1.0 } else { std.f32.NAN }
+        }
+        if given.is_nan() {
+            at.push(given)
+            continue
+        }
+        let before = if i == 0 { given } else { at[known] }
+        at.push(most(given, before))
+        let gap = i - known
+        for j in 1..gap { at[known + j] = before + (at[i] - before) * j.to_f32() / gap.to_f32() }
+        known = i
+    }
+
+    let i: u64 = 0
+    while i < n {
+        let stop = g.stops[i]
+        if !stop.hint { out.push(mixable(stop.color, at[i], space)) }
+        // A hint says where the halfway colour lies. A few extra stops follow its curve.
+        let hinted = i + 2 < n && g.stops[i + 1].hint
+        let next = if hinted { i + 2 } else { i + 1 }
+        if !stop.hint && next < n && (hinted || !(space is .Srgb | .Oklab)) {
+            let a = at[i]
+            let b = at[next]
+            let bend: f32 = if !hinted || b <= a { 1.0 } else {
+                let middle = std.f32.clamp((at[i + 1] - a) / (b - a), 0.001, 0.999)
+                (0.5f32).ln() / middle.ln()
+            }
+            if b > a {
+                for j in 1..16 {
+                    let t = j.to_f32() / 16.0
+                    out.push(mixable(mix(stop.color, g.stops[next].color, t.pow(bend), space), a + (b - a) * t, space))
+                }
+            }
+        }
+        i = next
+    }
+    for j in from..out.len() { out[j].at = std.f32.clamp(out[j].at, -1000.0, 1000.0) }
+    space is .Oklab
+}
+
+/// The form the renderer mixes: premultiplied sRGB, or premultiplied Oklab.
+fn mixable(c: dom.Color, at: f32, space: dom.MixSpace) -> ColorStop {
+    let v = if space is .Oklab { to_oklab(c) } else { f4(c.r, c.g, c.b, c.a) }
+    ColorStop { color: v * f4(c.a, c.a, c.a, 1.0), at }
+}
+
+fn mix(a: dom.Color, b: dom.Color, t: f32, space: dom.MixSpace) -> dom.Color {
+    let alpha = a.a + (b.a - a.a) * t
+    if alpha <= 0.0 { return dom.Color {} }
+    match space {
+        .Srgb => {
+            let v = (f4(a.r, a.g, a.b, 1.0) * all(a.a * (1.0 - t)) + f4(b.r, b.g, b.b, 1.0) * all(b.a * t)) * all(1.0 / alpha)
+            dom.Color { r: v.lane(0), g: v.lane(1), b: v.lane(2), a: alpha }
+        }
+        .SrgbLinear => {
+            let v = (to_linear(a) * all(a.a * (1.0 - t)) + to_linear(b) * all(b.a * t)) * all(1.0 / alpha)
+            dom.Color { r: encoded(v.lane(0)), g: encoded(v.lane(1)), b: encoded(v.lane(2)), a: alpha }
+        }
+        .Oklab => from_oklab((to_oklab(a) * all(a.a * (1.0 - t)) + to_oklab(b) * all(b.a * t)) * all(1.0 / alpha), alpha)
+        .Oklch | .OklchLonger => {
+            let (l0, c0, h0) = polar(to_oklab(a))
+            let (l1, c1, h1) = polar(to_oklab(b))
+            let hue = mix_hue(h0, h1, c0 < 0.0001, c1 < 0.0001, t, space is .OklchLonger)
+            let l = (l0 * a.a * (1.0 - t) + l1 * b.a * t) / alpha
+            let c = (c0 * a.a * (1.0 - t) + c1 * b.a * t) / alpha
+            from_oklab(f4(l, c * hue.cos(), c * hue.sin(), 0.0), alpha)
+        }
+        .Hsl | .HslLonger => {
+            let (h0, s0, l0) = to_hsl(a)
+            let (h1, s1, l1) = to_hsl(b)
+            let hue = mix_hue(h0, h1, s0 < 0.0001, s1 < 0.0001, t, space is .HslLonger)
+            from_hsl(hue, (s0 * a.a * (1.0 - t) + s1 * b.a * t) / alpha, (l0 * a.a * (1.0 - t) + l1 * b.a * t) / alpha, alpha)
+        }
+    }
+}
+
+/// Angles in radians. A grey has no hue of its own and takes the other's.
+fn mix_hue(a: f32, b: f32, a_grey: bool, b_grey: bool, t: f32, longer: bool) -> f32 {
+    if a_grey { return b }
+    if b_grey { return a }
+    let turn = std.f32.TAU
+    let by = (b - a).rem_euclid(turn)
+    if by > std.f32.PI { by -= turn }
+    if longer && by != 0.0 { by = if by > 0.0 { by - turn } else { by + turn } }
+    a + by * t
+}
+
+fn polar(lab: simd<f32, 4>) -> (f32, f32, f32) {
+    let a = lab.lane(1)
+    let b = lab.lane(2)
+    (lab.lane(0), (a * a + b * b).sqrt(), b.atan2(a))
+}
+
+@inline fn linear(x: f32) -> f32 {
+    let v = x.abs()
+    (if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) }).copysign(x)
+}
+@inline fn encoded(x: f32) -> f32 {
+    let v = x.abs()
+    (if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.pow(1.0 / 2.4) - 0.055 }).copysign(x)
+}
+fn to_linear(c: dom.Color) -> simd<f32, 4> { f4(linear(c.r), linear(c.g), linear(c.b), 0.0) }
+
+/// Lightness, a, b, alpha.
+fn to_oklab(c: dom.Color) -> simd<f32, 4> {
+    let r = linear(c.r)
+    let g = linear(c.g)
+    let b = linear(c.b)
+    let l = (0.41222147 * r + 0.53633254 * g + 0.051445995 * b).cbrt()
+    let m = (0.2119035 * r + 0.6806995 * g + 0.10739696 * b).cbrt()
+    let s = (0.08830246 * r + 0.28171884 * g + 0.6299787 * b).cbrt()
+    f4(0.21045426 * l + 0.7936178 * m - 0.004072047 * s, 1.9779985 * l - 2.4285922 * m + 0.4505937 * s, 0.025904037 * l + 0.78277177 * m - 0.80867577 * s, c.a)
+}
+fn from_oklab(lab: simd<f32, 4>, alpha: f32) -> dom.Color {
+    let a = lab.lane(1)
+    let b = lab.lane(2)
+    let l = lab.lane(0) + 0.39633778 * a + 0.21580376 * b
+    let m = lab.lane(0) - 0.105561346 * a - 0.06385417 * b
+    let s = lab.lane(0) - 0.08948418 * a - 1.2914855 * b
+    let l3 = l * l * l
+    let m3 = m * m * m
+    let s3 = s * s * s
+    dom.Color {
+        r: encoded(4.0767417 * l3 - 3.3077116 * m3 + 0.23096994 * s3), g: encoded(-1.268438 * l3 + 2.6097574 * m3 - 0.34131938 * s3)
+        b: encoded(-0.0041960863 * l3 - 0.7034186 * m3 + 1.7076147 * s3), a: alpha, modern: true
+    }
+}
+
+/// Hue in radians, saturation, lightness.
+fn to_hsl(c: dom.Color) -> (f32, f32, f32) {
+    let hi = most(c.r, most(c.g, c.b))
+    let lo = least(c.r, least(c.g, c.b))
+    let l = (hi + lo) * 0.5
+    let d = hi - lo
+    if d <= 0.0 { return (0.0, 0.0, l) }
+    let s = d / most(1.0 - (2.0 * l - 1.0).abs(), 0.00001)
+    let h = if hi == c.r { (c.g - c.b) / d } else if hi == c.g { (c.b - c.r) / d + 2.0 } else { (c.r - c.g) / d + 4.0 }
+    (h.rem_euclid(6.0) * std.f32.PI / 3.0, s, l)
+}
+fn from_hsl(hue: f32, s: f32, l: f32, alpha: f32) -> dom.Color {
+    let h = (hue * 6.0 / std.f32.TAU).rem_euclid(6.0)
+    dom.Color { r: hsl_channel(h, s, l, 0.0), g: hsl_channel(h, s, l, 4.0), b: hsl_channel(h, s, l, 2.0), a: alpha }
+}
+fn hsl_channel(h: f32, s: f32, l: f32, shift: f32) -> f32 {
+    let x = (h + shift).rem_euclid(6.0)
+    let up = std.f32.clamp(((x - 3.0).abs() - 1.0), 0.0, 1.0)
+    l + s * (1.0 - (2.0 * l - 1.0).abs()) * (up - 0.5)
+}

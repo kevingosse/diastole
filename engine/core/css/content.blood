@@ -1,0 +1,141 @@
+/// What pseudo-elements say, and counters (css-content, css-lists).
+namespace css
+
+/// A counter. The element that made it, its later siblings and everything inside of those see it.
+@derive(Copy) priv struct Counter { name: u64, depth: u32, value: i32 }
+
+const COUNTED: Set = set_of([Prop.CounterReset, .CounterIncrement, .CounterSet])
+
+priv fn has_counters(parts: Vec<Part>) -> bool {
+    for q in parts { if q is .Counter { .. } | .Counters { .. } { return true } }
+    false
+}
+
+priv fn has_attributes(parts: Vec<Part>) -> bool {
+    for q in parts { if q is .Attribute { .. } { return true } }
+    false
+}
+
+/// Puts together what pseudo-element `n` says. Its rule set must have been computed for it last.
+fn Engine.write_text(mut e: Engine, mut d: dom.Doc, n: u32) {
+    if e.entries[n.to_u64()].part != 0 { return }
+    let host = d.nodes[n.to_u64()].parent.to_u64()
+    e.spare_text.clear()
+    if d.nodes[n.to_u64()].tag == "placeholder" { e.spare_text.push(d.nodes[host].attr("placeholder") ?? "") } else {
+        for part in e.sets[e.entries[n.to_u64()].set.to_u64()].extra.content {
+            match part {
+                .Text(t) => e.spare_text.push(t)
+                .Attribute { name, missing } => e.spare_text.push(d.nodes[host].attr(name) ?? missing)
+                .Counter { name, style } => {
+                    let value: i32 = 0
+                    for c in e.counters { if c.name == name { value = c.value } }
+                    push_counter(value, style, mut e.spare_text)
+                }
+                .Counters { name, separator, style } => {
+                    let any = false
+                    for c in e.counters {
+                        if c.name != name { continue }
+                        if any { e.spare_text.push(separator) }
+                        push_counter(c.value, style, mut e.spare_text)
+                        any = true
+                    }
+                    if !any { push_counter(0, style, mut e.spare_text) }
+                }
+            }
+        }
+    }
+    if d.nodes[n.to_u64()].text == e.spare_text { return }
+    d.nodes[n.to_u64()].text.clear()
+    d.nodes[n.to_u64()].text.push(e.spare_text)
+    d.mark(n, dom.DIRTY_LAYOUT)
+}
+
+/// After the attributes of its element changed.
+fn Engine.refresh_text(mut e: Engine, mut d: dom.Doc, n: u32) {
+    if n == 0 || !e.entries[n.to_u64()].styled { return }
+    let s = e.entries[n.to_u64()].set.to_u64()
+    if e.sets[s].varies { e.queue(n, TODO_VALUES) } else if has_attributes(e.sets[s].extra.content) {
+        if has_counters(e.sets[s].extra.content) { e.recount = true } else { e.write_text(mut d, n) }
+    }
+}
+
+/// Counts from the start of the document, and writes every text that shows a counter.
+fn Engine.count(mut e: Engine, mut d: dom.Doc) needs { dom.Text } {
+    e.counters.clear()
+    let n = dom.ROOT
+    while n != dom.NONE {
+        let at = n.to_u64()
+        let kind = d.nodes[at].kind
+        let shown = kind is .Element | .Pseudo && e.entries[at].styled && !e.entries[at].gone
+        if shown {
+            let depth = e.entries[at].depth
+            while e.counters.len() > 0 && e.counters[e.counters.len() - 1].depth > depth { let _ = e.counters.try_pop() }
+            let s = e.entries[at].set.to_u64()
+            let counts = e.sets[s].declared.meets(COUNTED)
+            let says = kind is .Pseudo && e.sets[s].declared.holds(.Content)
+            if (counts || says) && (e.sets[s].varies || !e.sets[s].inline.is_empty()) { let c = e.context(d, n); e.compute_set(d, s, d.nodes[at].parent, c) }
+            if counts { change_counters(e.sets[s].extra, depth, mut e.counters) }
+            if says && has_counters(e.sets[s].extra.content) { e.write_text(mut d, n) }
+        }
+        n = next_in(d, dom.ROOT, n, shown)
+    }
+}
+
+priv fn change_counters(x: Extra, depth: u32, mut counters: Vec<Counter>) {
+    for r in x.counter_reset {
+        let i = last_counter(counters, r.name)
+        // One made by an earlier sibling is replaced, others are hidden by the new one.
+        if i < counters.len() && counters[i].depth == depth { counters[i].value = r.value } else { counters.push(Counter { name: r.name, depth, value: r.value }) }
+    }
+    for r in x.counter_increment {
+        let i = last_counter(counters, r.name)
+        if i == counters.len() { counters.push(Counter { name: r.name, depth, value: 0 }) }
+        counters[i].value = counters[i].value.saturating_add(r.value)
+    }
+    for r in x.counter_set {
+        let i = last_counter(counters, r.name)
+        if i == counters.len() { counters.push(Counter { name: r.name, depth, value: 0 }) }
+        counters[i].value = r.value
+    }
+}
+
+/// The innermost counter with that name, or the length of the list.
+priv fn last_counter(counters: Vec<Counter>, name: u64) -> u64 {
+    let i = counters.len()
+    while i > 0 { i -= 1; if counters[i].name == name { return i } }
+    counters.len()
+}
+
+priv fn push_counter(value: i32, style: CounterStyle, mut out: str) {
+    match style {
+        .None => {}
+        .LeadingZero => { if value >= 0 && value < 10 { out.push("0") } else if value < 0 && value > -10 { out.push("-0${-value}"); return }; out.push("${value}") }
+        .LowerAlpha => push_letters(value, 'a', mut out)
+        .UpperAlpha => push_letters(value, 'A', mut out)
+        .LowerRoman => push_roman(value, ["m", "cm", "d", "cd", "c", "xc", "l", "xl", "x", "ix", "v", "iv", "i"], mut out)
+        .UpperRoman => push_roman(value, ["M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"], mut out)
+        .Decimal => out.push("${value}")
+    }
+}
+
+/// a to z, aa, ab and so on. There is no zero.
+priv fn push_letters(value: i32, first: u8, mut out: str) {
+    if value < 1 { out.push("${value}"); return }
+    let letters: [u8; 8] = [0; 8]
+    let from: u64 = 8
+    let left = value.to_u32()
+    while left > 0 {
+        from -= 1
+        letters[from] = first + ((left - 1) % 26).to_u8()
+        left = (left - 1) / 26
+    }
+    for i in from..8 { out.push_byte(letters[i]) }
+}
+
+const ROMAN: [i32; 13] = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1]
+
+priv fn push_roman(value: i32, signs: [str; 13], mut out: str) {
+    if value < 1 || value > 3999 { out.push("${value}"); return }
+    let left = value
+    for i in 0..13 { while left >= ROMAN[i] { out.push(signs[i]); left -= ROMAN[i] } }
+}

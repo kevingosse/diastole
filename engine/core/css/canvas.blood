@@ -1,0 +1,51 @@
+/// Colours and fonts that a script gives to a canvas as text.
+namespace css
+
+pub fn color_from(text: str) -> Option<dom.Color> {
+    let p = Parse {}
+    let names = Names {}
+    tokenize(text, mut p.tokens, mut names)
+    p.over(0, p.tokens.list.len())
+    let color = p.color()?
+    if p.done() { .Some(color) } else { .None }
+}
+
+@derive(Eq, Show) pub struct FontRequest {
+    pub families: str = "", pub weight: f32 = 400.0, pub italic: bool = false
+    /// In px.
+    pub size: f32 = 10.0, pub spacing: f32 = 0.0
+}
+
+/// The `font` shorthand, slant and weight, size and families, and a letter spacing.
+pub fn font_from(text: str, spacing: str) -> FontRequest {
+    let p = Parse {}
+    let names = Names {}
+    tokenize(text, mut p.tokens, mut names)
+    p.over(0, p.tokens.list.len())
+    let out = FontRequest {}
+    let under = Under {}
+    for _ in 0..4 {
+        let word = p.word().clone()
+        if word == "normal" || word == "small-caps" { p.at += 1 }
+        else if word == "italic" || word == "oblique" {
+            out.italic = true
+            p.at += 1
+        } else {
+            let before = p.at
+            if p.font_weight(400.0) is .Some(w) { out.weight = w } else {
+                p.at = before
+                break
+            }
+        }
+    }
+    if p.font_size(mut under) is .Some(px) { out.size = px }
+    if p.eat_slash() { let _ = p.line_height() }
+    if p.families(mut out.families).is_none() { out.families = "sans-serif" }
+
+    p.tokens.clear()
+    tokenize(spacing, mut p.tokens, mut names)
+    p.over(0, p.tokens.list.len())
+    p.env.em = out.size.to_f64()
+    out.spacing = p.spacing() ?? 0.0
+    out
+}

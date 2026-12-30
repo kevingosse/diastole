@@ -1,0 +1,405 @@
+/// The contract: which data, streams and commands the app offers its UI, and what their values look like.
+namespace core
+
+/// Why something was refused, in words for people and agents.
+pub struct Refused { pub why: str }
+
+pub enum Type {
+    Text, Number, Truth, Null
+    Literal { value: Json }
+    List { of: Box<Type> }
+    Record { of: Box<Type> }
+    Object { fields: Vec<Field> }
+    Union { of: Vec<Type> }
+    /// One of `Contract.types`.
+    Ref { id: u64 }
+}
+pub struct Field { pub name: str, pub kind: Type, pub optional: bool = false }
+
+/// All streams live in one block of floats, one after the other.
+pub struct Stream { pub name: str, pub length: u64, pub offset: u64 }
+/// `returns` is empty if nobody waits for an answer.
+pub struct Command { pub name: str, pub params: Vec<Field>, pub returns: Option<Type> }
+
+pub struct Contract {
+    pub json: Json, pub hash: str
+    names: Vec<str>, types: Vec<Type>
+    pub data: Vec<Field>, pub streams: Vec<Stream>, pub stream_floats: u64, pub commands: Vec<Command>
+}
+
+const DEEPEST_TYPE: u64 = 60
+const MOST_FLOATS: u64 = 16 << 20
+
+// ---- reading -------------------------------------------------------------------------------------------------------
+
+pub fn Contract.parse(text: [u8]) -> Contract fails { Refused } {
+    read_contract(text) catch { Refused { why } => fail Refused { why: "the contract is invalid: $why" } }
+}
+
+fn read_contract(text: [u8]) -> Contract fails { Refused } {
+    let json = parse_json(text) catch { e => fail Refused { why: e.text() } }
+    if json.num("format") != 1.0 { fail Refused { why: "'format' must be 1" } }
+    let hash = json.text("hash")
+    let .Object { members: all } = json else { fail Refused { why: "'format' must be 1" } }
+
+    // Types may refer to each other in any order, so all names have to be known before the first one is read.
+    let names: Vec<str> = [m.key.clone() for m in section(all, "types")]
+    let types: Vec<Type> = []
+    for m in section(all, "types") {
+        types.push(read_type(m.value, names, 0) catch { Refused { why } => fail Refused { why: "${m.key}: $why" } })
+    }
+    let sorted: Vec<u64> = [i for i in 0..names.len()]
+    sorted.sort_by { (a: u64, b: u64) -> Ordering => std.bytes.cmp(names[a], names[b]) }
+    for i in sorted {
+        let path: Vec<u64> = [i]
+        if is_endless(types, types[i], mut path) { fail Refused { why: "the type ${names[i]} only refers to itself" } }
+    }
+
+    let data = read_fields(section(all, "data"), .None, names, 0) catch { Refused { why } => fail Refused { why: "data: $why" } }
+
+    let streams: Vec<Stream> = []
+    let floats: u64 = 0
+    for m in section(all, "streams") {
+        let length = m.value.num("length")
+        if !(length >= 1.0) || length != length.floor() || length > MOST_FLOATS.to_f64() || floats + length.to_u64() > MOST_FLOATS {
+            fail Refused { why: "the stream ${m.key} needs a sensible length" }
+        }
+        streams.push(Stream { name: m.key.clone(), length: length.to_u64(), offset: floats })
+        floats += length.to_u64()
+    }
+
+    let commands: Vec<Command> = []
+    for m in section(all, "commands") {
+        commands.push(read_command(m, names) catch { Refused { why } => fail Refused { why: "the command ${m.key}: $why" } })
+    }
+    Contract { json, hash, names, types, data, streams, stream_floats: floats, commands }
+}
+
+/// The members of a part of the contract. Nothing, if it isn't there.
+fn section(all: [Member], name: str) -> [Member] {
+    for m in all { if m.key == name { if m.value is .Object { members } { return members } } }
+    all[0..0]
+}
+
+fn read_command(m: Member, names: [str]) -> Command fails { Refused } {
+    let params: Vec<Field> = []
+    if m.value.find("params") is .Some(list) { if list is .List { items } {
+        for p in items {
+            let name = p.text("name", "argument ${params.len() + 1}")
+            let .Some(kind) = p.find("type") else { fail Refused { why: "a parameter has no type" } }
+            params.push(Field { name, kind: read_type(kind, names, 0)?, optional: p.flag("optional") })
+        }
+    } }
+    let returns: Option<Type> = .None
+    if m.value.find("returns") is .Some(kind) { if !kind.is_null() { returns = .Some(read_type(kind, names, 0)?) } }
+    Command { name: m.key.clone(), params, returns }
+}
+
+fn read_fields(members: [Member], optional: Option<view Json>, names: [str], depth: u64) -> Vec<Field> fails { Refused } {
+    let out: Vec<Field> = []
+    for m in members {
+        let may_miss = false
+        if optional is .Some(list) { if list is .List { items } {
+            for name in items { if name is .Text { text } { if text == m.key { may_miss = true } } }
+        } }
+        out.push(Field { name: m.key.clone(), kind: read_type(m.value, names, depth + 1)?, optional: may_miss })
+    }
+    out
+}
+
+fn read_type(json: Json, names: [str], depth: u64) -> Type fails { Refused } {
+    let kind = json.text("k")
+    if depth > DEEPEST_TYPE { fail Refused { why: "a type is nested too deeply" } }
+    let of = json.find("of")
+    match kind {
+        "string" => .Text
+        "number" => .Number
+        "boolean" => .Truth
+        "null" => .Null
+        "literal" => .Literal { value: if json.find("value") is .Some(v) { v.to_owned() } else { Json.Null } }
+        "array" | "record" => {
+            let .Some(inner) = of else { fail Refused { why: "'$kind' needs 'of'" } }
+            let one = Box.new(read_type(inner, names, depth + 1)?)
+            if kind == "array" { .List { of: one } } else { .Record { of: one } }
+        }
+        "union" => {
+            let all: Vec<Type> = []
+            if of is .Some(list) { if list is .List { items } { for t in items { all.push(read_type(t, names, depth + 1)?) } } }
+            if all.is_empty() { fail Refused { why: "'union' needs a list in 'of'" } }
+            .Union { of: all }
+        }
+        "object" => {
+            if json.find("fields") is .Some(fields) { if fields is .Object { members } {
+                return .Object { fields: read_fields(members, json.find("optional"), names, depth)? }
+            } }
+            fail Refused { why: "'object' needs 'fields'" }
+        }
+        "ref" => {
+            let name = json.text("name")
+            for i in 0..names.len { if names[i] == name { return .Ref { id: i } } }
+            fail Refused { why: "unknown type '$name'" }
+        }
+        _ => fail Refused { why: "unknown kind of type '$kind'" }
+    }
+}
+
+/// True if a type leads back to itself without an object or an array in between. No value has such a type, and checking
+/// one would never end.
+fn is_endless(types: [Type], t: Type, mut path: Vec<u64>) -> bool {
+    match t {
+        .Union { of } => { for one in of { if is_endless(types, one, mut path) { return true } }; false }
+        .Ref { id } => {
+            if path.contains(id) { return true }
+            path.push(id)
+            let endless = is_endless(types, types[id], mut path)
+            path.truncate(path.len() - 1)
+            endless
+        }
+        _ => false
+    }
+}
+
+// ---- asking --------------------------------------------------------------------------------------------------------
+
+pub fn Contract.find_data(c: Contract, name: str) -> Option<view Type> {
+    for d in c.data { if d.name == name { return .Some(d.kind) } }
+    .None
+}
+pub fn Contract.find_stream(c: Contract, name: str) -> Option<view Stream> {
+    for s in c.streams { if s.name == name { return .Some(s) } }
+    .None
+}
+/// The number of a command.
+pub fn Contract.find_command(c: Contract, name: str) -> Option<u64> { c.commands.find_index { x => x.name == name } }
+
+/// What a UI uses but the app doesn't offer, as a sentence. Empty if everything is there.
+pub fn Contract.missing_for(c: Contract, uses: Uses) -> str {
+    let list: Vec<str> = []
+    for name in uses.data { if c.find_data(name) is .None { list.push("data '$name'") } }
+    for name in uses.streams { if c.find_stream(name) is .None { list.push("stream '$name'") } }
+    for name in uses.commands { if c.find_command(name) is .None { list.push("command '$name'") } }
+    if list.is_empty() { "" } else { "it uses what this app doesn't offer: ${std.text.join(list, ", ")}" }
+}
+
+fn Contract.resolve(c: Contract, t: view Type) -> view Type {
+    let at = t
+    while at is .Ref { id } { at = c.types[id] }
+    at
+}
+
+fn Contract.describe(c: Contract, t: Type) -> str {
+    match t {
+        .Text => "a string", .Number => "a number", .Truth => "a boolean", .Null => "null"
+        .Literal { value } => value.to_text()
+        .List { .. } => "an array"
+        .Object { .. } | .Record { .. } => "an object"
+        .Ref { id } => c.describe(c.types[id])
+        .Union { of } => {
+            let text = ""
+            for i in 0..of.len() {
+                if i > 0 { text.push(if i + 1 == of.len() { " or " } else { ", " }) }
+                text.push(c.describe(of[i]))
+            }
+            text
+        }
+    }
+}
+
+fn describe_value(v: Json) -> str {
+    match v {
+        .Null => "null", .Bool { .. } => "a boolean", .List { .. } => "an array", .Object { .. } => "an object"
+        .Number { .. } => v.to_text()
+        .Text { text } => if text.len() > 40 { "a string of ${text.len()} bytes" } else { v.to_text() }
+    }
+}
+
+// ---- checking ------------------------------------------------------------------------------------------------------
+
+struct Matcher {
+    /// Matching can branch at every union. The budget stops a value that was made to take forever.
+    budget: i64 = 2000000
+    /// The place inside the value, for messages.
+    place: Vec<u8> = []
+    error: str = ""
+}
+
+fn Matcher.place_text(m: Matcher) -> str { std.text.from_utf8_lossy(m.place) }
+
+fn Matcher.refuse(mut m: Matcher, c: Contract, t: Type, v: Json) -> bool {
+    m.error = "${m.place_text()} should be ${c.describe(t)}, not ${describe_value(v)}"
+    false
+}
+
+fn Matcher.fits(mut m: Matcher, c: Contract, t: Type, v: Json) -> bool {
+    m.budget -= 1
+    if m.budget < 0 {
+        m.error = "${m.place_text()} is too complex to check"
+        return false
+    }
+    match t {
+        .Text => v is .Text { .. } || m.refuse(c, t, v)
+        .Number => v is .Number { .. } || m.refuse(c, t, v)
+        .Truth => v is .Bool { .. } || m.refuse(c, t, v)
+        .Null => v is .Null || m.refuse(c, t, v)
+        .Literal { value } => same(v, value) || m.refuse(c, t, v)
+        .Ref { id } => m.fits(c, c.types[id], v)
+        .List { of } => {
+            let .List { items } = v else { return m.refuse(c, t, v) }
+            let length = m.place.len()
+            for i in 0..items.len() {
+                m.place.push('[')
+                m.place.push_u64(i)
+                m.place.push(']')
+                if !m.fits(c, of.get(), items[i]) { return false }
+                m.place.truncate(length)
+            }
+            true
+        }
+        .Record { of } => {
+            let .Object { members } = v else { return m.refuse(c, t, v) }
+            let length = m.place.len()
+            for one in members {
+                m.place.push('.')
+                m.place.push_str(one.key)
+                if !m.fits(c, of.get(), one.value) { return false }
+                m.place.truncate(length)
+            }
+            true
+        }
+        .Object { fields } => {
+            if !v.is_object() { return m.refuse(c, t, v) }
+            let length = m.place.len()
+            for f in fields {
+                let .Some(inner) = v.find(f.name) else {
+                    if f.optional { continue }
+                    m.error = "${m.place_text()} has no '${f.name}'"
+                    return false
+                }
+                m.place.push('.')
+                m.place.push_str(f.name)
+                if !m.fits(c, f.kind, inner) { return false }
+                m.place.truncate(length)
+            }
+            true
+        }
+        .Union { of } => {
+            let place = m.place.clone()
+            let closest = ""  // the message of an alternative that failed deeper inside says more
+            for one in of {
+                if m.fits(c, one, v) { return true }
+                if m.budget < 0 { return false }
+                if m.place.len() > place.len() && closest.is_empty() { closest = m.error.clone() }
+                m.place = place.clone()
+            }
+            if closest.is_empty() { return m.refuse(c, t, v) }
+            m.error = closest
+            false
+        }
+    }
+}
+
+/// Removes everything the type doesn't name from a value that matches it.
+fn Matcher.strip(mut m: Matcher, c: Contract, raw: Type, mut v: Json) {
+    match c.resolve(raw) {
+        .List { of } => {
+            let items = v.take_items()
+            for i in 0..items.len() { m.strip(c, of.get(), mut items[i]) }
+            v = Json.List { items }
+        }
+        .Record { of } => {
+            let members = v.take_members()
+            for i in 0..members.len() { m.strip(c, of.get(), mut members[i].value) }
+            v = Json.Object { members }
+        }
+        .Object { fields } => {
+            let members = v.take_members()
+            members.retain { one => fields.any { f => f.name == one.key } }
+            for i in 0..members.len() { for f in fields { if f.name == members[i].key { m.strip(c, f.kind, mut members[i].value) } } }
+            v = Json.Object { members }
+        }
+        .Union { of } => for one in of { if m.fits(c, one, v) { m.strip(c, one, mut v); return } }
+        _ => {}
+    }
+}
+
+fn Contract.accepts_null(c: Contract, raw: Type) -> bool {
+    match c.resolve(raw) {
+        .Null => true
+        .Literal { value } => value.is_null()
+        .Union { of } => { for one in of { if c.accepts_null(one) { return true } }; false }
+        _ => false
+    }
+}
+
+/// Checks a value against a type. `what` names the value in the message: "id should be a string, not a number".
+pub fn Contract.check(c: Contract, t: Type, v: Json, what: str) fails { Refused } {
+    let m = Matcher { place: std.bytes.of_str(what) }
+    if !m.fits(c, t, v) { fail Refused { why: m.error } }
+}
+
+/// The same for a value that goes to a place inside a data member.
+pub fn Contract.check_at(c: Contract, path: [Step], v: Json) fails { Refused } {
+    let name = member_of(path)
+    let .Some(kind) = c.find_data(name) else { fail Refused { why: "the contract has no data called '$name'" } }
+    let m = Matcher { place: std.bytes.of_str(name) }
+    if !m.fits_at(c, kind, path, 1, v) { fail Refused { why: m.error } }
+}
+
+fn Matcher.fits_at(mut m: Matcher, c: Contract, raw: Type, path: [Step], at: u64, v: Json) -> bool {
+    let t = c.resolve(raw)
+    if at == path.len { return m.fits(c, t, v) }
+    if t is .Union { of } {
+        let place = m.place.clone()
+        for one in of {
+            m.place = place.clone()
+            if m.fits_at(c, one, path, at + 1 - 1, v) { return true }
+        }
+        return false
+    }
+    // The step as it stands in a path: with a point before a name.
+    let said: Vec<u8> = []
+    if path[at] is .Name { .. } { said.push('.') }
+    let bare: Vec<u8> = []
+    write_step(mut bare, path[at])
+    said.push_bytes(bare)
+    match (t, path[at]) {
+        (.List { of }, .Index { .. }) => { m.place.push_bytes(said); m.fits_at(c, of.get(), path, at + 1, v) }
+        (.Record { of }, .Name { .. }) => { m.place.push_bytes(said); m.fits_at(c, of.get(), path, at + 1, v) }
+        (.Object { fields }, .Name { text }) => {
+            if fields.find_index({ f => f.name == text }) is .Some(i) {
+                m.place.push_bytes(said)
+                return m.fits_at(c, fields[i].kind, path, at + 1, v)
+            }
+            m.nothing_at(said)
+        }
+        _ => m.nothing_at(said)
+    }
+}
+fn Matcher.nothing_at(mut m: Matcher, said: [u8]) -> bool {
+    m.error = "the contract has nothing at ${m.place_text()}${std.text.from_utf8_lossy(said)}"
+    false
+}
+
+/// Checks what a UI passes to a command, and leaves only what the contract names: the app never sees anything else.
+pub fn Contract.check_call(c: Contract, command: Command, mut args: Json) fails { Refused } {
+    let name = command.name.clone()
+    if !(args is .List { .. }) { fail Refused { why: "the arguments of $name() must be an array" } }
+    let list = args.take_items()
+    let count = command.params.len()
+    if list.len() > count { fail Refused { why: "$name() takes $count arguments, not ${list.len()}" } }
+    let m = Matcher {}
+    for i in 0..count {
+        let param = command.params[i]
+        // JSON has no undefined: play(undefined) arrives as play(null).
+        if i >= list.len() || (list[i].is_null() && !c.accepts_null(param.kind)) {
+            if param.optional { continue }
+            fail Refused { why: "$name() needs '${param.name}'" }
+        }
+        m.place = std.bytes.of_str("$name(): ${param.name}")
+        if !m.fits(c, param.kind, list[i]) { fail Refused { why: m.error } }
+        m.strip(c, param.kind, mut list[i])
+    }
+    // An absent argument at the end is left out, so that the app doesn't have to know about null.
+    while !list.is_empty() && list[list.len() - 1].is_null() && !c.accepts_null(command.params[list.len() - 1].kind) { list.truncate(list.len() - 1) }
+    args = Json.List { items: list }
+}

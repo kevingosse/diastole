@@ -1,0 +1,525 @@
+/// Selectors: parsing and the flat form they are matched in (selectors-4).
+namespace css
+
+/// One condition on an element.
+@derive(Copy, Eq, Show) pub enum Test {
+    /// Hashes, see `hash`.
+    Tag(u64), Id(u64), Class(u64)
+    /// Index into `Selectors.attrs`.
+    Attr(u32)
+    /// `dom.Node.state` bits, all of them.
+    State(u32)
+    Enabled, PlaceholderShown, Root, Empty
+    /// A link that leads somewhere.
+    Link
+    /// A checkbox that's neither on nor off, and progress nobody knows.
+    Indeterminate
+    /// A form control that has to be filled in, or one that needn't.
+    Required(bool)
+    /// Whether text can be typed here.
+    Editable(bool)
+    /// Index into `Selectors.attrs`: the value there is a list of languages.
+    Lang(u32)
+    /// The `dir` attribute, from the element or above it, says rtl.
+    RightToLeft(bool)
+    /// Part of an SVG drawing.
+    Svg
+    /// The element a relative selector in :has() starts from.
+    Scope
+    /// Position a*n + b among the siblings, or among those with the same tag.
+    /// `of`: only those that match this list + 1 count.
+    Nth { a: i32, b: i32, last: bool, of_type: bool, of: u32 }
+    /// Indices into `Selectors.lists`.
+    Is(u32), Not(u32), Has(u32)
+    Never
+}
+
+@derive(Copy, Eq, Show) pub enum AttrOp { Exists, Equals, Word, Dash, Starts, Ends, Contains }
+pub struct AttrTest { pub name: str, pub op: AttrOp = .Exists, pub value: str = "", pub any_case: bool = false }
+
+/// How a compound relates to the one on its left.
+@derive(Copy, Eq, Show) pub enum Link { None, Descendant, Child, Next, Following }
+
+/// `.a.b:hover`: a range of tests.
+@derive(Copy) pub struct Compound { pub from: u32, pub to: u32, pub link: Link = .None }
+
+@derive(Copy, Eq, Show) pub enum Pseudo {
+    None, Before, After, Placeholder
+    /// Its rules are about the element itself: see `selected`.
+    Selection
+    /// `dom.Node.parts`: see PART_TAGS.
+    Scrollbar, ScrollbarTrack, ScrollbarThumb, SliderTrack, SliderThumb
+}
+
+/// Compounds `from..to`, from right to left: the first one describes the element itself.
+@derive(Copy) pub struct Selector {
+    pub from: u32, pub to: u32, pub weight: u32 = 0, pub pseudo: Pseudo = .None
+    /// `dom.Node.state` bits of the part itself: `::-webkit-scrollbar-thumb:hover`.
+    pub part_state: u32 = 0
+}
+
+@derive(Copy, Eq) pub struct Span { pub from: u32 = 0, pub to: u32 = 0 }
+
+pub struct Selectors {
+    pub list: Vec<Selector> = [], pub compounds: Vec<Compound> = [], pub tests: Vec<Test> = [], pub attrs: Vec<AttrTest> = []
+    /// Ranges of `list`: the arguments of :is(), :not() and :has().
+    pub lists: Vec<Span> = []
+}
+
+/// Nested rules can multiply. Past this many selectors, further ones are dropped.
+const MOST_SELECTORS: u64 = 60000
+const MOST_TESTS: u64 = 400000
+/// Matching goes one level deeper for each compound, and for each list inside of another one.
+const LONGEST_SELECTOR: u64 = 60
+const DEEPEST_LIST: u32 = 12
+
+/// Specificity: ids, classes, types.
+priv fn weigh(ids: u32, classes: u32, types: u32) -> u32 { (std.num.min(ids, 1023) << 20) | (std.num.min(classes, 1023) << 10) | std.num.min(types, 1023) }
+
+priv fn add_weights(a: u32, b: u32) -> u32 { weigh((a >> 20) + (b >> 20), ((a >> 10) & 1023) + ((b >> 10) & 1023), (a & 1023) + (b & 1023)) }
+
+/// While a selector is read, its compounds from left to right. Their tests are already in place.
+priv struct Draft {
+    compounds: Vec<Compound>, weight: u32, pseudo: Pseudo, nested: bool, part_state: u32 = 0
+    /// Where the tests of the compound being read start.
+    start: u32 = 0
+}
+
+/// Reads a comma-separated list of selectors up to `p.end`. `parent` is what `&` stands for.
+/// With `relative` a selector may start with a combinator, and :scope is put in front of it.
+/// .None when one of them is invalid, which makes the whole list invalid. With `forgiving` that one is left out.
+pub fn Selectors.read(mut s: Selectors, mut p: Parse, parent: Option<Span>, relative: bool, forgiving: bool) -> Option<Span> {
+    let out: Vec<Selector> = []
+    while true {
+        let ok = read_one(mut s, mut p, parent, relative, mut out)
+        if !ok {
+            if !forgiving { return .None }
+            p.skip_argument()
+        } else if !p.done() && !(p.peek().kind is .Comma | .CloseParen) {
+            if !forgiving { return .None }
+            p.skip_argument()
+        }
+        if !p.eat(.Comma) { break }
+    }
+    // Written at the end, because reading the arguments of :is() adds to the list as well.
+    let from = s.list.len().to_u32()
+    for x in out { if s.list.len() < MOST_SELECTORS { s.list.push(x) } }
+    .Some(Span { from, to: s.list.len().to_u32() })
+}
+
+priv fn read_one(mut s: Selectors, mut p: Parse, parent: Option<Span>, relative: bool, mut out: Vec<Selector>) -> bool {
+    let d = Draft { compounds: [], weight: 0, pseudo: .None, nested: false }
+    let link: Link = combinator(mut p)
+    // Which compounds contain `&`: the tests are left out and filled in below.
+    let holes: Vec<u64> = []
+    if !(link is .None) {
+        if parent.is_none() && !relative { return false }
+        d.compounds.push(Compound { from: 0, to: 0 })
+        if parent.is_some() { holes.push(0) } else {
+            d.compounds[0].from = s.tests.len().to_u32()
+            s.tests.push(.Scope)
+            d.compounds[0].to = s.tests.len().to_u32()
+        }
+    } else if relative {
+        let from = s.tests.len().to_u32()
+        s.tests.push(.Scope)
+        d.compounds.push(Compound { from, to: from + 1 })
+        link = .Descendant
+    }
+    while true {
+        if s.tests.len() > MOST_TESTS { return false }
+        d.start = s.tests.len().to_u32()
+        let hole = false
+        if !read_compound(mut s, mut p, parent, mut d, mut hole) { return false }
+        if hole { holes.push(d.compounds.len()) }
+        d.compounds.push(Compound { from: d.start, to: s.tests.len().to_u32(), link })
+        if d.compounds.len() > LONGEST_SELECTOR { return false }
+        let t = p.peek()
+        if p.done() || t.kind is .Comma | .CloseParen { break }
+        if !(d.pseudo is .None) { return false }
+        link = combinator(mut p)
+        if link is .None { if t.spaced { link = .Descendant } else { return false } }
+    }
+    let .Some(outer) = parent else {
+        if holes.len() > 0 {
+            // `&` outside of a nested rule is the root.
+            for h in holes { d.compounds[h] = with_test(mut s, d.compounds[h], .Root) }
+        }
+        finish(mut s, d, d.weight, mut out)
+        return true
+    }
+    if holes.len() == 0 && !relative {
+        // No `&`: the parent comes in front.
+        d.compounds[0].link = .Descendant
+        d.compounds.push(Compound { from: 0, to: 0 })
+        let n = d.compounds.len()
+        let i = n - 1
+        while i > 0 {
+            let moved = d.compounds[i - 1]
+            d.compounds[i] = moved
+            i -= 1
+        }
+        d.compounds[0] = Compound { from: 0, to: 0 }
+        holes.push(0)
+    }
+    if holes.len() == 0 {
+        finish(mut s, d, d.weight, mut out)
+        return true
+    }
+    let heaviest: u32 = 0
+    for i in outer.from.to_u64()..outer.to.to_u64() { if s.list[i].weight > heaviest && s.list[i].pseudo is .None { heaviest = s.list[i].weight } }
+    let weight = d.weight
+    for h in holes { weight = add_weights(weight, heaviest) }
+    if holes.len() == 1 && holes[0] == 0 {
+        // The usual case: the parent's compounds simply go in front.
+        for i in outer.from.to_u64()..outer.to.to_u64() {
+            let o = s.list[i]
+            if !(o.pseudo is .None) { continue }
+            if out.len() + s.list.len() > MOST_SELECTORS || s.tests.len() > MOST_TESTS { return true }
+            let all: Vec<Compound> = []
+            let k = o.to
+            while k > o.from {
+                k -= 1
+                all.push(s.compounds[k.to_u64()])
+            }
+            let last = all.len() - 1
+            if d.compounds[0].from != d.compounds[0].to { all[last] = joined(mut s, all[last], d.compounds[0]) }
+            for c in d.compounds[1..] { all.push(c) }
+            if all.len() > LONGEST_SELECTOR { continue }
+            finish(mut s, Draft { compounds: move all, weight: 0, pseudo: d.pseudo, nested: true, part_state: d.part_state }, weight, mut out)
+        }
+        return true
+    }
+    let list = s.lists.len().to_u32()
+    s.lists.push(outer)
+    for h in holes { d.compounds[h] = with_test(mut s, d.compounds[h], .Is(list)) }
+    finish(mut s, d, weight, mut out)
+    true
+}
+
+/// A copy of a compound with one more test.
+priv fn with_test(mut s: Selectors, c: Compound, t: Test) -> Compound {
+    let from = s.tests.len().to_u32()
+    for i in c.from.to_u64()..c.to.to_u64() { s.tests.push(s.tests[i]) }
+    s.tests.push(t)
+    Compound { from, to: s.tests.len().to_u32(), link: c.link }
+}
+
+/// One compound with the tests of both, linked like the first.
+priv fn joined(mut s: Selectors, a: Compound, b: Compound) -> Compound {
+    let from = s.tests.len().to_u32()
+    for i in a.from.to_u64()..a.to.to_u64() { s.tests.push(s.tests[i]) }
+    for i in b.from.to_u64()..b.to.to_u64() { s.tests.push(s.tests[i]) }
+    Compound { from, to: s.tests.len().to_u32(), link: a.link }
+}
+
+/// Stores the compounds in matching order.
+priv fn finish(mut s: Selectors, d: Draft, weight: u32, mut out: Vec<Selector>) {
+    let from = s.compounds.len().to_u32()
+    let i = d.compounds.len()
+    while i > 0 {
+        i -= 1
+        s.compounds.push(d.compounds[i])
+    }
+    out.push(Selector { from, to: s.compounds.len().to_u32(), weight, pseudo: d.pseudo, part_state: d.part_state })
+}
+
+priv fn combinator(mut p: Parse) -> Link {
+    let t = p.peek()
+    if !(t.kind is .Delim) { return .None }
+    let link: Link = match t.bits.to_u8() { '>' => .Child, '+' => .Next, '~' => .Following, _ => return .None }
+    p.at += 1
+    link
+}
+
+/// Reads `.a#b[c]:d` into `s.tests`. `hole` tells that there was a `&`.
+priv fn read_compound(mut s: Selectors, mut p: Parse, parent: Option<Span>, mut d: Draft, mut hole: bool) -> bool {
+    let first = true
+    while !p.done() {
+        let t = p.peek()
+        if !first && t.spaced { break }
+        match t.kind {
+            .Word => {
+                if !first { return false }
+                s.tests.push(.Tag(hash(p.tokens.word(t))))
+                d.weight = add_weights(d.weight, 1)
+                p.at += 1
+            }
+            .Hash => {
+                s.tests.push(.Id(hash(p.tokens.said(t))))
+                d.weight = add_weights(d.weight, 1 << 20)
+                p.at += 1
+            }
+            .OpenSquare => {
+                p.at += 1
+                if !read_attribute(mut s, mut p) { return false }
+                d.weight = add_weights(d.weight, 1 << 10)
+            }
+            .Colon => {
+                p.at += 1
+                if !read_pseudo(mut s, mut p, parent, mut d) { return false }
+            }
+            .Delim => {
+                match t.bits.to_u8() {
+                    '*' => {
+                        if !first { return false }
+                        p.at += 1
+                        // `*|a`: in any namespace.
+                        if p.peek().is_delim('|') && !p.peek().spaced && !p.ahead(1).spaced && (p.ahead(1).kind is .Word || p.ahead(1).is_delim('*')) { p.at += 1; continue }
+                    }
+                    '&' => { hole = true; p.at += 1 }
+                    '.' => {
+                        let name = p.ahead(1)
+                        if !(name.kind is .Word) || name.spaced { return false }
+                        s.tests.push(.Class(hash(p.tokens.said(name))))
+                        d.weight = add_weights(d.weight, 1 << 10)
+                        p.at += 2
+                    }
+                    // `|a`: in no namespace, where nothing is. Names of namespaces would have to be declared first.
+                    '|' => { if !first { return false }; s.tests.push(.Never); p.at += 1; continue }
+                    _ => { if first { return false }; break }
+                }
+            }
+            _ => { if first { return false }; break }
+        }
+        first = false
+    }
+    !first
+}
+
+/// `[name op "value" i]`, behind the bracket.
+priv fn read_attribute(mut s: Selectors, mut p: Parse) -> bool {
+    // `[*|href]`
+    if p.peek().is_delim('*') && p.ahead(1).is_delim('|') { p.at += 2 }
+    let name = p.word().to_owned()
+    if name == "" { return false }
+    p.at += 1
+    let a = AttrTest { any_case: name == "type", name }
+    if !p.eat(.CloseSquare) {
+        let t = p.peek()
+        if !(t.kind is .Delim) { return false }
+        a.op = match t.bits.to_u8() { '=' => .Equals, '~' => .Word, '|' => .Dash, '^' => .Starts, '$' => .Ends, '*' => .Contains, _ => return false }
+        p.at += 1
+        if !(a.op is .Equals) {
+            if !p.peek().is_delim('=') { return false }
+            p.at += 1
+        }
+        let v = p.peek()
+        if !(v.kind is .Word | .Quoted) { return false }
+        a.value = p.tokens.said(v).to_owned()
+        p.at += 1
+        if p.word() == "i" { a.any_case = true; p.at += 1 } else if p.word() == "s" { a.any_case = false; p.at += 1 }
+        if !p.eat(.CloseSquare) { return false }
+    }
+    s.tests.push(.Attr(s.attrs.len().to_u32()))
+    s.attrs.push(move a)
+    true
+}
+
+/// What follows a colon.
+priv fn read_pseudo(mut s: Selectors, mut p: Parse, parent: Option<Span>, mut d: Draft) -> bool {
+    let t = p.peek()
+    if t.kind is .Colon {
+        p.at += 1
+        let name = p.peek()
+        if !(name.kind is .Word | .Function) { return false }
+        let word = p.tokens.word(name)
+        d.weight = add_weights(d.weight, 1)
+        d.pseudo = match word {
+            "before" => .Before, "after" => .After, "placeholder" | "-webkit-input-placeholder" => .Placeholder, "selection" => .Selection
+            "-webkit-scrollbar" => .Scrollbar, "-webkit-scrollbar-track" => .ScrollbarTrack, "-webkit-scrollbar-thumb" => .ScrollbarThumb
+            "-webkit-slider-runnable-track" => .SliderTrack, "-webkit-slider-thumb" => .SliderThumb
+            _ => .None
+        }
+        if d.pseudo is .None {
+            // A pseudo-element that is never drawn. Only browsers' own prefixed names are valid without being known.
+            if !(word.starts_with("-webkit-") || word is "marker" | "backdrop" | "first-line" | "first-letter" | "file-selector-button" | "cue" | "highlight" | "part" | "slotted"
+                | "view-transition" | "view-transition-group" | "view-transition-image-pair" | "view-transition-old" | "view-transition-new" | "details-content" | "target-text" | "spelling-error" | "grammar-error"
+                | "scroll-marker" | "scroll-marker-group" | "scroll-button" | "checkmark" | "picker" | "picker-icon" | "column") { return false }
+            s.tests.push(.Never)
+        }
+        p.at += 1
+        if name.kind is .Function {
+            p.skip_argument()
+            while p.eat(.Comma) { p.skip_argument() }
+            if !p.close() { return false }
+        }
+        return true
+    }
+    let of_part = part_number(d.pseudo).is_some()
+    if t.kind is .Function {
+        if !of_part { return read_function(mut s, mut p, parent, mut d) }
+        s.tests.push(.Never)
+        p.at += 1
+        p.skip_argument()
+        while p.eat(.Comma) { p.skip_argument() }
+        return p.close()
+    }
+    if !(t.kind is .Word) { return false }
+    let word = p.tokens.word(t)
+    if of_part {
+        // What follows a part is about the part, not about the element.
+        match word {
+            "hover" => { d.part_state |= dom.HOVER }
+            "active" => { d.part_state |= dom.ACTIVE }
+            // Both scrollbars of an element share one set of parts, which is that of the vertical one.
+            "vertical" | "enabled" => {}
+            "horizontal" | "disabled" | "focus" | "focus-visible" | "focus-within" | "window-inactive" | "increment" | "decrement" | "start" | "end" | "double-button" | "single-button" | "no-button"
+                | "corner-present" => s.tests.push(.Never)
+            _ => return false
+        }
+        d.weight = add_weights(d.weight, 1 << 10)
+        p.at += 1
+        return true
+    }
+    let condition: Test = match word {
+        "before" | "after" => {
+            d.pseudo = if word == "before" { .Before } else { .After }
+            d.weight = add_weights(d.weight, 1)
+            p.at += 1
+            return true
+        }
+        "hover" => .State(dom.HOVER), "active" => .State(dom.ACTIVE), "focus" => .State(dom.FOCUS), "focus-visible" => .State(dom.FOCUS_VISIBLE)
+        "focus-within" => .State(dom.FOCUS_WITHIN), "disabled" => .State(dom.DISABLED), "checked" => .State(dom.CHECKED), "enabled" => .Enabled
+        "placeholder-shown" => .PlaceholderShown, "root" => .Root, "scope" => .Root, "empty" => .Empty, "-svg-child" => .Svg
+        "first-child" => .Nth { a: 0, b: 1, last: false, of_type: false, of: 0 }, "last-child" => .Nth { a: 0, b: 1, last: true, of_type: false, of: 0 }
+        "first-of-type" => .Nth { a: 0, b: 1, last: false, of_type: true, of: 0 }, "last-of-type" => .Nth { a: 0, b: 1, last: true, of_type: true, of: 0 }
+        "only-child" | "only-of-type" => {
+            let of_type = word == "only-of-type"
+            s.tests.push(.Nth { a: 0, b: 1, last: false, of_type, of: 0 })
+            .Nth { a: 0, b: 1, last: true, of_type, of: 0 }
+        }
+        "link" | "any-link" | "-webkit-any-link" => .Link, "indeterminate" => .Indeterminate, "required" => .Required(true), "optional" => .Required(false)
+        "read-write" => .Editable(true), "read-only" => .Editable(false)
+        "open" => { s.attrs.push(AttrTest { name: "open" }); .Attr(s.attrs.len().to_u32() - 1) }
+        "defined" => .Is(always(mut s))
+        "visited" | "target" | "target-within" | "autofill" | "-webkit-autofill" | "default" | "valid" | "invalid" | "user-valid" | "user-invalid"
+            | "in-range" | "out-of-range" | "modal" | "popover-open" | "fullscreen" | "picture-in-picture" | "playing" | "paused" | "muted" | "seeking" | "stalled" | "buffering" | "volume-locked"
+            | "host" | "active-view-transition" | "current" | "past" | "future" | "closed" | "interest-source" | "target-current" => .Never
+        _ => { if !word.starts_with("-webkit-") { return false }; .Never }
+    }
+    s.tests.push(condition)
+    d.weight = add_weights(d.weight, 1 << 10)
+    p.at += 1
+    true
+}
+
+/// The index of a list with one selector that matches everything.
+priv fn always(mut s: Selectors) -> u32 {
+    let at = s.tests.len().to_u32()
+    let c = s.compounds.len().to_u32()
+    s.compounds.push(Compound { from: at, to: at })
+    let from = s.list.len().to_u32()
+    s.list.push(Selector { from: c, to: c + 1 })
+    s.lists.push(Span { from, to: from + 1 })
+    s.lists.len().to_u32() - 1
+}
+
+/// Selectors read since `before` have put their tests behind those of the compound around them, which has to go on
+/// without a gap: its tests are repeated at the end.
+priv fn regroup(mut s: Selectors, mut d: Draft, before: u64) {
+    let from = d.start.to_u64()
+    d.start = s.tests.len().to_u32()
+    for i in from..before { s.tests.push(s.tests[i]) }
+}
+
+/// `:not(`, `:nth-child(` and so on.
+priv fn read_function(mut s: Selectors, mut p: Parse, parent: Option<Span>, mut d: Draft) -> bool {
+    let name = p.function().to_owned()
+    p.at += 1
+    match name {
+        "is" | "where" | "not" | "has" | "-webkit-any" => {
+            if p.depth >= DEEPEST_LIST { return false }
+            p.depth += 1
+            let has = name == "has"
+            let before = s.tests.len()
+            let list = s.read(mut p, if has { Option.None } else { parent }, has, !(name == "not") && !has)
+            p.depth -= 1
+            regroup(mut s, mut d, before)
+            let .Some(span) = list else { return false }
+            let heaviest: u32 = 0
+            for i in span.from.to_u64()..span.to.to_u64() { if s.list[i].weight > heaviest { heaviest = s.list[i].weight } }
+            if name != "where" { d.weight = add_weights(d.weight, heaviest) }
+            let at = s.lists.len().to_u32()
+            s.lists.push(span)
+            s.tests.push(match name { "not" => .Not(at), "has" => .Has(at), _ => .Is(at) })
+        }
+        "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
+            let .Some((a, b)) = read_nth(mut p) else { return false }
+            let of: u32 = 0
+            if p.eat_word("of") {
+                if p.depth >= DEEPEST_LIST { return false }
+                p.depth += 1
+                let before = s.tests.len()
+                let list = s.read(mut p, parent, false, false)
+                p.depth -= 1
+                regroup(mut s, mut d, before)
+                let .Some(span) = list else { return false }
+                s.lists.push(span)
+                of = s.lists.len().to_u32()
+            }
+            s.tests.push(.Nth { a, b, last: name is "nth-last-child" | "nth-last-of-type", of_type: name is "nth-of-type" | "nth-last-of-type", of })
+            d.weight = add_weights(d.weight, 1 << 10)
+        }
+        "dir" => {
+            s.tests.push(match p.word() { "ltr" => .RightToLeft(false), "rtl" => .RightToLeft(true), _ => .Never })
+            if !(p.peek().kind is .Word) { return false }
+            p.at += 1
+            d.weight = add_weights(d.weight, 1 << 10)
+        }
+        "lang" => {
+            let list = ""
+            while true {
+                let t = p.peek()
+                if !(t.kind is .Word | .Quoted) { return false }
+                if list != "" { list.push(",") }
+                let one = p.tokens.said(t).to_owned()
+                list.push(std.text.ascii_lower_str(one))
+                p.at += 1
+                if !p.eat(.Comma) { break }
+            }
+            s.tests.push(.Lang(s.attrs.len().to_u32()))
+            s.attrs.push(AttrTest { name: "lang", value: move list })
+            d.weight = add_weights(d.weight, 1 << 10)
+        }
+        "host" | "host-context" | "state" | "active-view-transition-type" => { s.tests.push(.Never); p.skip_argument() }
+        _ => return false
+    }
+    p.close()
+}
+
+/// An+B. The tokenizer splits these in odd places, so they are put together again first.
+priv fn read_nth(mut p: Parse) -> Option<(i32, i32)> {
+    let text = ""
+    while !p.done() && !(p.peek().kind is .CloseParen) && p.word() != "of" && text.len() < 40 {
+        text.push(p.tokens.said(p.peek()))
+        p.at += 1
+    }
+    let lower = std.text.ascii_lower_str(text)
+    if lower == "odd" { return .Some((2, 1)) }
+    if lower == "even" { return .Some((2, 0)) }
+    let b: [u8] = lower
+    let n = b.len()
+    for i in 0..b.len() { if b[i] == 'n' { n = i; break } }
+    if n == b.len() { return .Some((0, small_integer(lower, 0, n)?)) }
+    let a: i32 = if n == 0 || n == 1 && b[0] == '+' { 1 } else if n == 1 && b[0] == '-' { -1 } else { small_integer(lower, 0, n)? }
+    if n + 1 == b.len() { return .Some((a, 0)) }
+    if !(b[n + 1] == '+' || b[n + 1] == '-') { return .None }
+    .Some((a, small_integer(lower, n + 1, b.len())?))
+}
+
+/// An integer with an optional sign, held to a million.
+priv fn small_integer(text: str, from: u64, to: u64) -> Option<i32> {
+    let b: [u8] = text
+    let i = from
+    let negative = false
+    if i < to && (b[i] == '+' || b[i] == '-') { negative = b[i] == '-'; i += 1 }
+    if i == to { return .None }
+    let x: i32 = 0
+    while i < to {
+        if b[i] < '0' || b[i] > '9' { return .None }
+        x = std.num.min(x * 10 + (b[i] - '0').to_i32(), 1000000)
+        i += 1
+    }
+    .Some(if negative { -x } else { x })
+}

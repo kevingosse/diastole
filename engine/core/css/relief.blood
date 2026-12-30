@@ -1,0 +1,58 @@
+/// Borders that look raised or sunken. `dom.Style` has them as solid ones: here two sides get a lighter colour than the
+/// declared one, and the other two a darker one. The rule was measured in Chromium with 5,120 colours.
+namespace css
+
+@derive(Copy, Eq, Show) pub enum Relief {
+    Flat, Inset, Outset
+    /// Two halves in reality. These have the colours of the outer one.
+    Groove, Ridge
+}
+
+fn relief_of(word: str) -> Relief { match word { "inset" => .Inset, "outset" => .Outset, "groove" => .Groove, "ridge" => .Ridge, _ => .Flat } }
+
+/// How much lighter or darker the largest channel gets.
+const RELIEF_STEP: f32 = 0.33
+/// Luminances of #202020 and #ebebeb. Up to the first, both sides are lighter: nothing could be darker. Above the
+/// second, the light side stays as it is.
+const DARKEST_EDGE: f64 = 0.01445
+const LIGHTEST_EDGE: f64 = 0.8308
+
+/// The colour of such borders when none is given.
+const RELIEF_GREY: dom.Color = dom.Color { r: 0.93333334, g: 0.93333334, b: 0.93333334, a: 1.0 }
+const SIDE_COLORS: [Prop; 4] = [Prop.BorderTopColor, .BorderRightColor, .BorderBottomColor, .BorderLeftColor]
+
+fn set_side_color(mut s: dom.Style, i: u64, color: dom.Color) {
+    match i { 0 => { s.border_top.color = color }, 1 => { s.border_right.color = color }, 2 => { s.border_bottom.color = color }, _ => { s.border_left.color = color } }
+}
+
+/// Shades side `i` of a border: top, right, bottom, left. The light comes from the top left.
+fn shade_side(mut s: dom.Style, i: u64, relief: Relief) {
+    let first = i == 0 || i == 3
+    let lit = match relief { .Flat => return, .Outset | .Ridge => first, .Inset | .Groove => !first }
+    match i {
+        0 => { s.border_top.color = edge_color(s.border_top.color, lit) }
+        1 => { s.border_right.color = edge_color(s.border_right.color, lit) }
+        2 => { s.border_bottom.color = edge_color(s.border_bottom.color, lit) }
+        _ => { s.border_left.color = edge_color(s.border_left.color, lit) }
+    }
+}
+
+fn edge_color(c: dom.Color, lit: bool) -> dom.Color {
+    let light = luminance(c.r.to_f64(), c.g.to_f64(), c.b.to_f64())
+    if light <= DARKEST_EDGE {
+        let dim = lightened(c, RELIEF_STEP)
+        return if lit { lightened(dim, RELIEF_STEP) } else { dim }
+    }
+    if !lit { lightened(c, -RELIEF_STEP) } else if light > LIGHTEST_EDGE { c } else { lightened(c, RELIEF_STEP) }
+}
+
+/// Moves the largest channel by this much and the others in proportion. Black becomes grey.
+priv fn lightened(c: dom.Color, by: f32) -> dom.Color {
+    let most = std.f32.max(c.r, std.f32.max(c.g, c.b))
+    if most <= 0.0 { let v = whole_step(by); return dom.Color { r: v, g: v, b: v, a: c.a } }
+    let factor = std.f32.clamp(most + by, 0.0, 1.0) / most
+    dom.Color { r: whole_step(c.r * factor), g: whole_step(c.g * factor), b: whole_step(c.b * factor), a: c.a }
+}
+
+/// Chromium has 8 bits here, and rounds down.
+priv fn whole_step(x: f32) -> f32 { std.f32.floor(std.f32.clamp(x, 0.0, 1.0) * 255.99998) / 255.0 }

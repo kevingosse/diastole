@@ -1,0 +1,4 @@
+#include <windows.h>
+#include "resource.h"
+
+IDR_CONTRACT RCDATA "contract.json"

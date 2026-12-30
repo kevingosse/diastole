@@ -1,0 +1,192 @@
+/// The pushed packages on disk, and what the runtime remembers about them: which UI is current, how to go back, and which
+/// ones must never be loaded by themselves again.
+///
+/// Every change is saved at once, because the app may crash at any time, maybe because of the new UI.
+namespace core
+
+const MOST_BACK: u64 = 10
+const MOST_ENTRIES: u64 = 20
+const MOST_STARTS: u64 = 2
+
+@derive(Copy, Eq) pub enum Status {
+    /// Was on screen, but not long enough to be trusted.
+    New
+    /// Ran well for a while.
+    Good
+    /// Failed while it was on screen.
+    Bad
+}
+pub fn Status.text(s: Status) -> str { match s { .New => "new", .Good => "good", .Bad => "bad" } }
+
+/// `reason`: why it's bad.
+pub struct Entry { pub id: str, pub name: str, pub created: str, pub status: Status = .New, pub reason: str = "" }
+
+/// An empty id means the built-in UI.
+pub struct Library {
+    folder: str
+    pub current: str = ""
+    /// App starts since the current UI last proved itself, and whether this one is included.
+    starts: u64 = 0
+    counted: bool = false
+    pub back: Vec<str> = []
+    /// Every package that was ever on screen, latest first.
+    pub entries: Vec<Entry> = []
+}
+
+// ---- files ---------------------------------------------------------------------------------------------------------
+
+pub fn join(folder: str, name: str) -> str { std.path.join_in(std.path.host_flavor(), folder, name) }
+
+fn Library.index_file(l: Library) -> str { join(l.folder, "library.json") }
+pub fn Library.file(l: Library, id: str) -> str { join(join(l.folder, "packages"), "$id.dia") }
+
+pub fn Library.open(folder: str) -> Library needs { Disk } {
+    let l = Library { folder: folder.clone() }
+    Disk.make_folder(join(folder, "packages"))
+    let .Some(text) = Disk.read(l.index_file()) else { return l }
+    // The file is ours, but a damaged one must not stop the app: anything odd in it is skipped.
+    let json = parse_json(text) catch { _ => return l }
+    if json.num("format") != 1.0 { return l }
+    if json.find("packages") is .Some(list) { if list is .List { items } {
+        for p in items {
+            let id = p.text("id")
+            let status: Status = match p.text("status") { "good" => .Good, "bad" => .Bad, _ => .New }
+            if is_id(id) && l.find(id) is .None {
+                l.entries.push(Entry { id, name: p.text("name"), created: p.text("created"), status, reason: p.text("reason") })
+            }
+        }
+    } }
+    if json.find("back") is .Some(list) { if list is .List { items } {
+        for id in items { if id is .Text { text } { if text.is_empty() || l.find(text) is .Some(_) { l.back.push(text.clone()) } } }
+    } }
+    let current = json.text("current")
+    if l.find(current) is .Some(_) { l.current = current }
+    l.starts = json.num("starts").clamp(0.0, 1000.0).to_u64()
+    l
+}
+
+fn is_id(id: [u8]) -> bool {
+    for c in id { if !(is_digit(c) || (c >= 'a' && c <= 'f')) { return false } }
+    id.len == 12
+}
+
+fn Library.save(l: Library) needs { Disk } {
+    let packages: Vec<Json> = []
+    for e in l.entries {
+        let p = entry_json(e.id, e.name, e.created, e.status.text(), e.reason)
+        packages.push(p)
+    }
+    let json = object([
+        member("format", Json.number(1.0)), member("current", Json.of(l.current)), member("starts", Json.count(l.starts))
+        member("back", Json.List { items: [Json.of(id) for id in l.back] }), member("packages", Json.List { items: packages })
+    ])
+    Disk.write(l.index_file(), json.to_bytes())
+}
+
+pub fn entry_json(id: str, name: str, created: str, status: str, reason: str) -> Json {
+    let members: Vec<Member> = [member("id", Json.of(id)), member("name", Json.of(name)), member("created", Json.of(created)), member("status", Json.of(status))]
+    if !reason.is_empty() { members.push(member("reason", Json.of(reason))) }
+    Json.Object { members }
+}
+
+// ---- asking --------------------------------------------------------------------------------------------------------
+
+pub fn Library.find(l: Library, id: str) -> Option<u64> { l.entries.find_index { e => e.id == id } }
+
+/// The one to go back to. Only if there is a way back.
+pub fn Library.previous(l: Library) -> str { l.back[l.back.len() - 1].clone() }
+
+fn Library.is_trusted(l: Library, id: str) -> bool needs { Disk } {
+    if id.is_empty() { return true }
+    let .Some(i) = l.find(id) else { return false }
+    l.entries[i].status == .Good && (Disk.size(l.file(id)) is .Some(_))
+}
+
+/// Which package to begin with. Counts the attempt: a UI that is on screen each time the app dies right after its start
+/// gets skipped.
+pub fn Library.choose_first(mut l: Library) -> str needs { Disk } {
+    if !l.is_trusted(l.current) || (!l.current.is_empty() && l.starts >= MOST_STARTS) {
+        while true {
+            l.current = l.back.pop() ?? ""
+            if l.is_trusted(l.current) { break }
+        }
+        l.starts = 0
+        l.counted = false
+    }
+    // Asked again within the same run, because the browser had to be restarted for example, it's still the same start.
+    if !l.counted { l.starts += 1 }
+    l.counted = true
+    l.save()
+    l.current.clone()
+}
+
+/// Null if the file is gone or damaged.
+pub fn Library.read(l: Library, id: str) -> Package needs { Disk } fails { Refused } {
+    let p = Disk.open_package(l.file(id))?
+    if p.id != id { fail Refused { why: "the stored package $id was changed on disk" } }
+    p
+}
+
+// ---- changes -------------------------------------------------------------------------------------------------------
+
+/// A package is on screen now, or the built-in UI. Going back shortens the way back instead of extending it.
+pub fn Library.shown(mut l: Library, package: Package, builtin: bool, going_back: bool) needs { Disk } {
+    let id = if builtin { "" } else { package.id.clone() }
+    if going_back {
+        // The way back may lead over UIs that turned out to be useless.
+        while !l.back.is_empty() && l.back[l.back.len() - 1] != id { let _ = l.back.try_pop() }
+        let _ = l.back.try_pop()
+    } else if id != l.current {
+        let known = l.find(l.current)
+        let useless = if known is .Some(i) { l.entries[i].status == .Bad } else { false }
+        if !useless { l.back.push(l.current.clone()) }
+        // The built-in UI is always reachable, so only it may fall off the end without a loss.
+        if l.back.len() > MOST_BACK { let _ = l.back.try_remove(0) }
+    }
+    // A start isn't counted as a success before the UI has proven itself.
+    if id != l.current { l.starts = 0 }
+    l.current = id.clone()
+    if !builtin {
+        let entry = Entry { id: id.clone(), name: package.name.clone(), created: package.created.clone() }
+        if l.find(id) is .Some(i) {
+            // Loading a bad one again takes a decision by a person or an agent. It gets a second chance to prove itself.
+            if l.entries[i].status == .Good { entry.status = .Good }
+            let _ = l.entries.try_remove(i)
+        }
+        l.entries.insert(0, entry) catch { _ => {} }
+        // One that comes back has no bytes here, but its file was written when it was on screen before.
+        if !package.bytes.is_empty() && Disk.size(l.file(id)) != .Some(package.bytes.len()) { Disk.write(l.file(id), package.bytes) }
+        l.forget_old()
+    }
+    l.save()
+}
+
+/// The current UI has proven itself.
+pub fn Library.mark_good(mut l: Library) needs { Disk } {
+    let news = l.starts != 0
+    l.starts = 0
+    if l.find(l.current) is .Some(i) {
+        if l.entries[i].status != .Good { news = true }
+        l.entries[i].status = .Good
+        l.entries[i].reason = ""
+    }
+    if news { l.save() }
+}
+pub fn Library.mark_bad(mut l: Library, id: str, reason: str) needs { Disk } {
+    let .Some(i) = l.find(id) else { return }
+    l.entries[i].status = .Bad
+    l.entries[i].reason = reason.clone()
+    l.back.retain { b => b != id }
+    l.save()
+}
+
+fn Library.forget_old(mut l: Library) needs { Disk } {
+    let i = l.entries.len()
+    while i > 0 && l.entries.len() > MOST_ENTRIES {
+        i -= 1
+        let id = l.entries[i].id.clone()
+        if id == l.current || l.back.any({ b => b == id }) { continue }
+        Disk.remove(l.file(id))
+        let _ = l.entries.try_remove(i)
+    }
+}

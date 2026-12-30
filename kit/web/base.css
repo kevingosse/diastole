@@ -1,0 +1,19 @@
+/* The ground every UI starts from, in web views and in the engine alike. */
+*, ::before, ::after { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; overflow: hidden; }
+body { font: 14px/1.4 system-ui, sans-serif; cursor: default; user-select: none; -webkit-user-select: none; }
+button, input, textarea, select { font: inherit; color: inherit; letter-spacing: inherit; }
+button { cursor: default; }
+input, textarea { user-select: text; -webkit-user-select: text; }
+textarea { resize: none; }
+ul, ol, menu { list-style: none; }
+fieldset { border: 1px solid color-mix(in srgb, currentcolor 25%, transparent); }
+img, svg, canvas { -webkit-user-drag: none; }
+/* The engine doesn't keep the scroll position on what was visible when something above changes its size. */
+* { overflow-anchor: none; }
+::selection { background: color-mix(in srgb, Highlight 40%, transparent); }
+/* The same scrollbars on Windows and macOS. The engine draws them by the same numbers. */
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: rgb(128 128 128 / 0.5) padding-box; border: 2px solid transparent; border-radius: 5px; min-width: 24px; min-height: 24px; }
+::-webkit-scrollbar-thumb:hover { background-color: rgb(128 128 128 / 0.7); }
+::-webkit-scrollbar-corner { background: transparent; }

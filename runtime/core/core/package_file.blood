@@ -1,0 +1,137 @@
+/// Reads .dia files: one compiled UI with its assets and sources.
+namespace core
+
+/// What a UI needs from the app.
+pub struct Uses { pub data: Vec<str> = [], pub streams: Vec<str> = [], pub commands: Vec<str> = [] }
+
+/// `at` and `size`: where its bytes are inside the package.
+pub struct PackageFile { pub path: str, pub media_type: str, pub at: u64, pub size: u64 }
+
+pub struct Package {
+    pub id: str, pub name: str, pub created: str, pub contract: str
+    pub uses: Uses, pub files: Vec<PackageFile>, pub bytes: Vec<u8>
+}
+
+pub const LARGEST_PACKAGE: u64 = 512 << 20
+/// "DIA1" and the header's length.
+const PREAMBLE: u64 = 8
+
+/// Paths become URLs and are looked up as they are, so only allow the plain ones.
+fn is_good_path(path: [u8]) -> bool {
+    if path.len == 0 || path.len > 300 { return false }
+    let start: u64 = 0  // of this part
+    for i in 0..path.len + 1 {
+        if i == path.len || path[i] == '/' {
+            let size = i - start
+            if size == 0 || (size == 1 && path[start] == '.') || (size == 2 && path[start] == '.' && path[start + 1] == '.') { return false }
+            start = i + 1
+            continue
+        }
+        let c = path[i]
+        if c < 0x20 || c == '\\' || c == ':' || c == '?' || c == '#' || c == '%' { return false }
+    }
+    true
+}
+
+/// The type ends up in a response header. Anything unusual could smuggle in another header.
+fn is_good_type(media_type: [u8]) -> bool {
+    let slash = false
+    for c in media_type {
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        match c { '/' => slash = true, '.' | '+' | '-' | '_' | ';' | '=' | ' ' => {}, _ => if !letter { return false } }
+    }
+    slash && media_type.len <= 100
+}
+
+fn type_of(path: str) -> str {
+    let bytes: [u8] = path
+    let dot = bytes.len
+    while dot > 0 && bytes[dot - 1] != '.' { dot -= 1 }
+    if dot == 0 { return "application/octet-stream" }
+    match path[dot..] {
+        "html" => "text/html", "js" | "mjs" => "text/javascript", "css" => "text/css", "json" => "application/json"
+        "svg" => "image/svg+xml", "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "webp" => "image/webp", "avif" => "image/avif"
+        "gif" => "image/gif", "ico" => "image/x-icon", "woff2" => "font/woff2", "woff" => "font/woff", "ttf" => "font/ttf"
+        "otf" => "font/otf", "txt" => "text/plain", "wasm" => "application/wasm", "mp3" => "audio/mpeg", "wav" => "audio/wav"
+        _ => "application/octet-stream"
+    }
+}
+
+fn read_names(uses: Option<view Json>, key: str) -> Vec<str> fails { Refused } {
+    let out: Vec<str> = []
+    if uses is .Some(all) { if all.find(key) is .Some(list) {
+        let .List { items } = list else { fail Refused { why: "'uses' must hold lists of names" } }
+        for item in items {
+            let .Text { text } = item else { fail Refused { why: "'uses' must hold lists of names" } }
+            out.push(text.clone())
+        }
+    } }
+    out
+}
+
+pub fn parse_package(move bytes: Vec<u8>) -> Package fails { Refused } {
+    read_package(move bytes) catch { Refused { why } => fail Refused { why: "malformed package: $why" } }
+}
+
+fn read_package(move bytes: Vec<u8>) -> Package fails { Refused } {
+    let total = bytes.len()
+    if total < PREAMBLE || bytes[0] != 'D' || bytes[1] != 'I' || bytes[2] != 'A' || bytes[3] != '1' { fail Refused { why: "it doesn't start with DIA1" } }
+    let header_size = bytes[4].to_u64() | (bytes[5].to_u64() << 8) | (bytes[6].to_u64() << 16) | (bytes[7].to_u64() << 24)
+    if header_size > total - PREAMBLE { fail Refused { why: "the header is cut off" } }
+    let header = parse_json(bytes.view_of()[PREAMBLE..PREAMBLE + header_size]) catch { e => fail Refused { why: "the header isn't valid JSON, ${e.text()}" } }
+    if !header.is_object() { fail Refused { why: "the header isn't an object" } }
+    if header.num("format") != 1.0 { fail Refused { why: "this app only knows format 1" } }
+
+    let uses = header.find("uses")
+    let uses = Uses { data: read_names(uses, "data")?, streams: read_names(uses, "streams")?, commands: read_names(uses, "commands")? }
+
+    let files: Vec<PackageFile> = []
+    let at = PREAMBLE + header_size
+    if header.find("files") is .Some(list) { if list is .List { items } {
+        for f in items {
+            let path = f.text("path")
+            let size = f.num("size", -1.0)
+            if !is_good_path(path) { fail Refused { why: "bad file path '$path'" } }
+            if size < 0.0 || size != size.floor() || size > (total - at).to_f64() { fail Refused { why: "the contents of $path are cut off" } }
+            if files.any({ x => x.path == path }) { fail Refused { why: "$path is there twice" } }
+            let media_type = f.text("type")
+            if media_type.is_empty() { media_type = type_of(path) }
+            if !is_good_type(media_type) { fail Refused { why: "bad type for $path" } }
+            files.push(PackageFile { path, media_type, at, size: size.to_u64() })
+            at += size.to_u64()
+        }
+    } }
+    if files.is_empty() { fail Refused { why: "it has no files" } }
+    if at != total { fail Refused { why: "there is extra data at the end" } }
+
+    let hex = std.enc.hex_str(std.crypto.sha256(bytes))
+    Package {
+        id: hex[0..12].clone(), name: header.text("name", "unnamed"), created: header.text("created"), contract: header.text("contract")
+        uses, files, bytes
+    }
+}
+
+/// Everything about a package except for its files.
+pub fn Package.outline(p: Package) -> Package {
+    Package { id: p.id.clone(), name: p.name.clone(), created: p.created.clone(), contract: p.contract.clone(), uses: Uses {}, files: [], bytes: [] }
+}
+
+/// The files for the host: id, name, then path, type, place and size of each. Texts and numbers follow each other, every
+/// text begins with its length. All numbers have four bytes, the lowest one first.
+pub fn Package.table(p: Package) -> Vec<u8> {
+    let out: Vec<u8> = []
+    write_part(mut out, p.id)
+    write_part(mut out, p.name)
+    for f in p.files {
+        write_part(mut out, f.path)
+        write_part(mut out, f.media_type)
+        write_u32(mut out, f.at)
+        write_u32(mut out, f.size)
+    }
+    out
+}
+fn write_u32(mut out: Vec<u8>, value: u64) { for i in 0..4 { out.push((value >> (8 * i) & 0xFF).to_u8()) } }
+fn write_part(mut out: Vec<u8>, text: str) {
+    write_u32(mut out, text.len)
+    out.push_str(text)
+}

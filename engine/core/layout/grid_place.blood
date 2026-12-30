@@ -1,0 +1,366 @@
+namespace layout
+
+// CSS Grid, section 8: which cells every item covers. Lines are counted from 0, the start of the explicit grid; lines in
+// front of it are negative until the whole grid is known.
+
+/// Bounds against absurd line numbers. Items beyond them are put into the last tracks, as in browsers.
+const MOST_LINES: i32 = 1000
+const MOST_TRACKS: u32 = 10000
+
+/// The tracks an item covers on one axis. `start` only counts if `fixed`; else auto-placement finds it.
+@derive(Copy) struct Reach { start: i32 = 0, span: u32 = 1, fixed: bool = false }
+
+@inline fn Reach.end(r: Reach) -> i32 { r.start + r.span.to_i32() }
+
+@derive(Copy) struct GridItem {
+    /// 0 for text directly in the container: then it's the run `flow`.
+    node: u32 = 0, flow: u32 = 0, order: i32 = 0
+    columns: Reach = Reach {}, rows: Reach = Reach {}
+    /// Extra space on top that puts its baseline on the one of its row; and the baseline itself, from the container's top.
+    rise: f32 = 0.0, baseline: f32 = 0.0
+    /// Lined up with the baselines of others in its first row.
+    aligned: bool = false
+    /// What it asks of its tracks, margins included, on the axis being sized.
+    low: f32 = 0.0, min: f32 = 0.0, max: f32 = 0.0
+    /// Whether `low` grows with `rise`.
+    low_shifts: bool = false
+}
+
+/// The template of one axis with everything needed to find lines in it.
+struct Template {
+    column: bool = true
+    /// How often `repeat(auto-fill, …)` repeats.
+    repeats: u32 = 0
+    /// Tracks written out, and those that the named areas need in addition.
+    written: u32 = 0, explicit: u32 = 0
+}
+
+fn track_list(s: dom.Style, column: bool) -> [dom.TrackItem] from { s } { if column { s.columns } else { s.rows } }
+
+/// Size a track of an auto-repeat counts with, UNKNOWN if it has none.
+fn repeat_size(s: dom.Style, t: dom.Track, base: f32) -> f32 {
+    let low = if t.min is .Fixed(l) { px_known(s, l, base) } else { UNKNOWN }
+    let high = if t.max is .Fixed(l) { px_known(s, l, base) } else { UNKNOWN }
+    if known(high) { max(high, low) } else { low }
+}
+
+/// `size`: inner size of the container. If that's UNKNOWN, `least` and `most` are its limits, if it has any.
+fn template_of(s: dom.Style, column: bool, size: f32, least: f32, most: f32, gap: f32) -> Template {
+    let out = Template { column }
+    let list = track_list(s, column)
+    let fixed: f32 = 0.0
+    let tracks: u32 = 0
+    let part: f32 = 0.0
+    let part_tracks: u32 = 0
+    for t in list {
+        match t {
+            .One(one) => { fixed += max(repeat_size(s, one, size), 0.0); tracks += 1 }
+            .Names(_) => {}
+            .Repeat { fit, tracks: inner } => for r in inner { if r is .One(one) { part += max(repeat_size(s, one, size), 0.0); part_tracks += 1 } }
+        }
+    }
+    if part_tracks > 0 {
+        out.repeats = 1
+        let room = if known(size) { size } else if known(most) { max(most, least) } else { least }
+        if known(room) {
+            let each = max(part + gap * part_tracks.to_f32(), 1.0)
+            let count = (room + gap - fixed - gap * tracks.to_f32()) / each
+            // A minimum must be reached, everything else must not be exceeded.
+            let whole = if known(size) || known(most) { (count + 0.0001).floor() } else { (count - 0.0001).ceil() }
+            if whole > 1.0 { out.repeats = min(whole, (MOST_LINES / 2).to_f32() / part_tracks.to_f32()).to_u32() }
+            if out.repeats == 0 { out.repeats = 1 }
+        }
+    }
+    out.written = std.num.min(tracks + part_tracks * out.repeats, MOST_LINES.to_u32())
+    out.explicit = out.written
+    for a in s.areas { out.explicit = std.num.max(out.explicit, std.num.min(if column { a.column + a.columns } else { a.row + a.rows }, MOST_LINES.to_u32())) }
+    out
+}
+
+/// The track at index `at` of the explicit grid, and whether it comes from an auto-fit.
+@derive(Copy) struct Found { track: dom.Track = dom.Track {}, fit: bool = false }
+fn explicit_track(s: dom.Style, t: Template, at: u32) -> Found {
+    let left = at
+    for item in track_list(s, t.column) {
+        match item {
+            .One(one) => { if left == 0 { return Found { track: one } }; left -= 1 }
+            .Names(_) => {}
+            .Repeat { fit, tracks: inner } => {
+                let count: u32 = 0
+                for r in inner { if r is .One(_) { count += 1 } }
+                if count > 0 && left < count * t.repeats {
+                    left = left % count
+                    for r in inner { if r is .One(one) { if left == 0 { return Found { track: one, fit } }; left -= 1 } }
+                }
+                left -= count * t.repeats
+            }
+        }
+    }
+    Found {}
+}
+
+/// Whether `text` is `name` followed by `tail`.
+fn is_name(text: str, name: str, tail: str) -> bool {
+    text.len() == name.len() + tail.len() && std.text.starts_with(text, name) && text[name.len()..text.len()] == tail
+}
+
+fn note_names(names: Vec<str>, name: str, tail: str, line: i32, mut lines: Vec<i32>) {
+    for n in names { if is_name(n, name, tail) { lines.push(line); return } }
+}
+
+/// Collects the lines called `name` + `tail`, in order.
+fn named_lines(s: dom.Style, t: Template, name: str, tail: str, mut lines: Vec<i32>) {
+    lines.clear()
+    let line: i32 = 0
+    for item in track_list(s, t.column) {
+        match item {
+            .One(_) => line += 1
+            .Names(names) => note_names(names, name, tail, line, mut lines)
+            .Repeat { fit, tracks: inner } => for _ in 0..t.repeats {
+                for r in inner { match r { .One(_) => line += 1, .Names(names) => note_names(names, name, tail, line, mut lines), .Repeat { fit, tracks } => {} } }
+            }
+        }
+    }
+    // Named areas give names to the lines around them.
+    for a in s.areas {
+        let from = (if t.column { a.column } else { a.row }).to_i32()
+        let to = from + (if t.column { a.columns } else { a.rows }).to_i32()
+        let long = name.len() + tail.len()
+        if long == a.name.len() + 6 && ends_like(name, tail, a.name, "-start") { lines.push(from) }
+        if long == a.name.len() + 4 && ends_like(name, tail, a.name, "-end") { lines.push(to) }
+    }
+    for i in 1..lines.len() {
+        let k = i
+        while k > 0 && lines[k - 1] > lines[k] { let x = lines[k]; lines[k] = lines[k - 1]; lines[k - 1] = x; k -= 1 }
+    }
+}
+
+/// Whether `name` + `tail` is `area` + `end`; the lengths are known to match.
+fn ends_like(name: str, tail: str, area: str, end: str) -> bool {
+    for i in 0..name.len() + tail.len() {
+        let a = if i < name.len() { std.text.byte(name, i) } else { std.text.byte(tail, i - name.len()) }
+        let b = if i < area.len() { std.text.byte(area, i) } else { std.text.byte(end, i - area.len()) }
+        if a != b { return false }
+    }
+    true
+}
+
+/// The line that `count` lines called `name` lead to, from the start or, when negative, from the end. All lines outside the
+/// explicit grid count as having the name.
+fn named_line(s: dom.Style, t: Template, name: str, count: i32, mut lines: Vec<i32>) -> i32 {
+    named_lines(s, t, name, "", mut lines)
+    let have = lines.len().to_i32()
+    if count > 0 { if count <= have { lines[(count - 1).to_u64()] } else { t.explicit.to_i32() + count - have } }
+    else if -count <= have { lines[(have + count).to_u64()] } else { count + have }
+}
+
+@derive(Copy) enum Spot { Auto, At(i32), Span(u32), SpanTo }
+
+fn spot_of(s: dom.Style, t: Template, line: dom.GridLine, start: bool, mut lines: Vec<i32>) -> Spot {
+    match line {
+        .Auto => .Auto
+        .Line(n) => if n == 0 { .Auto } else { let k = clamp_line(n); .At(if k > 0 { k - 1 } else { t.explicit.to_i32() + 1 + k }) }
+        .Span(n) => .Span(std.num.max(std.num.min(n, MOST_LINES.to_u32()), 1))
+        .Named(name, n) => {
+            if n == 0 {
+                named_lines(s, t, name, if start { "-start" } else { "-end" }, mut lines)
+                if lines.len() > 0 { return .At(lines[0]) }
+            }
+            .At(named_line(s, t, name, if n == 0 { 1 } else { clamp_line(n) }, mut lines))
+        }
+        .SpanNamed(_, _) => .SpanTo
+    }
+}
+
+fn clamp_line(n: i32) -> i32 { if n > MOST_LINES { MOST_LINES } else if n < -MOST_LINES { -MOST_LINES } else { n } }
+
+/// Section 8.3: what grid-column or grid-row of an item mean.
+fn reach_of(s: dom.Style, t: Template, first: dom.GridLine, last: dom.GridLine, mut lines: Vec<i32>) -> Reach {
+    let a = spot_of(s, t, first, true, mut lines)
+    let b = spot_of(s, t, last, false, mut lines)
+    if a is .At(from) {
+        match b {
+            .At(to) => { return if to > from { Reach { start: from, span: (to - from).to_u32(), fixed: true } } else if to < from { Reach { start: to, span: (from - to).to_u32(), fixed: true } } else { Reach { start: from, fixed: true } } }
+            .Span(n) => { return Reach { start: from, span: n, fixed: true } }
+            .SpanTo => {
+                let to = from + 1
+                if last is .SpanNamed(name, n) { to = named_after(s, t, name, clamp_line(n.to_i32()), from, mut lines) }
+                return Reach { start: from, span: (to - from).to_u32(), fixed: true }
+            }
+            .Auto => { return Reach { start: from, fixed: true } }
+        }
+    }
+    if b is .At(to) {
+        let span: u32 = 1
+        if a is .Span(n) { span = n }
+        if first is .SpanNamed(name, n) { span = (to - named_before(s, t, name, clamp_line(n.to_i32()), to, mut lines)).to_u32() }
+        return Reach { start: to - span.to_i32(), span, fixed: true }
+    }
+    if a is .Span(n) { return Reach { span: n } }
+    if b is .Span(n) { if a is .Auto { return Reach { span: n } } }
+    Reach {}
+}
+
+fn named_after(s: dom.Style, t: Template, name: str, count: i32, from: i32, mut lines: Vec<i32>) -> i32 {
+    named_lines(s, t, name, "", mut lines)
+    let left = count
+    for x in lines { if x > from { left -= 1; if left <= 0 { return x } } }
+    std.num.max(from, t.explicit.to_i32()) + std.num.max(left, 1)
+}
+
+fn named_before(s: dom.Style, t: Template, name: str, count: i32, to: i32, mut lines: Vec<i32>) -> i32 {
+    named_lines(s, t, name, "", mut lines)
+    let left = count
+    let k = lines.len()
+    while k > 0 { k -= 1; if lines[k] < to { left -= 1; if left <= 0 { return lines[k] } } }
+    std.num.min(to, 0) - std.num.max(left, 1)
+}
+
+/// Which cells are taken: one bit per cell, one row of words per track of the major axis, the one that grows while placing.
+struct Taken { bits: Vec<u64> = [], words: u64 = 1, majors: u64 = 0 }
+
+fn Taken.start(mut t: Taken, minors: u32) { t.bits.clear(); t.words = (minors.to_u64() + 63) / 64; if t.words == 0 { t.words = 1 }; t.majors = 0 }
+fn Taken.need(mut t: Taken, majors: u64) { while t.majors < majors { for _ in 0..t.words { t.bits.push(0u64) }; t.majors += 1 } }
+
+/// The bits of a word between columns `from` and `to`, when the word begins at column `at`.
+fn mask_of(at: u64, from: u64, to: u64) -> u64 {
+    let low = if from > at { from - at } else { 0u64 }
+    let high = if to < at + 64 { to - at } else { 64u64 }
+    if low >= 64 || to <= at || high <= low { return 0u64 }
+    let up = if high == 64 { 18446744073709551615u64 } else { (1u64 << high) - 1 }
+    up & ~((1u64 << low) - 1)
+}
+
+fn Taken.mark(mut t: Taken, major: u64, major_to: u64, minor: u64, minor_to: u64) {
+    t.need(major_to)
+    for m in major..major_to {
+        let w = minor / 64
+        while w < t.words && w * 64 < minor_to { t.bits[m * t.words + w] |= mask_of(w * 64, minor, minor_to); w += 1 }
+    }
+}
+
+/// Behind the last taken cell between `minor` and `minor_to` in any of the tracks, or `minor` when all are free.
+fn Taken.behind(t: Taken, major: u64, major_to: u64, minor: u64, minor_to: u64) -> u64 {
+    let out = minor
+    let m = major
+    while m < major_to && m < t.majors {
+        let w = std.num.min((minor_to - 1) / 64 + 1, t.words)
+        while w > 0 && w * 64 > out {
+            w -= 1
+            let bits = t.bits[m * t.words + w] & mask_of(w * 64, minor, minor_to)
+            if bits != 0 { out = std.num.max(out, w * 64 + 64 - bits.leading_zeros()); break }
+        }
+        m += 1
+    }
+    out
+}
+
+/// First free place for `span` cells from `from` on that ends before `limit`; `limit` when there is none.
+fn Taken.gap(t: Taken, major: u64, major_to: u64, from: u64, span: u64, limit: u64) -> u64 {
+    let at = from
+    while at + span <= limit {
+        let next = t.behind(major, major_to, at, at + span)
+        if next == at { return at }
+        at = next
+    }
+    limit
+}
+
+/// Number of tracks on each axis and how many of them stand in front of the explicit grid.
+@derive(Copy) struct GridSize { columns: u32 = 0, rows: u32 = 0, columns_before: u32 = 0, rows_before: u32 = 0 }
+
+/// Section 8.5: finds a place for every item from `from` on, and shifts all lines so that none is negative.
+fn place_items(mut l: Layout, by_column: bool, dense: bool, from: u64, columns: u32, rows: u32) -> GridSize {
+    // Major is the axis that new tracks are added on: rows, unless grid-auto-flow is column.
+    let least_major: i32 = 0
+    let least_minor: i32 = 0
+    let minors: i32 = (if by_column { rows } else { columns }).to_i32()
+    let majors: i32 = (if by_column { columns } else { rows }).to_i32()
+    let loose: i32 = 0
+    let widest_span: i32 = 0
+    for i in from..l.grid_items.len() {
+        let major = if by_column { l.grid_items[i].columns } else { l.grid_items[i].rows }
+        let minor = if by_column { l.grid_items[i].rows } else { l.grid_items[i].columns }
+        if major.fixed { least_major = std.num.min(least_major, major.start); majors = std.num.max(majors, major.end()) }
+        if minor.fixed { least_minor = std.num.min(least_minor, minor.start); minors = std.num.max(minors, minor.end()) }
+        else {
+            widest_span = std.num.max(widest_span, minor.span.to_i32())
+            if major.fixed { loose += minor.span.to_i32() }
+        }
+        if loose > MOST_LINES { loose = MOST_LINES }
+    }
+    minors = std.num.max(minors - least_minor, widest_span)
+    majors -= least_major
+    // Items that are fixed on the major axis only may need more room than there is.
+    let widest = std.num.min(minors + loose, 4 * MOST_LINES).to_u64()
+    l.taken.start(widest.to_u32())
+    l.cursors.clear()
+    for i in from..l.grid_items.len() {
+        let item = l.grid_items[i]
+        if item.columns.fixed { item.columns.start -= if by_column { least_major } else { least_minor } }
+        if item.rows.fixed { item.rows.start -= if by_column { least_minor } else { least_major } }
+        if item.columns.fixed && item.rows.fixed { take(mut l, by_column, item) }
+        l.grid_items[i] = item
+    }
+    for i in from..l.grid_items.len() {
+        let item = l.grid_items[i]
+        let major = if by_column { item.columns } else { item.rows }
+        let minor = if by_column { item.rows } else { item.columns }
+        if !major.fixed || minor.fixed { continue }
+        let m = major.start.to_u64()
+        while l.cursors.len() <= m { l.cursors.push(0) }
+        let at = l.taken.gap(m, major.end().to_u64(), if dense { 0u64 } else { l.cursors[m].to_u64() }, minor.span.to_u64(), widest)
+        if at + minor.span.to_u64() > widest { at = widest - minor.span.to_u64() }
+        l.cursors[m] = at.to_u32() + minor.span
+        minor = Reach { start: at.to_i32(), fixed: true, ..minor }
+        minors = std.num.max(minors, minor.end())
+        if by_column { item.rows = minor } else { item.columns = minor }
+        take(mut l, by_column, item)
+        l.grid_items[i] = item
+    }
+    let limit = minors.to_u64()
+    let m: u64 = 0
+    let c: u64 = 0
+    // No track in front of this one has any room left.
+    let full: u64 = 0
+    for i in from..l.grid_items.len() {
+        let item = l.grid_items[i]
+        let major = if by_column { item.columns } else { item.rows }
+        let minor = if by_column { item.rows } else { item.columns }
+        if major.fixed { continue }
+        if dense {
+            while full < l.taken.majors && l.taken.gap(full, full + 1, 0, 1, limit) == limit { full += 1 }
+            m = full
+            c = 0
+        }
+        let most = (MOST_TRACKS - major.span).to_u64()
+        if minor.fixed {
+            let start = minor.start.to_u64()
+            if start < c { m += 1 }
+            c = start
+            while m < most && l.taken.behind(m, m + major.span.to_u64(), c, c + minor.span.to_u64()) != c { m += 1 }
+        } else {
+            loop {
+                let at = l.taken.gap(m, m + major.span.to_u64(), c, minor.span.to_u64(), limit)
+                if at < limit || m >= most { c = if at < limit { at } else { 0u64 }; break }
+                m += 1
+                c = 0
+            }
+            minor = Reach { start: c.to_i32(), fixed: true, ..minor }
+        }
+        if m > most { m = most }
+        major = Reach { start: m.to_i32(), fixed: true, ..major }
+        majors = std.num.max(majors, major.end())
+        if by_column { item.columns = major; item.rows = minor } else { item.rows = major; item.columns = minor }
+        take(mut l, by_column, item)
+        l.grid_items[i] = item
+    }
+    if by_column { GridSize { columns: majors.to_u32(), rows: minors.to_u32(), columns_before: (-least_major).to_u32(), rows_before: (-least_minor).to_u32() } }
+    else { GridSize { columns: minors.to_u32(), rows: majors.to_u32(), columns_before: (-least_minor).to_u32(), rows_before: (-least_major).to_u32() } }
+}
+
+fn take(mut l: Layout, by_column: bool, item: GridItem) {
+    let major = if by_column { item.columns } else { item.rows }
+    let minor = if by_column { item.rows } else { item.columns }
+    l.taken.mark(major.start.to_u64(), major.end().to_u64(), minor.start.to_u64(), minor.end().to_u64())
+}

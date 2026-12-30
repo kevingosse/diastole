@@ -1,0 +1,588 @@
+/// Writing and selecting text in inputs and text areas. Positions are bytes in the value.
+namespace engine
+
+/// A state to go back to.
+struct Edit { text: str = "", anchor: u32 = 0, caret: u32 = 0 }
+
+const MOST_UNDO: u64 = 200
+const BLINK: f64 = 530.0
+
+fn Engine.selection(e: Engine) -> (u32, u32) { (std.num.min(e.focus.anchor, e.focus.caret), std.num.max(e.focus.anchor, e.focus.caret)) }
+
+fn Engine.show_caret_now(mut e: Engine) {
+    e.focus.shown = true
+    e.focus.blink_at = e.now + BLINK
+    e.unpainted = true
+}
+
+fn Engine.blink(mut e: Engine) {
+    if e.focus.field == dom.NONE || e.now < e.focus.blink_at { return }
+    e.focus.shown = !e.focus.shown
+    e.focus.blink_at = e.now + BLINK
+    e.unpainted = true
+}
+
+/// Whether the window has the keyboard. Without it there's no caret, and nothing looks focused.
+pub fn Engine.set_active(mut e: Engine, on: bool) {
+    if e.active == on { return }
+    e.active = on
+    e.unpainted = true
+    let n = e.focus.node
+    let target = if n == dom.NONE { 0 } else { e.name(n) }
+    e.events.list.push(Event { kind: ACTIVE, target, from: if on { 1 } else { 0 } })
+    if n == dom.NONE { return }
+    e.set_state(n, if e.focus.visible { dom.FOCUS | dom.FOCUS_VISIBLE } else { dom.FOCUS }, on)
+    if on { e.move_state(dom.NONE, n, dom.FOCUS_WITHIN) } else { e.move_state(n, dom.NONE, dom.FOCUS_WITHIN) }
+}
+
+// ---------------------------------------------------------------- changing the value
+
+/// The script writes a value.
+fn Engine.set_value(mut e: Engine, n: u32, value: str) {
+    if e.doc.nodes[n.to_u64()].text == value { return }
+    e.put_text(n, value.clone())
+    if e.focus.field != n { return }
+    e.focus.caret = value.len().to_u32()
+    e.focus.anchor = e.focus.caret
+    e.focus.undo.clear()
+    e.focus.undone.clear()
+    e.focus.typing = false
+    e.focus.unfinished_from = 0
+    e.focus.unfinished_to = 0
+    e.focus.before = value.clone()
+}
+
+fn Engine.put_text(mut e: Engine, n: u32, move text: str) {
+    let empty = text.len() == 0
+    e.doc.nodes[n.to_u64()].text = move text
+    e.set_state(n, dom.EMPTY_VALUE, empty)
+    e.mark(n, dom.DIRTY_LAYOUT | dom.DIRTY_PAINT)
+}
+
+/// Inserts typed or pasted text in place of the selection.
+fn Engine.write(mut e: Engine, typed: str) needs { dom.Text } {
+    let n = e.focus.field
+    if n == dom.NONE || typed.len() == 0 || !e.can_edit(n) { return }
+    let node = e.doc.nodes[n.to_u64()]
+    let area = node.role is .TextArea
+    let digits = is_kind(node, "number")
+    let clean = ""
+    for c in std.text.chars(typed) {
+        if c == 13 || (c < 32 && c != 10 && c != 9) || c == 127 { continue }
+        if c == 10 && !area { clean.push(" "); continue }
+        if digits && !(c >= 48 && c <= 57 || c == 45 || c == 43 || c == 46 || c == 101 || c == 69) { continue }
+        clean.push_scalar(c)
+    }
+    if e.focus.unfinished_to != 0 {
+        e.focus.anchor = e.focus.unfinished_from
+        e.focus.caret = e.focus.unfinished_to
+        e.focus.unfinished_from = 0
+        e.focus.unfinished_to = 0
+    }
+    let (from, to) = e.selection()
+    if node.attr("maxlength") is .Some(limit) {
+        let room = (std.num.parse_u32(limit) ?? std.u32.MAX).to_u64() + units(node.text[from.to_u64()..to.to_u64()])
+        let used = units(node.text)
+        clean = first_units(clean, if room > used { room - used } else { 0 })
+    }
+    if clean.len() == 0 && from == to { return }
+    e.replace(from, to, clean, clean.len() <= 4)
+}
+
+/// Text that an input method is still working on. It's part of the value, underlined, until `text` delivers the result.
+pub fn Engine.compose(mut e: Engine, text: str, caret: u32) needs { dom.Text } { e.take(.Compose(text.clone(), caret)) }
+
+fn Engine.put_unfinished(mut e: Engine, text: str, caret: u32) needs { dom.Text } {
+    let n = e.focus.field
+    if n == dom.NONE || !e.can_edit(n) { return }
+    let (from, to) = if e.focus.unfinished_to != 0 { (e.focus.unfinished_from, e.focus.unfinished_to) } else { e.selection() }
+    if from == to && text.len() == 0 { return }
+    e.replace(from, to, text, true)
+    e.focus.unfinished_from = from
+    e.focus.unfinished_to = if text.len() == 0 { 0 } else { from + text.len().to_u32() }
+    e.focus.caret = from + bytes_of(text, caret.to_u64())
+    e.focus.anchor = e.focus.caret
+}
+
+fn Engine.can_edit(e: Engine, n: u32) -> bool {
+    let node = e.doc.nodes[n.to_u64()]
+    node.state & dom.DISABLED == 0 && node.attr("readonly").is_none()
+}
+
+fn Engine.replace(mut e: Engine, from: u32, to: u32, with: str, typing: bool) needs { dom.Text } {
+    let n = e.focus.field
+    let old = e.doc.nodes[n.to_u64()].text.clone()
+    if !(typing && e.focus.typing) {
+        if e.focus.undo.len() >= MOST_UNDO { let _ = e.focus.undo.remove(0) ?? Edit {} }
+        e.focus.undo.push(Edit { text: old.clone(), anchor: e.focus.anchor, caret: e.focus.caret })
+    }
+    e.focus.typing = typing
+    e.focus.undone.clear()
+    let text = old[..from.to_u64()].clone()
+    text.push(with)
+    text.push(old[to.to_u64()..])
+    e.put_text(n, move text)
+    e.focus.caret = from + with.len().to_u32()
+    e.focus.anchor = e.focus.caret
+    e.focus.column = -1.0
+    e.tell_edited(n, with, false)
+    e.keep_caret_visible()
+}
+
+fn Engine.go_back(mut e: Engine, forward: bool) needs { dom.Text } {
+    let n = e.focus.field
+    let now = Edit { text: e.doc.nodes[n.to_u64()].text.clone(), anchor: e.focus.anchor, caret: e.focus.caret }
+    let to = if forward { e.focus.undone.pop() ?? return } else { e.focus.undo.pop() ?? return }
+    if forward { e.focus.undo.push(move now) } else { e.focus.undone.push(move now) }
+    e.focus.typing = false
+    e.focus.anchor = to.anchor
+    e.focus.caret = to.caret
+    e.put_text(n, to.text.clone())
+    e.tell_edited(n, "", false)
+    e.keep_caret_visible()
+}
+
+/// Tells the script that the user is done with a value, if it's a new one.
+fn Engine.finish_edit(mut e: Engine) {
+    let n = e.focus.field
+    if n == dom.NONE || e.doc.nodes[n.to_u64()].text == e.focus.before { return }
+    e.focus.before = e.doc.nodes[n.to_u64()].text.clone()
+    e.focus.typing = false
+    e.tell_edited(n, "", true)
+}
+
+fn Engine.tell_edited(mut e: Engine, n: u32, typed: str, final: bool) {
+    let target = e.name(n)
+    let value = e.doc.nodes[n.to_u64()].text.clone()
+    let (text, text_len) = e.events.say(value)
+    let (code, code_len) = e.events.say(typed)
+    let checked = if e.doc.nodes[n.to_u64()].state & dom.CHECKED != 0 { IS_CHECKED } else { 0 }
+    let start: i32 = 0
+    let end: i32 = 0
+    if e.focus.field == n {
+        let (from, to) = e.selection()
+        start = units(value[..from.to_u64()]).to_i32()
+        end = units(value[..to.to_u64()]).to_i32()
+    }
+    e.events.list.push(Event { kind: EDITED, target, flags: checked | (if final { FINAL } else { 0 }), text, text_len, code, code_len, start, end })
+}
+
+// ---------------------------------------------------------------- moving the caret
+
+/// A selection from the script, in UTF-16 units. -1 is the end.
+fn Engine.select(mut e: Engine, n: u32, start: i32, end: i32) {
+    if n == dom.NONE || e.focus.field != n { return }
+    let text = e.doc.nodes[n.to_u64()].text
+    let from = if start < 0 { text.len().to_u32() } else { bytes_of(text, start.to_u64()) }
+    let to = if end < 0 { text.len().to_u32() } else { bytes_of(text, end.to_u64()) }
+    e.focus.anchor = std.num.min(from, to)
+    e.focus.caret = to
+    e.show_caret_now()
+}
+
+fn Engine.move_caret(mut e: Engine, to: u32, keep: bool) needs { dom.Text } {
+    e.focus.caret = to
+    if !keep { e.focus.anchor = to }
+    e.focus.typing = false
+    e.focus.column = -1.0
+    e.keep_caret_visible()
+}
+
+/// Returns whether the key means something in a text field.
+fn Engine.field_key(mut e: Engine, key: str, mods: u32) -> bool needs { dom.Text } {
+    let n = e.focus.field
+    let text = e.doc.nodes[n.to_u64()].text.clone()
+    let words = words_in(e.doc.nodes[n.to_u64()])
+    let area = e.doc.nodes[n.to_u64()].role is .TextArea
+    let end = text.len().to_u32()
+    let shift = mods & SHIFT != 0
+    let command = mods & (if e.mac { META } else { CTRL }) != 0
+    let word = mods & (if e.mac { ALT } else { CTRL }) != 0
+    let whole = e.mac && command
+    let caret = e.focus.caret
+    let (from, to) = e.selection()
+    match key {
+        "ArrowLeft" => e.move_caret(if whole { e.line_edge(caret, false) } else if word { word_left(words, caret) } else if from != to && !shift { from } else { left_of(text, caret) }, shift)
+        "ArrowRight" => e.move_caret(if whole { e.line_edge(caret, true) } else if word { word_right(words, caret, e.mac) } else if from != to && !shift { to } else { right_of(text, caret) }, shift)
+        "ArrowUp" | "ArrowDown" => {
+            let down = key == "ArrowDown"
+            if whole || !area {
+                e.move_caret(if down { end } else { 0 }, shift)
+                return true
+            }
+            e.settle()
+            let now = e.caret_rect(n, caret)
+            let column = if e.focus.column >= 0.0 { e.focus.column } else { now.x }
+            let next = e.offset_at(n, column, now.y + now.h * 0.5 + (if down { 1.0 } else { -1.0 }) * e.line_height(n))
+            e.move_caret(if down && next < caret { end } else if !down && next > caret { 0 } else { next }, shift)
+            e.focus.column = column
+        }
+        "Home" => e.move_caret(if command { 0 } else { e.line_edge(caret, false) }, shift)
+        "End" => e.move_caret(if command { end } else { e.line_edge(caret, true) }, shift)
+        "Backspace" | "Delete" => {
+            if !e.can_edit(n) { return true }
+            let back = key == "Backspace"
+            if from != to { e.replace(from, to, "", false) }
+            else if back {
+                let start = if whole { e.line_edge(caret, false) } else if word { word_left(words, caret) } else { left_of(text, caret) }
+                if start < caret { e.replace(start, caret, "", !word) }
+            } else {
+                let stop = if word { word_right(words, caret, e.mac) } else { right_of(text, caret) }
+                if stop > caret { e.replace(caret, stop, "", !word) }
+            }
+        }
+        "Enter" => {
+            if area { if e.can_edit(n) && !command { e.replace(from, to, "\n", false) } } else {
+                e.finish_edit()
+                e.submit(n)
+            }
+        }
+        _ => {
+            if !command { return false }
+            match key {
+                "a" | "A" => {
+                    e.focus.anchor = 0
+                    e.focus.caret = end
+                    e.show_caret_now()
+                }
+                "c" | "C" | "x" | "X" => {
+                    // A password stays where it is.
+                    if from == to || is_kind(e.doc.nodes[n.to_u64()], "password") { return true }
+                    let (at, length) = e.events.say(text[from.to_u64()..to.to_u64()])
+                    e.events.list.push(Event { kind: COPY, text: at, text_len: length })
+                    if key is "x" | "X" && e.can_edit(n) { e.replace(from, to, "", false) }
+                }
+                "v" | "V" => { if e.can_edit(n) { e.events.list.push(Event { kind: PASTE }) } }
+                "z" | "Z" => e.go_back(shift)
+                "y" | "Y" => e.go_back(true)
+                _ => return false
+            }
+        }
+    }
+    true
+}
+
+/// The start or end of the line that is shown around `at`.
+fn Engine.line_edge(mut e: Engine, at: u32, end: bool) -> u32 needs { dom.Text } {
+    e.settle()
+    let n = e.focus.field
+    let box = e.doc.boxes[n.to_u64()]
+    let r = e.caret_rect(n, at)
+    e.offset_at(n, if end { 10000000.0 } else { -10000000.0 }, r.y + r.h * 0.5)
+}
+
+fn is_joined(c: u32) -> bool {
+    c >= 0x300 && c <= 0x36f || c >= 0x1ab0 && c <= 0x1aff || c >= 0x1dc0 && c <= 0x1dff || c >= 0x20d0 && c <= 0x20ff || c == 0x200d
+        || c >= 0xfe00 && c <= 0xfe0f || c >= 0xfe20 && c <= 0xfe2f || c >= 0x1f3fb && c <= 0x1f3ff || c >= 0xe0020 && c <= 0xe007f
+}
+fn is_flag_letter(c: u32) -> bool { c >= 0x1f1e6 && c <= 0x1f1ff }
+
+/// The position after the character at `at`, with everything that is drawn as one with it.
+fn right_of(text: str, at: u32) -> u32 {
+    let i = at.to_u64()
+    if i >= text.len() { return text.len().to_u32() }
+    let first = std.text.decode_char(text, i)
+    i += first.len
+    let last = first.c
+    let flags: u32 = if is_flag_letter(first.c) { 1 } else { 0 }
+    while i < text.len() {
+        let c = std.text.decode_char(text, i)
+        let pair = flags == 1 && is_flag_letter(c.c)
+        if !is_joined(c.c) && last != 0x200d && !pair { break }
+        if pair { flags = 2 }
+        last = c.c
+        i += c.len
+    }
+    i.to_u32()
+}
+
+fn left_of(text: str, at: u32) -> u32 {
+    // Emoji are the only long ones, and this is far enough back for them.
+    let from: u64 = if at > 80 { at.to_u64() - 80 } else { 0 }
+    while !text.is_char_boundary(from) { from += 1 }
+    let i = from.to_u32()
+    while true {
+        let next = right_of(text, i)
+        if next >= at { return i }
+        i = next
+    }
+    i
+}
+
+/// 0 space, 1 letters and digits, 2 anything else.
+fn class_of(c: u32) -> u32 {
+    if c == 32 || c == 9 || c == 10 || c == 0xa0 { 0 } else if c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c > 0xbf { 1 } else { 2 }
+}
+
+/// The text of a field for going through it word by word. A password doesn't give away where its words are.
+fn words_in(node: dom.Node) -> str { if is_kind(node, "password") { std.text.repeat("x", node.text.len()) } else { node.text.clone() } }
+
+fn word_left(text: str, at: u32) -> u32 {
+    let i = at
+    while i > 0 && class_of(std.text.decode_char(text, left_of(text, i).to_u64()).c) == 0 { i = left_of(text, i) }
+    if i == 0 { return 0 }
+    let kind = class_of(std.text.decode_char(text, left_of(text, i).to_u64()).c)
+    while i > 0 && class_of(std.text.decode_char(text, left_of(text, i).to_u64()).c) == kind { i = left_of(text, i) }
+    i
+}
+
+/// Windows goes to the start of the next word, macOS to the end of this one.
+fn word_right(text: str, at: u32, mac: bool) -> u32 {
+    let i = at.to_u64()
+    let end = text.len()
+    if mac { while i < end && class_of(std.text.decode_char(text, i).c) == 0 { i = right_of(text, i.to_u32()).to_u64() } }
+    if i < end {
+        let kind = class_of(std.text.decode_char(text, i).c)
+        while i < end && class_of(std.text.decode_char(text, i).c) == kind { i = right_of(text, i.to_u32()).to_u64() }
+    }
+    if !mac { while i < end && class_of(std.text.decode_char(text, i).c) == 0 { i = right_of(text, i.to_u32()).to_u64() } }
+    i.to_u32()
+}
+
+/// Length in UTF-16 units, which is how JavaScript counts.
+fn units(text: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        if b & 0xc0 != 0x80 { count += if b >= 0xf0 { 2 } else { 1 } }
+    }
+    count
+}
+/// The byte where unit number `at` begins, or the end.
+fn bytes_of(text: str, at: u64) -> u32 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < text.len() && count < at {
+        let c = std.text.decode_char(text, i)
+        count += if c.len == 4 { 2 } else { 1 }
+        i += c.len
+    }
+    i.to_u32()
+}
+fn first_units(text: str, count: u64) -> str {
+    let end = bytes_of(text, count).to_u64()
+    // Not half of a character.
+    if units(text[..end]) > count { end = left_of(text, end.to_u32()).to_u64() }
+    text[..end].clone()
+}
+
+// ---------------------------------------------------------------- places on screen
+
+fn Engine.line_height(e: Engine, n: u32) -> f32 needs { dom.Text } {
+    let s = e.doc.styles[n.to_u64()].text
+    match s.line_height {
+        .Px(px) => px
+        .Number(by) => by * s.size
+        .Normal => {
+            let m = dom.Text.metrics(s.font)
+            (m.ascent + m.descent + m.line_gap) * s.size
+        }
+    }
+}
+
+/// The caret before the byte `at`, in CSS px from the corner of the border box, before scrolling.
+fn Engine.caret_rect(e: Engine, n: u32, at: u32) -> dom.Rect needs { dom.Text } {
+    let node = e.doc.nodes[n.to_u64()]
+    let b = e.doc.boxes[n.to_u64()]
+    let lines = e.doc.lines[n.to_u64()]
+    let found: Option<dom.Piece> = .None
+    for p in lines.pieces { if p.kind is .Text && p.node == n && p.text_from <= at { found = .Some(p) } }
+    let from = if found is .Some(p) { p.text_from } else { 0 }
+    // Empty lines have no pieces.
+    let breaks: u32 = 0
+    for i in from.to_u64()..std.num.min(at.to_u64(), node.text.len()) { if std.text.byte(node.text, i) == '\n' { breaks += 1 } }
+    let line = e.line_height(n)
+    let left = b.border.left + b.padding.left
+    if found is .Some(p) {
+        if breaks == 0 { return dom.Rect { x: x_in(lines, node.text, p, at), y: p.y, w: 1.0, h: p.h } }
+        return dom.Rect { x: left, y: p.y + line * breaks.to_f32(), w: 1.0, h: p.h }
+    }
+    let m = dom.Text.metrics(e.doc.styles[n.to_u64()].text.font)
+    let h = (m.ascent + m.descent) * e.doc.styles[n.to_u64()].text.size
+    let top = b.border.top + b.padding.top
+    let room = if node.role is .Input { b.h - top - b.border.bottom - b.padding.bottom } else { line }
+    dom.Rect { x: left, y: top + (room - h) * 0.5 + line * breaks.to_f32(), w: 1.0, h }
+}
+
+/// The glyphs from `i` on that belong to one cluster: where the next one starts, its width and its last byte.
+fn cluster(lines: dom.Lines, p: dom.Piece, i: u32) -> (u32, f32, u32) {
+    let end = p.glyphs + p.count
+    let at = lines.glyphs[i.to_u64()].at
+    let j = i
+    let width: f32 = 0.0
+    while j < end && lines.glyphs[j.to_u64()].at == at {
+        width += lines.glyphs[j.to_u64()].advance
+        j += 1
+    }
+    (j, width, if j < end { lines.glyphs[j.to_u64()].at } else { p.text_to })
+}
+
+fn characters(text: str, from: u32, to: u32) -> f32 {
+    let count: u32 = 0
+    for i in from.to_u64()..std.num.min(to.to_u64(), text.len()) { if std.text.byte(text, i) & 0xc0 != 0x80 { count += 1 } }
+    std.num.max(count, 1).to_f32()
+}
+
+fn x_in(lines: dom.Lines, text: str, p: dom.Piece, at: u32) -> f32 {
+    let x = p.x
+    let i = p.glyphs
+    while i < p.glyphs + p.count {
+        let start = lines.glyphs[i.to_u64()].at
+        let (next, width, stop) = cluster(lines, p, i)
+        if at < stop {
+            // Several letters can share a glyph.
+            if at > start { x += width * characters(text, start, at) / characters(text, start, stop) }
+            break
+        }
+        x += width
+        i = next
+    }
+    x
+}
+
+/// The position nearest to a point given like `caret_rect`.
+fn Engine.offset_at(e: Engine, n: u32, x: f32, y: f32) -> u32 needs { dom.Text } {
+    let text = e.doc.nodes[n.to_u64()].text
+    let lines = e.doc.lines[n.to_u64()]
+    let line = e.line_height(n)
+    let found: Option<dom.Piece> = .None
+    for p in lines.pieces { if p.kind is .Text && p.node == n && (found.is_none() || p.y - (line - p.h) * 0.5 <= y) { found = .Some(p) } }
+    let b = e.doc.boxes[n.to_u64()]
+    let start: u64 = 0
+    let top = b.border.top + b.padding.top
+    if found is .Some(p) {
+        start = p.text_from.to_u64()
+        top = p.y - (line - p.h) * 0.5
+    }
+    let below = if e.doc.nodes[n.to_u64()].role is .Input { 0.0 } else { ((y - top) / std.f32.max(line, 1.0)).floor() }
+    if below >= 1.0 || found.is_none() {
+        // On an empty line, or under the last one.
+        let i = start
+        let left = std.f32.min(std.f32.max(below, 0.0), 100000.0).to_u32()
+        while i < text.len() && left > 0 {
+            if std.text.byte(text, i) == '\n' { left -= 1 }
+            i += 1
+        }
+        return i.to_u32()
+    }
+    let .Some(p) = found else { return 0 }
+    let at = p.x
+    let i = p.glyphs
+    while i < p.glyphs + p.count {
+        let from = lines.glyphs[i.to_u64()].at
+        let (next, width, stop) = cluster(lines, p, i)
+        if x < at + width {
+            let count = characters(text, from, stop)
+            let chosen = ((x - at) / std.f32.max(width, 0.001) * count + 0.5).floor()
+            let c = from
+            for _ in 0..std.f32.max(chosen, 0.0).to_u32() { c = right_of(text, c) }
+            return std.num.min(c, stop)
+        }
+        at += width
+        i = next
+    }
+    // Behind the last letter, but in front of the line break.
+    let last = p.text_to.to_u64()
+    while last > p.text_from.to_u64() && last <= text.len() && std.text.byte(text, last - 1) == '\n' { last -= 1 }
+    std.num.min(last, text.len()).to_u32()
+}
+
+/// The rectangles that cover the text between two positions.
+fn Engine.text_rects(e: Engine, n: u32, from: u32, to: u32, mut out: Vec<dom.Rect>) {
+    let lines = e.doc.lines[n.to_u64()]
+    let text = e.doc.nodes[n.to_u64()].text
+    for p in lines.pieces {
+        if !(p.kind is .Text) || p.node != n || p.text_to <= from || p.text_from >= to { continue }
+        let left = x_in(lines, text, p, std.num.max(from, p.text_from))
+        let right = x_in(lines, text, p, std.num.min(to, p.text_to))
+        // A selected line break shows as a narrow strip.
+        let more = if to > p.text_to && p.text_to.to_u64() < text.len() { p.h * 0.25 } else { 0.0 }
+        out.push(dom.Rect { x: left, y: p.y, w: right - left + more, h: p.h })
+    }
+}
+
+fn Engine.field_marks(e: Engine) -> paint.FieldMarks needs { dom.Text } {
+    let n = e.focus.field
+    if n == dom.NONE || !e.active { return paint.FieldMarks {} }
+    let out = paint.FieldMarks { node: n }
+    let (from, to) = e.selection()
+    if from != to { e.text_rects(n, from, to, mut out.selection) }
+    if e.focus.unfinished_to != 0 {
+        e.text_rects(n, e.focus.unfinished_from, e.focus.unfinished_to, mut out.unfinished)
+        for i in 0..out.unfinished.len() {
+            out.unfinished[i].y += out.unfinished[i].h - 1.0
+            out.unfinished[i].h = 1.0
+        }
+    }
+    if from == to && e.focus.shown { out.caret = .Some(e.caret_rect(n, e.focus.caret)) }
+    out
+}
+
+/// In device pixels, for the window of an input method.
+pub fn Engine.caret_in_window(mut e: Engine) -> Option<dom.Rect> needs { dom.Text } {
+    let n = e.focus.field
+    if n == dom.NONE { return .None }
+    e.settle()
+    let r = e.caret_rect(n, e.focus.caret)
+    let node = e.doc.nodes[n.to_u64()]
+    let m = paint.box_in_window(e.doc, n)
+    let k = e.doc.scale
+    let a = m.at(dom.Point { x: r.x - node.scroll_x, y: r.y - node.scroll_y })?
+    let b = m.at(dom.Point { x: r.x - node.scroll_x, y: r.y + r.h - node.scroll_y })?
+    .Some(dom.Rect { x: a.x * k, y: a.y * k, w: r.w * k, h: (b.y - a.y).abs() * k })
+}
+
+fn Engine.keep_caret_visible(mut e: Engine) needs { dom.Text } {
+    e.show_caret_now()
+    e.settle()
+    let n = e.focus.field
+    let r = e.caret_rect(n, e.focus.caret)
+    let b = e.doc.boxes[n.to_u64()]
+    let node = e.doc.nodes[n.to_u64()]
+    let left = b.border.left + b.padding.left
+    let top = b.border.top + b.padding.top
+    let w = b.w - left - b.border.right - b.padding.right - b.bar_w
+    let h = b.h - top - b.border.bottom - b.padding.bottom - b.bar_h
+    if node.role is .Input {
+        let widest: f32 = 0.0
+        for p in e.doc.lines[n.to_u64()].pieces { widest = std.f32.max(widest, p.x + p.w - left + 1.0) }
+        let most = std.f32.max(widest - w, 0.0)
+        e.set_scroll(n, std.f32.clamp(position_for(r.x - left, 1.0, node.scroll_x, w, 3), 0.0, most), 0.0)
+    } else {
+        let (most_x, most_y) = e.scroll_range(n)
+        e.stop_scrolling(n)
+        e.set_scroll(n, std.f32.clamp(position_for(r.x - left, 1.0, node.scroll_x, w, 3), 0.0, most_x), std.f32.clamp(position_for(r.y - top, r.h, node.scroll_y, h, 3), 0.0, most_y))
+    }
+    e.reveal(n, NEAREST, 0)
+}
+
+// ---------------------------------------------------------------- with the mouse
+
+/// The position in the focused field under the pointer.
+fn Engine.position_under(e: Engine, p: PointerInput) -> u32 needs { dom.Text } {
+    let n = e.focus.field
+    let .Some(q) = paint.point_in_box(e.doc, n, p.x / e.doc.scale, p.y / e.doc.scale) else { return e.focus.caret }
+    let node = e.doc.nodes[n.to_u64()]
+    e.offset_at(n, q.x + node.scroll_x, q.y + node.scroll_y)
+}
+
+/// One click sets the caret, two select a word, three everything.
+fn Engine.put_caret(mut e: Engine, p: PointerInput, clicks: u32) needs { dom.Text } {
+    let at = e.position_under(p)
+    let text = e.doc.nodes[e.focus.field.to_u64()].text.clone()
+    if clicks == 1 {
+        e.move_caret(at, p.mods & SHIFT != 0)
+        return
+    }
+    let words = words_in(e.doc.nodes[e.focus.field.to_u64()])
+    e.focus.anchor = if clicks == 2 { word_left(words, right_of(text, at)) } else { 0 }
+    e.focus.caret = if clicks == 2 { std.num.max(word_right(words, at, true), e.focus.anchor) } else { text.len().to_u32() }
+    e.focus.typing = false
+    e.show_caret_now()
+}
+
+fn Engine.select_to(mut e: Engine, p: PointerInput) needs { dom.Text } {
+    if e.focus.field == dom.NONE { return }
+    e.settle()
+    e.move_caret(e.position_under(p), true)
+}

@@ -1,0 +1,12 @@
+/build/
+# Only the scripts belong here. toolchain/get.mjs downloads the rest.
+/toolchain/*
+!/toolchain/get.mjs
+!/toolchain/env.sh
+!/toolchain/blood.cmake
+node_modules/
+.diastole/
+*.exe
+*.dll
+*.obj
+*.pdb
