@@ -80,3 +80,7 @@ dia_set(view, "tracks[3].liked", "false");
 - [The guide an agent gets](kit/GUIDE.md)
 
 **Tests:** `node tests\runtime\run.mjs` for the whole app, `npm test` in `kit` for the agent's tools. For the engine's core, in Git Bash: `. toolchain/env.sh`, then `blood test css` (or `layout`, `dom`, `paint`, `vector`, `engine`) in `engine/core`.
+
+## Licence
+
+[MIT](LICENSE). [Third-party notices](THIRD-PARTY-NOTICES.md) list the two things in here that come from elsewhere.
