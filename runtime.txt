@@ -1,0 +1,123 @@
+ok   core (5.2 s)
+   48 tests, 0 failed
+ok   web: unfinished ui stays hidden (26.3 s)
+       as the first UI: visible in 0 of 1 frames
+       until another one comes: visible in 0 of 17 frames
+       behind a running UI: visible in 0 of 152 frames
+ok   web: stuck newcomer cannot slow the running ui (10.3 s)
+       60.2 frames per second alone, 60.2 next to a UI in an endless loop
+ok   web: reserved key (9.7 s)
+       with the script in an endless loop: back after 56 ms
+ok   web: failing ui is replaced (8.6 s)
+       loop: back after 3897 ms
+       fatal: back after 57 ms
+       blank: back after 881 ms
+ok   web: flooding ui is stopped (8.5 s)
+       flood: back after 187 ms, the app grew from 13 to 15 MB
+       flood in an endless loop: back after 146 ms, the app grew from 14 to 15 MB
+       flood with long texts: back after 3583 ms, the app grew from 14 to 15 MB
+ok   web: browser blocked by a loop (2.8 s)
+       red is back after 198 ms: it requested files in an endless loop
+ok   web: browser blocked slowly (2.8 s)
+       red is back after 241 ms: it requested files in an endless loop
+ok   web: browser blocked by a new ui (9.4 s)
+       refused after 889 ms: it requested files in an endless loop
+       the browser got over it
+ok   web: builtin ui that keeps failing (4.6 s)
+ok   web: ending processes (3.9 s)
+       page process ended: red is back after 54 ms, because its process ended
+ok   web: graphics process ends (4.7 s)
+       graphics process ended: the first good frame after 109 ms, 0 without the UI
+       graphics process ended: the first good frame after 332 ms, 10 without the UI
+ok   web: data from many threads (3.4 s)
+       646709 calls per second from 4 threads became 306 changes per second in the UI
+ok   web: commands with answers (2.0 s)
+ok   web: keyboard focus (7.0 s)
+ok   web: hidden view (6.9 s)
+       1 frames in the 2.5 s while it was hidden
+       shown again after a swap: the new UI is there after 9 ms
+ok   web: sizes (2.2 s)
+ok   web: mistakes of the app (1.6 s)
+ok   web: resizing (4.9 s)
+       at rest, 20 frames: 0 with a gap of up to 0 pixels, 0 with a part cut off. The app was held up for at most 74.1 ms
+       40 steps smaller, 67 frames: 4 with a gap of up to 10 pixels, 0 with a part cut off. The app was held up for at most 2.6 ms
+       40 steps larger, 70 frames: 0 with a gap of up to 0 pixels, 2 with a part cut off. The app was held up for at most 2.5 ms
+ok   web: two views (7.2 s)
+       the right one draws 60.3 frames per second, and 59.5 while the left one is stuck
+ok   web: app is not held up (20.1 s)
+       from opening to the first UI on screen: at most 63.4 ms at a time
+       20 swaps: at most 18.3 ms at a time, median 9.0 ms
+       closing with a UI at work: 10.2 ms
+       closing with a UI in an endless loop: 27.1 ms
+       closing with a UI and one asleep: 18.9 ms
+       closing with a swap in progress: 48.3 ms
+       closing with a new UI in an endless loop: 19.2 ms
+ok   web: closing (1.9 s)
+ok   web: broken builtin ui (1.7 s)
+       the built-in UI doesn't start: its script failed while loading: TypeError: undefined is not an object (evaluating 'settings.title') (web/app.js:4:26)
+ok   web: broken uis (22.2 s)
+     throws-on-load: refused after 440 ms: its script failed while loading: TypeError: undefined is not an object (evaluating 'settings.title') (web/app.js:4:26)
+     no-hello: refused after 5140.5 ms: it didn't say hello within 5 s: its script didn't load, or never got to the end
+     loops-on-mount: refused after 6567 ms: it didn't mount within 3 s: its script is stuck, or waits for something
+     mounts-blank: refused after 194.2 ms: it mounted, but shows nothing
+     logs-forever: refused after 461.6 ms: it flooded the app with messages
+     breaks-on-old-state: on screen after 231.6 ms, without the old state
+     loops-on-click: it didn't answer for 3 s: its script seems to be stuck. The previous UI was back 4342 ms after the click
+     goes-blank: it went blank. The previous UI was back 975 ms after the click
+ok   web: closing (5.8 s)
+     closed after 41 ms with a stuck UI, 170 ms in the middle of a swap, 130 ms while a new UI is stuck, 111 ms right at the start
+ok   web: control pipe (7.3 s)
+ok   web: crash and restart (23.1 s)
+     the last good UI was back 1939 ms after the app was started again
+ok   web: dialogs (6.1 s)
+ok   web: hundred swaps (27.8 s)
+     100 swaps: median 180 ms, p95 233 ms, slowest 342 ms. 107 clicks in between.
+     memory of all processes: 83 MB after 30 swaps, 78.1 MB after 100 (each with one sleeping UI)
+ok   web: late clicks (5.5 s)
+     swapped after 349.3 ms, with 3 of 10 clicks done by then
+ok   web: preview driver (16.2 s)
+ok   web: sandbox (5.0 s)
+     49 attempts with a result and 19 silent ones: all blocked, nothing arrived at the listener
+ok   web: two at once (6.2 s)
+ok   kit: broken uis (23.3 s)
+     throws-on-load: refused after 266.7 ms: it gave up: undefined is not an object (evaluating '[][0].title')
+     no-hello: refused after 5119.4 ms: it didn't say hello within 5 s: its script didn't load, or never got to the end
+     loops-on-mount: refused after 6546.9 ms: it didn't mount within 3 s: its script is stuck, or waits for something
+     mounts-blank: refused after 264.1 ms: it mounted, but shows nothing
+     logs-forever: refused after 452.1 ms: it flooded the app with messages
+     breaks-on-old-state: on screen after 301.8 ms, without the old state
+     loops-on-click: it didn't answer for 3 s: its script seems to be stuck. The previous UI was back 4145 ms after the click
+     goes-blank: it went blank. The previous UI was back 451 ms after the click
+ok   kit: closing (9.0 s)
+     closed after 26 ms with a stuck UI, 59 ms in the middle of a swap, 36 ms while a new UI is stuck, 44 ms right at the start
+ok   kit: control pipe (7.6 s)
+ok   kit: crash and restart (23.8 s)
+     the last good UI was back 2067 ms after the app was started again
+ok   kit: hundred swaps (29.1 s)
+     100 swaps: median 191 ms, p95 259 ms, slowest 288 ms. 112 clicks in between.
+     memory of all processes: 92.9 MB after 30 swaps, 91.9 MB after 100 (each with one sleeping UI)
+ok   kit: late clicks (5.4 s)
+     swapped after 362.7 ms, with 3 of 10 clicks done by then
+ok   kit: resting canvases (11.8 s)
+     drawn per second: fill 8.6, settle 9.0, shapes 8.6, text 8.6, dice 61.6, always 61.6
+     "shapes" was drawn on every frame from 451 to 1435 ms, the last time after 5923 ms
+     drawn again after 1 ms because of a $state variable, after 66 ms because of any other
+ok   kit: title bar (2.8 s)
+ok   web: swaps without a glitch (14.2 s)
+       30 swaps, 687 frames: 341 red, 346 green, 0 of neither, 30 switches, longest time between two frames 33 ms
+       swap time: median 256 ms, 95 % below 290 ms, slowest 327 ms
+ok   web: way back without a glitch (11.8 s)
+       32 swaps, 576 frames: 355 red, 221 green, 0 of neither, 32 switches, longest time between two frames 36 ms
+       time to go back: median 40 ms, 95 % below 47 ms, slowest 49 ms
+ok   web: graphics card draws without a glitch (23.2 s)
+       32 swaps, 627 frames: 398 red, 229 green, 0 of neither, 32 switches, longest time between two frames 666 ms
+       time to go back: median 41 ms, 95 % below 49 ms, slowest 50 ms
+ok   web: usage (27.1 s)
+     idle: 1.8 % of one core, 45.9 MB private memory, 59.8 fps, frames 17 ms (p95 21 ms)
+     minimized: 0.1 % of one core, 45.7 MB
+     playing: 30.7 % of one core, 51.3 MB private memory, 60 fps, frames 17 ms (p95 19 ms)
+ok   kit: usage (27.0 s)
+     idle: 1.4 % of one core, 50.7 MB private memory, 59.8 fps, frames 17 ms (p95 24 ms)
+     minimized: 0.2 % of one core, 50.5 MB
+     playing: 17.1 % of one core, 55.1 MB private memory, 60.2 fps, frames 17 ms (p95 19 ms)
+46 tests, 0 failed, 497 s. The computer was 54 % busy, other programs included.
