@@ -1,0 +1,145 @@
+Blood 0.0.27 ...
+LLVM 23.1.7, only what Blood compiles and links with ...
+QuickJS-ng 0.19.0 ...
+WebView2 SDK 1.0.4443.33 ...
+WebView2 SDK 1.0.4443.33: done
+QuickJS-ng 0.19.0: done
+Blood 0.0.27: done
+LLVM 23.1.7, only what Blood compiles and links with: done
+
+added 26 packages, and audited 27 packages in 4s
+
+found 0 vulnerabilities
+-- The C compiler identification is MSVC 19.52.37032.0
+-- The CXX compiler identification is MSVC 19.52.37032.0
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - done
+-- Check for working C compiler: C:/Program Files/Microsoft Visual Studio/18/Enterprise/VC/Tools/MSVC/14.52.37025/bin/Hostx64/x64/cl.exe - skipped
+-- Detecting C compile features
+-- Detecting C compile features - done
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: C:/Program Files/Microsoft Visual Studio/18/Enterprise/VC/Tools/MSVC/14.52.37025/bin/Hostx64/x64/cl.exe - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- Configuring done (8.3s)
+-- Generating done (0.1s)
+-- Build files have been written to: D:/a/diastole/diastole/work/build
+[0/2] Re-checking globbed directories...
+[1/99] Compiling shader piece_vs_piece
+compilation header save succeeded; see D:\a\diastole\diastole\work\build\engine\win\shaders\piece_vs_piece.h
+[2/99] Compiling shader piece_ps_piece
+compilation header save succeeded; see D:\a\diastole\diastole\work\build\engine\win\shaders\piece_ps_piece.h
+[3/99] Compiling shader frame_vs_main
+compilation header save succeeded; see D:\a\diastole\diastole\work\build\engine\win\shaders\frame_vs_main.h
+[4/99] Compiling shader layer_vs_pass
+compilation header save succeeded; see D:\a\diastole\diastole\work\build\engine\win\shaders\layer_vs_pass.h
+[5/99] Compiling shader layer_ps_copy
+compilation header save succeeded; see D:\a\diastole\diastole\work\build\engine\win\shaders\layer_ps_copy.h
+[6/99] Compiling shader layer_ps_composite
+compilation header save succeeded; see D:\a\diastole\diastole\work\build\engine\win\shaders\layer_ps_composite.h
+[7/99] Compiling shader layer_ps_blend
+compilation header save succeeded; see D:\a\diastole\diastole\work\build\engine\win\shaders\layer_ps_blend.h
+[8/99] Compiling shader layer_ps_sheet
+compilation header save succeeded; see D:\a\diastole\diastole\work\build\engine\win\shaders\layer_ps_sheet.h
+[9/99] Compiling shader frame_ps_multiply
+compilation header save succeeded; see D:\a\diastole\diastole\work\build\engine\win\shaders\frame_ps_multiply.h
+[10/99] Compiling shader frame_ps_main
+compilation header save succeeded; see D:\a\diastole\diastole\work\build\engine\win\shaders\frame_ps_main.h
+[11/99] Compiling shader layer_ps_blur
+compilation header save succeeded; see D:\a\diastole\diastole\work\build\engine\win\shaders\layer_ps_blur.h
+[12/99] Compiling shader layer_ps_sheet_blend
+compilation header save succeeded; see D:\a\diastole\diastole\work\build\engine\win\shaders\layer_ps_sheet_blend.h
+[13/99] Compiling shader layer_ps_color_matrix
+compilation header save succeeded; see D:\a\diastole\diastole\work\build\engine\win\shaders\layer_ps_color_matrix.h
+[14/99] Compiling shader layer_ps_drop_shadow
+compilation header save succeeded; see D:\a\diastole\diastole\work\build\engine\win\shaders\layer_ps_drop_shadow.h
+[15/99] Building C object engine\CMakeFiles\quickjs.dir\__\toolchain\quickjs\dtoa.c.obj
+[16/99] Building C object engine\CMakeFiles\quickjs.dir\__\toolchain\quickjs\libunicode.c.obj
+[17/99] Building C object engine\CMakeFiles\quickjs.dir\__\toolchain\quickjs\libregexp.c.obj
+[18/99] Building CXX object engine\win\CMakeFiles\dia_win.dir\contrast.cpp.obj
+[19/99] Building CXX object engine\win\CMakeFiles\dia_win.dir\color_glyph.cpp.obj
+[20/99] Building CXX object engine\win\CMakeFiles\dia_win.dir\atlas.cpp.obj
+[21/99] Building CXX object engine\win\CMakeFiles\dia_win.dir\device.cpp.obj
+[22/99] Building CXX object engine\win\CMakeFiles\dia_win.dir\glyphs.cpp.obj
+[23/99] Building CXX object engine\win\CMakeFiles\dia_win.dir\fonts.cpp.obj
+[24/99] Building CXX object engine\win\CMakeFiles\dia_win.dir\gpu.cpp.obj
+[25/99] Building CXX object engine\win\CMakeFiles\dia_win.dir\outline.cpp.obj
+[26/99] Building CXX object engine\win\CMakeFiles\dia_win.dir\images.cpp.obj
+[27/99] Building CXX object engine\win\CMakeFiles\dia_win.dir\pool.cpp.obj
+[28/99] Building diastole_core with Blood
+ok: built api -> D:/a/diastole/diastole/work/build/runtime/core/diastole_core.dll
+[29/99] Building CXX object engine\win\CMakeFiles\dia_win.dir\sheet.cpp.obj
+[30/99] Running utility command for dia_runtime_core_built
+[31/99] Building CXX object engine\win\CMakeFiles\dia_win.dir\renderer.cpp.obj
+[32/99] Building CXX object engine\win\CMakeFiles\dia_win.dir\shaper.cpp.obj
+[33/99] Building CXX object engine\win\CMakeFiles\dia_win.dir\timer.cpp.obj
+[34/99] Building CXX object engine\win\CMakeFiles\dia_win.dir\unicode.cpp.obj
+[35/99] Building CXX object engine\win\CMakeFiles\dia_win.dir\window.cpp.obj
+[36/99] Building CXX object runtime\CMakeFiles\dia_core.dir\src\core\sha256.cpp.obj
+[37/99] Building CXX object runtime\CMakeFiles\dia_core.dir\src\core\json.cpp.obj
+[38/99] Linking CXX static library engine\win\dia_win.lib
+[39/99] Building CXX object runtime\CMakeFiles\dia_core.dir\src\core.cpp.obj
+[40/99] Building CXX object runtime\CMakeFiles\dia_core.dir\src\core\package.cpp.obj
+[41/99] Linking CXX static library runtime\dia_core.lib
+[42/99] Building CXX object runtime\CMakeFiles\dia_web.dir\src\win\util.cpp.obj
+[43/99] Building CXX object runtime\CMakeFiles\dia_web.dir\src\web_common.cpp.obj
+[44/99] Building CXX object runtime\CMakeFiles\dia_web.dir\src\win\browser_folder.cpp.obj
+[45/99] Building CXX object runtime\CMakeFiles\diastole-preview.dir\preview\keys.cpp.obj
+[46/99] Building C object engine\CMakeFiles\quickjs.dir\__\toolchain\quickjs\quickjs.c.obj
+[47/99] Linking C static library engine\quickjs.lib
+[48/99] Building CXX object runtime\CMakeFiles\dia-launcher.dir\__\kit\launcher\diastole.cpp.obj
+[49/99] Building CXX object runtime\CMakeFiles\diastole-preview.dir\preview\driver.cpp.obj
+[50/99] Building CXX object tests\runtime\CMakeFiles\dia-poke.dir\native\poke.cpp.obj
+[51/99] Building CXX object runtime\CMakeFiles\dia_web.dir\src\win\web_page.cpp.obj
+[52/99] Building CXX object runtime\CMakeFiles\diastole-preview.dir\preview\win.cpp.obj
+[53/99] Building CXX object tests\runtime\CMakeFiles\dia-core-tests.dir\native\core_tests.cpp.obj
+[54/99] Linking CXX static library runtime\dia_web.lib
+[55/99] Building CXX object tests\runtime\CMakeFiles\dia-no-graphics.dir\native\no_graphics.cpp.obj
+[56/99] Building CXX object tests\runtime\CMakeFiles\dia-poke.dir\native\window_tools.cpp.obj
+[57/99] Building CXX object tests\runtime\CMakeFiles\dia-hidden.dir\native\hidden_desktop.cpp.obj
+[58/99] Linking CXX executable bin\diastole-preview.exe
+[59/99] Linking CXX executable bin\dia-launcher.exe
+[60/99] Linking CXX executable bin\dia-poke.exe
+[61/99] Linking CXX executable bin\dia-hidden.exe
+[62/99] Linking CXX shared library bin\dia-no-graphics.dll
+[63/99] Building CXX object tests\runtime\CMakeFiles\dia-app-bench.dir\__\bench\app_bench.cpp.obj
+[64/99] Building CXX object tests\runtime\CMakeFiles\dia-core-tests.dir\native\session_tests.cpp.obj
+[65/99] Linking CXX executable bin\dia-app-bench.exe
+[66/99] Linking CXX executable bin\dia-core-tests.exe
+[67/99] Generating ../../bin/player.dia
+warning W_class_without_rule App.svelte:219:20  no CSS rule uses the class 'few'
+ok: 7 files, 1 warning
+wrote D:\a\diastole\diastole\work\build\bin\player.dia, 428 KB
+[68/99] Building diastole_engine with Blood
+ok: built engine -> D:/a/diastole/diastole/work/build/engine/core/diastole_engine.dll
+[69/99] Running utility command for dia_core_built
+[70/99] Building CXX object engine\CMakeFiles\dia_engine.dir\host\keys_win.cpp.obj
+[71/99] Building CXX object engine\CMakeFiles\dia_engine.dir\script\thread_win.cpp.obj
+[72/99] Building CXX object engine\CMakeFiles\dia_engine.dir\script\canvas.cpp.obj
+[73/99] Building CXX object engine\CMakeFiles\dia_engine.dir\host\document.cpp.obj
+[74/99] Building CXX object engine\CMakeFiles\dia_engine.dir\script\script.cpp.obj
+[75/99] Building CXX object engine\CMakeFiles\dia_engine.dir\host\view_win.cpp.obj
+[76/99] Building CXX object runtime\CMakeFiles\diastole.dir\src\announcement.cpp.obj
+[77/99] Linking CXX static library engine\dia_engine.lib
+[78/99] Building CXX object runtime\CMakeFiles\diastole.dir\src\api.cpp.obj
+[79/99] Building CXX object runtime\CMakeFiles\diastole.dir\src\win\pipe_server.cpp.obj
+[80/99] Building CXX object runtime\CMakeFiles\diastole.dir\src\win\processes.cpp.obj
+[81/99] Building CXX object runtime\CMakeFiles\diastole.dir\src\view.cpp.obj
+[82/99] Building CXX object runtime\CMakeFiles\diastole.dir\src\win\platform.cpp.obj
+[83/99] Building CXX object demo\player\CMakeFiles\diastole-player.dir\ticker.cpp.obj
+[84/99] Building CXX object demo\player\CMakeFiles\diastole-player.dir\player.cpp.obj
+[85/99] Building RC object demo\player\CMakeFiles\diastole-player.dir\player.rc.res
+[86/99] Building CXX object demo\player\CMakeFiles\diastole-player.dir\main.cpp.obj
+[87/99] Building CXX object runtime\CMakeFiles\diastole.dir\src\win\web_surface.cpp.obj
+[88/99] Building CXX object runtime\CMakeFiles\diastole.dir\src\win\win_view.cpp.obj
+[89/99] Building CXX object runtime\CMakeFiles\diastole.dir\src\win\engine_surface.cpp.obj
+[90/99] Building CXX object tests\runtime\CMakeFiles\dia-runtime-tests.dir\native\test_window_win.cpp.obj
+[91/99] Building CXX object tests\runtime\CMakeFiles\dia-runtime-tests.dir\native\window_tools.cpp.obj
+[92/99] Linking CXX shared library bin\diastole.dll
+[93/99] Linking CXX executable bin\diastole-player.exe
+[94/99] Building CXX object tests\runtime\CMakeFiles\diastole-bench.dir\__\bench\bench_app.cpp.obj
+[95/99] Linking CXX executable bin\diastole-bench.exe
+[96/99] Building CXX object tests\runtime\CMakeFiles\dia-runtime-tests.dir\native\runtime_tests.cpp.obj
+[97/99] Building CXX object tests\runtime\CMakeFiles\dia-runtime-tests.dir\native\frame_watch.cpp.obj
+[98/99] Linking CXX executable bin\dia-runtime-tests.exe

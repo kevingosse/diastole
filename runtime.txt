@@ -1,0 +1,378 @@
+ok   binaries run on any pc (0.0 s)
+ok   core (69.2 s)
+   47 tests, 0 failed
+FAIL web: failing ui is replaced (69.2 s)
+     FAILED runtime_tests.cpp:479: e != nullptr
+              0 2 2c160d7ca6d1 {"name":"red","reason":"launch","stateReset":false,"ms":7779.4}
+              0 1 report ["{\"from\":\"red\",\"what\":\"mounted\",\"value\":{\"generation\":1,\"reason\":\"launch\",\"state\":null}}"]
+             12 1 report ["{\"from\":\"red\",\"what\":\"shown\",\"value\":1}"]
+            874 2 868b4df6bedb {"name":"green","reason":"swap","stateReset":false,"ms":384.7}
+            874 1 report ["{\"from\":\"green\",\"what\":\"mounted\",\"value\":{\"generation\":2,\"reason\":\"swap\",\"state\":{\"generation\":1,\"focus\":\"\"}}}"]
+            875 1 report ["{\"from\":\"green\",\"what\":\"shown\",\"value\":2}"]
+   FAIL failing_ui_is_replaced
+FAIL web: browser blocked slowly (69.2 s)
+     FAILED runtime_tests.cpp:522: e != nullptr
+              0 2 2c160d7ca6d1 {"name":"red","reason":"launch","stateReset":false,"ms":7247.5}
+              0 1 report ["{\"from\":\"red\",\"what\":\"mounted\",\"value\":{\"generation\":1,\"reason\":\"launch\",\"state\":null}}"]
+              2 1 report ["{\"from\":\"red\",\"what\":\"shown\",\"value\":1}"]
+           1019 2 868b4df6bedb {"name":"green","reason":"swap","stateReset":false,"ms":501.2}
+           1019 1 report ["{\"from\":\"green\",\"what\":\"mounted\",\"value\":{\"generation\":2,\"reason\":\"swap\",\"state\":{\"generation\":1,\"focus\":\"\"}}}"]
+           1020 1 report ["{\"from\":\"green\",\"what\":\"shown\",\"value\":2}"]
+   FAIL browser_blocked_slowly
+FAIL web: flooding ui is stopped (69.2 s)
+     FAILED runtime_tests.cpp:496: e != nullptr
+              0 2 2c160d7ca6d1 {"name":"red","reason":"launch","stateReset":false,"ms":7279.1}
+              0 1 report ["{\"from\":\"red\",\"what\":\"mounted\",\"value\":{\"generation\":1,\"reason\":\"launch\",\"state\":null}}"]
+             68 1 report ["{\"from\":\"red\",\"what\":\"shown\",\"value\":1}"]
+            930 2 868b4df6bedb {"name":"green","reason":"swap","stateReset":false,"ms":423}
+            930 1 report ["{\"from\":\"green\",\"what\":\"mounted\",\"value\":{\"generation\":2,\"reason\":\"swap\",\"state\":{\"generation\":1,\"focus\":\"\"}}}"]
+            930 1 report ["{\"from\":\"green\",\"what\":\"shown\",\"value\":2}"]
+   FAIL flooding_ui_is_stopped
+FAIL web: unfinished ui stays hidden (69.3 s)
+     FAILED runtime_tests.cpp:262: watch_.running()
+       as the first UI: visible in 0 of 0 frames
+     FAILED runtime_tests.cpp:183: e != nullptr
+   FAIL unfinished_ui_stays_hidden
+FAIL web: browser blocked by a loop (72.7 s)
+     FAILED runtime_tests.cpp:522: e != nullptr
+              0 2 2c160d7ca6d1 {"name":"red","reason":"launch","stateReset":false,"ms":7978.7}
+              0 1 report ["{\"from\":\"red\",\"what\":\"mounted\",\"value\":{\"generation\":1,\"reason\":\"launch\",\"state\":null}}"]
+             20 1 report ["{\"from\":\"red\",\"what\":\"shown\",\"value\":1}"]
+            881 2 868b4df6bedb {"name":"green","reason":"swap","stateReset":false,"ms":371.1}
+            881 1 report ["{\"from\":\"green\",\"what\":\"mounted\",\"value\":{\"generation\":2,\"reason\":\"swap\",\"state\":{\"generation\":1,\"focus\":\"\"}}}"]
+            881 1 report ["{\"from\":\"green\",\"what\":\"shown\",\"value\":2}"]
+          58255 5 warn "the browser process didn't answer any more and had to be ended, trying again"
+   FAIL browser_blocked_by_a_loop
+FAIL web: reserved key (93.5 s)
+       with the script in an endless loop: back after 25963 ms
+     FAILED runtime_tests.cpp:439: e->json.text("reason")
+       is        "it blocked the browser process, maybe with requests in an endless loop"
+       should be "the reserved key was pressed"
+   FAIL reserved_key
+ok   web: data from many threads (3.1 s)
+       651263 calls per second from 4 threads became 85 changes per second in the UI
+FAIL web: stuck newcomer cannot slow the running ui (98.0 s)
+       21.6 frames per second alone, 61.8 next to a UI in an endless loop
+     FAILED runtime_tests.cpp:418: e != nullptr
+   FAIL stuck_newcomer_cannot_slow_the_running_ui
+ok   web: commands with answers (1.8 s)
+FAIL web: popups follow the window (30.6 s)
+     FAILED runtime_tests.cpp:190: next(DIA_EVENT_SWAPPED) != nullptr
+              0 5 warn "the UI \"red\" couldn't start, trying again: the web view couldn't be created: 0x80070578 (Invalid window handle.)"
+           1288 5 warn "the UI \"red\" couldn't start, trying again: the web view couldn't be created: 0x80070578 (Invalid window handle.)"
+           1834 5 warn "the UI \"red\" couldn't start, trying again: the web view couldn't be created: 0x80070578 (Invalid window handle.)"
+           2454 5 warn "the UI \"red\" couldn't start, trying again in 1 s: the web view couldn't be created: 0x80070578 (Invalid window handle.)"
+           2454 5 error "the UI \"red\" was refused: the web view couldn't be created: 0x80070578 (Invalid window handle.)"
+           2454 3 2c160d7ca6d1 {"reason":"the web view couldn't be created: 0x80070578 (Invalid window handle.)"}
+          14220 5 warn "the UI \"red\" couldn't start, trying again in 2 s: the web view couldn't be created: 0x80070578 (Invalid window handle.)"
+   FAIL popups_follow_the_window
+ok   web: sizes (9.5 s)
+ok   web: keyboard focus (11.7 s)
+FAIL web: ending processes (40.5 s)
+       page process ended: red is back after 17152 ms, because it blocked the browser process, maybe with requests in an endless loop
+     FAILED runtime_tests.cpp:591: e->json.text("reason").starts_with("its process")
+       browser ended: red is back after 1453 ms
+       browser ended: red is back after 5185 ms
+   FAIL ending_processes
+FAIL web: hidden view (14.2 s)
+     FAILED runtime_tests.cpp:262: watch_.running()
+       2 frames in the 2.5 s while it was hidden
+     FAILED runtime_tests.cpp:845: seen
+       is        ""
+       should be " red nothing red"
+       shown again after a swap: the new UI is there after 0 ms
+     FAILED runtime_tests.cpp:866: green > 5 && first < 150
+   FAIL hidden_view
+ok   web: mistakes of the app (3.6 s)
+FAIL web: resizing (6.6 s)
+       at rest, 0 frames: 0 with a gap of up to 0 pixels, 0 with a part cut off. The app was held up for at most 711.5 ms
+       40 steps smaller, 0 frames: 0 with a gap of up to 0 pixels, 0 with a part cut off. The app was held up for at most 4.9 ms
+       40 steps larger, 0 frames: 0 with a gap of up to 0 pixels, 0 with a part cut off. The app was held up for at most 15.3 ms
+     FAILED runtime_tests.cpp:993: complete && width == 1000 && height == 700
+   FAIL resizing
+FAIL web: builtin ui that keeps failing (50.7 s)
+     FAILED runtime_tests.cpp:565: app.run_until([] { return count_uis() == 0 && browser_processes().empty(); })
+   FAIL builtin_ui_that_keeps_failing
+ok   web: two views (11.2 s)
+       the right one draws 62.3 frames per second, and 59.5 while the left one is stuck
+ok   web: broken builtin ui (6.6 s)
+       the built-in UI doesn't start: its script failed while loading: Uncaught TypeError: Cannot read properties of undefined (reading 'title') (web/app.js:4:27)
+FAIL web: browser blocked by a new ui (55.7 s)
+       refused after 9326 ms: it blocked the browser process, maybe with requests in an endless loop
+     FAILED runtime_tests.cpp:542: e->json.text("reason")
+       is        "it blocked the browser process, maybe with requests in an endless loop"
+       should be "it requested files in an endless loop"
+       the browser got over it
+     FAILED runtime_tests.cpp:170: !"no report"
+       about size
+     FAILED runtime_tests.cpp:552: app.report("size").is_array()
+   FAIL browser_blocked_by_a_new_ui
+ok   web: closing (11.8 s)
+FAIL web: dialogs (6.9 s)
+     FAILED: open
+     FAILED: a click: is "failed: the web view couldn't be created: 0x80070578 (Invalid window handle.)", should be [true,20]
+     FAILED: the results: is [77,[]], should be [21,[]]
+     FAILED: the page: is "failed: the web view couldn't be created: 0x80070578 (Invalid window handle.)", should be [800,600,true]
+FAIL web: control pipe (11.9 s)
+     FAILED: info: is ["com.example.player",[1028,749],"player","builtin"], should be ["com.example.player",[1200,800],"player","builtin"]
+     FAILED: the picture: is [1028,749,"#"], should be [1200,800,"#1a6030"]
+     FAILED: the picture while minimized: is [1028,749,"#"], should be [1200,800,"#803020"]
+ok   web: closing (15.9 s)
+     closed after 278 ms with a stuck UI, 187 ms in the middle of a swap, 425 ms while a new UI is stuck, 1157 ms right at the start
+FAIL web: hundred swaps (23.1 s)
+     FAILED: swap 13 kept the state
+     100 swaps: median NaN ms, p95 NaN ms, slowest NaN ms. 11 clicks in between.
+     memory of all processes: 61.2 MB before, 73 MB after (each with one sleeping UI)
+ok   web: app is not held up (43.1 s)
+       from opening to the first UI on screen: at most 212.9 ms at a time
+       20 swaps: at most 360.8 ms at a time, median 78.4 ms
+       closing with a UI at work: 30.3 ms
+       closing with a UI in an endless loop: 461.5 ms
+       closing with a UI and one asleep: 106.8 ms
+       closing with a swap in progress: 183.1 ms
+       closing with a new UI in an endless loop: 355.4 ms
+ok   web: late clicks (26.7 s)
+     swapped after 3761.9 ms, with 10 of 10 clicks done by then
+FAIL web: graphics process ends (89.6 s)
+     FAILED runtime_tests.cpp:262: watch_.running()
+       graphics process ended: the first good frame after 0 ms, 0 without the UI
+     FAILED runtime_tests.cpp:683: goes_on
+       graphics process ended: the first good frame after 0 ms, 0 without the UI
+     FAILED runtime_tests.cpp:683: goes_on
+   FAIL graphics_process_ends
+ok   web: sandbox (8.1 s)
+     49 attempts with a result and 19 silent ones: all blocked, nothing arrived at the listener
+ok   web: two at once (14.2 s)
+ok   engine: stuck newcomer cannot slow the running ui (11.1 s)
+       23.3 frames per second alone, 13.9 next to a UI in an endless loop
+ok   engine: reserved key (10.9 s)
+       with the script in an endless loop: back after 433 ms
+ok   web: crash and restart (50.5 s)
+     the last good UI was back 3335 ms after the app was started again
+ok   engine: builtin ui that keeps failing (1.4 s)
+ok   engine: commands with answers (1.6 s)
+ok   engine: failing ui is replaced (7.1 s)
+       loop: back after 4229 ms
+       fatal: back after 69 ms
+       blank: back after 603 ms
+ok   engine: data from many threads (2.0 s)
+       693822 calls per second from 4 threads became 107 changes per second in the UI
+ok   engine: sizes (2.4 s)
+FAIL web: browser stands still (143.3 s)
+        FAILED: still running after 120 s
+FAIL web: broken uis (93.3 s)
+     throws-on-load: refused after 1180 ms: its script failed while loading: Uncaught TypeError: Cannot read properties of undefined (reading 'title') (web/app.js:4:27)
+     no-hello: refused after 5240.8 ms: it didn't say hello within 5 s: its script didn't load, or never got to the end
+     loops-on-mount: refused after 7771.6 ms: it didn't mount within 3 s: its script is stuck, or waits for something
+     mounts-blank: refused after 928.3 ms: it mounted, but shows nothing
+     FAILED: logs-forever is refused in time
+     logs-forever: refused after 28629.9 ms: it flooded the app with messages
+     breaks-on-old-state: on screen after 311.4 ms, without the old state
+     loops-on-click: it didn't answer for 3 s: its script is stuck. The previous UI was back 3974 ms after the click
+     goes-blank: it went blank. The previous UI was back 904 ms after the click
+     FAILED: Error: waited 30000 ms for the event "rolled back". There were: swapped 229539104504 {"name":"floods","reason":"swap","stateReset":false,"ms":205.7}
+    at until (file:///D:/a/diastole/diastole/work/tests/runtime/lib/app.mjs:17:40)
+    at async App.event (file:///D:/a/diastole/diastole/work/tests/runtime/lib/app.mjs:69:18)
+    at async default (file:///D:/a/diastole/diastole/work/tests/runtime/scenarios/broken-uis.mjs:82:12)
+    at async Test.run (file:///D:/a/diastole/diastole/work/tests/runtime/run.mjs:84:11)
+    at async Object.run (file:///D:/a/diastole/diastole/work/tests/runtime/run.mjs:118:121)
+    at async run (file:///D:/a/diastole/diastole/work/tests/runtime/run.mjs:130:52)
+    at async file:///D:/a/diastole/diastole/work/tests/runtime/run.mjs:137:89
+    at async Promise.all (index 5)
+    at async file:///D:/a/diastole/diastole/work/tests/runtime/run.mjs:137:1
+FAIL engine: unfinished ui stays hidden (51.9 s)
+     FAILED runtime_tests.cpp:262: watch_.running()
+       as the first UI: visible in 0 of 0 frames
+     FAILED runtime_tests.cpp:183: e != nullptr
+              0 5 error "the built-in UI didn't start, trying again: it didn't say hello within 5 s: its script didn't load, or never got to the end"
+           5029 5 error "the built-in UI didn't start, trying again: it didn't say hello within 5 s: its script didn't load, or never got to the end"
+          10193 5 error "the UI \"no-hello\" was refused: the built-in UI doesn't start: it didn't say hello within 5 s: its script didn't load, or never got to the end"
+          10193 3 d477e951c396 {"reason":"the built-in UI doesn't start: it didn't say hello within 5 s: its script didn't load, or never got to the end"}
+   FAIL unfinished_ui_stays_hidden
+FAIL engine: keyboard focus (36.5 s)
+     FAILED runtime_tests.cpp:183: e != nullptr
+              0 2 cbe39b653212 {"name":"red","reason":"launch","stateReset":false,"ms":347.7}
+              0 1 report ["{\"from\":\"red\",\"what\":\"mounted\",\"value\":{\"generation\":1}}"]
+            289 2 421c5071d880 {"name":"green","reason":"swap","stateReset":false,"ms":276.3}
+            289 1 report ["{\"from\":\"green\",\"what\":\"mounted\",\"value\":{\"generation\":2}}"]
+            618 2 cbe39b653212 {"name":"red","reason":"swap","stateReset":false,"ms":107.4}
+            618 1 report ["{\"from\":\"red\",\"what\":\"mounted\",\"value\":{\"generation\":3}}"]
+           1137 5 warn "back to the UI \"green\": the app asked for it"
+           1137 4 421c5071d880 {"name":"green","reason":"the app asked for it","from":"cbe39b653212","ms":395.4}
+   FAIL keyboard_focus
+ok   engine: mistakes of the app (34.8 s)
+ok   engine: closing (7.7 s)
+ok   engine: two views (10.6 s)
+       the right one draws 3.3 frames per second, and 17.7 while the left one is stuck
+ok   engine: broken builtin ui (3.6 s)
+       the built-in UI doesn't start: it gave up: cannot read property 'title' of undefined
+FAIL engine: flooding ui is stopped (54.7 s)
+       flood: back after 189 ms, the app grew from 35 to 35 MB
+       flood in an endless loop: back after 193 ms, the app grew from 33 to 34 MB
+       flood with long texts: back after 17521 ms, the app grew from 35 to 74 MB
+     FAILED runtime_tests.cpp:498: e->json.text("reason")
+       is        "it didn't answer for 3 s: its script is stuck"
+       should be "it flooded the app with messages"
+     FAILED runtime_tests.cpp:499: e->ms - began < 5000
+     FAILED runtime_tests.cpp:183: e != nullptr
+              0 5 error "the UI \"green\" was refused: it didn't say hello within 5 s: its script didn't load, or never got to the end"
+              0 3 421c5071d880 {"reason":"it didn't say hello within 5 s: its script didn't load, or never got to the end"}
+   FAIL flooding_ui_is_stopped
+FAIL engine: web ui in between (16.7 s)
+     FAILED runtime_tests.cpp:262: watch_.running()
+       8 swaps, 0 frames: 0 red, 0 green, 0 of neither, 0 switches, longest time between two frames 0 ms
+     FAILED runtime_tests.cpp:325: switches <= swaps && switches >= swaps - 2 * unseen
+     FAILED runtime_tests.cpp:326: red > swaps && green > swaps
+       from the engine to a web view: 2357 ms the first time, then 759 ms. Back: median 1271 ms
+   FAIL web_ui_in_between
+FAIL engine: hidden view (69.6 s)
+     FAILED runtime_tests.cpp:262: watch_.running()
+       1 frames in the 2.5 s while it was hidden
+     FAILED runtime_tests.cpp:845: seen
+       is        ""
+       should be " red nothing red"
+     FAILED runtime_tests.cpp:183: e != nullptr
+              0 2 cbe39b653212 {"name":"red","reason":"launch","stateReset":false,"ms":205.7}
+              0 1 report ["{\"from\":\"red\",\"what\":\"mounted\",\"value\":{\"generation\":1}}"]
+            514 1 report ["{\"from\":\"red\",\"what\":\"frames\",\"value\":{\"count\":17,\"ms\":710.0815}}"]
+          13985 1 report ["{\"from\":\"red\",\"what\":\"frames\",\"value\":{\"count\":1,\"ms\":13396.9843}}"]
+          14023 1 report ["{\"from\":\"red\",\"what\":\"data\",\"value\":{\"sets\":2,\"data\":{\"order\":\"{\\\"to\\\":\\\"red\\\",\\\"do\\\":\\\"data\\\",\\\"number\\\":3}\",\"counter\":42,\"items\":[]},\"wave\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+          34809 5 error "the UI \"green\" was refused: it didn't say hello within 5 s: its script didn't load, or never got to the end"
+          34809 3 421c5071d880 {"reason":"it didn't say hello within 5 s: its script didn't load, or never got to the end"}
+   FAIL hidden_view
+FAIL engine: resizing (44.4 s)
+       at rest, 0 frames: 0 with a gap of up to 0 pixels, 0 with a part cut off. The app was held up for at most 180.8 ms
+       40 steps smaller, 0 frames: 0 with a gap of up to 0 pixels, 0 with a part cut off. The app was held up for at most 383.2 ms
+       40 steps larger, 0 frames: 0 with a gap of up to 0 pixels, 0 with a part cut off. The app was held up for at most 2912.3 ms
+     FAILED runtime_tests.cpp:993: complete && width == 1000 && height == 700
+   FAIL resizing
+FAIL engine: canvases (31.3 s)
+     FAILED: Error: capture: no UI is running
+    at App.ask (file:///D:/a/diastole/diastole/work/tests/runtime/lib/app.mjs:53:27)
+    at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    at async picture (file:///D:/a/diastole/diastole/work/tests/runtime/scenarios/canvases.mjs:14:84)
+    at async file:///D:/a/diastole/diastole/work/tests/runtime/scenarios/canvases.mjs:19:19
+    at async Promise.all (index 0)
+    at async default (file:///D:/a/diastole/diastole/work/tests/runtime/scenarios/canvases.mjs:9:3)
+    at async Test.run (file:///D:/a/diastole/diastole/work/tests/runtime/run.mjs:84:11)
+    at async Object.run (file:///D:/a/diastole/diastole/work/tests/runtime/run.mjs:118:121)
+    at async run (file:///D:/a/diastole/diastole/work/tests/runtime/run.mjs:130:52)
+    at async file:///D:/a/diastole/diastole/work/tests/runtime/run.mjs:137:89
+FAIL web: preview driver (120.5 s)
+     FAILED: logs-forever: "not mounted within 3 s after start: the script is stuck, or waits for something" doesn't match /flooded the app with messages/
+     FAILED: Error: still running after 120 s
+    at Timeout._onTimeout (file:///D:/a/diastole/diastole/work/tests/runtime/run.mjs:83:79)
+    at listOnTimeout (node:internal/timers:585:17)
+    at process.processTimers (node:internal/timers:521:7)
+ok   engine: closing (34.6 s)
+     closed after 1983 ms with a stuck UI, 798 ms in the middle of a swap, 587 ms while a new UI is stuck, 501 ms right at the start
+FAIL engine: control pipe (32.8 s)
+     FAILED: info: is ["com.example.player",[1028,749],"player","builtin"], should be ["com.example.player",[1200,800],"player","builtin"]
+     FAILED: push: is ["swapped",true,[]], should be ["swapped",false,[]]
+     FAILED: state: is 1, should be 2
+     FAILED: the picture: is [1028,749,"#"], should be [1200,800,"#1a6030"]
+     FAILED: the picture while minimized: is [1028,749,"#"], should be [1200,800,"#803020"]
+ok   engine: no engine (2.9 s)
+     {"n":1,"l":"warn","m":"A web view draws the UI, because Diastole's own engine can't run here: diastole_engine.dll can't be loaded: 0x8007007E (The specified module could not be found.)","ui":null}
+ok   engine: engine and web (11.5 s)
+     to a web view: 978, 281, 284, 429, 353 ms. Back to the engine: 208, 301, 261, 431, 460 ms
+     memory: 14.6 MB with the engine alone, 61.4 MB with a web view asleep
+ok   engine: no graphics (4.7 s)
+     the first UI after the change came within 359 ms
+ok   engine: late clicks (8.0 s)
+     swapped after 357.9 ms, with 10 of 10 clicks done by then
+FAIL engine: broken uis (48.3 s)
+     throws-on-load: refused after 1111.8 ms: it gave up: cannot read property 'title' of undefined
+     FAILED: no-hello is refused in time
+     no-hello: refused after 5958.1 ms: it didn't say hello within 5 s: its script didn't load, or never got to the end
+     FAILED: loops-on-mount is refused in time
+     loops-on-mount: refused after 12383.9 ms: it didn't mount within 3 s: its script is stuck, or waits for something
+     mounts-blank: refused after 590.4 ms: it mounted, but shows nothing
+     logs-forever: refused after 2085.8 ms: it flooded the app with messages
+     breaks-on-old-state: on screen after 292.4 ms, without the old state
+     loops-on-click: it didn't answer for 3 s: its script is stuck. The previous UI was back 4625 ms after the click
+     goes-blank: it went blank. The previous UI was back 904 ms after the click
+ok   engine: app is not held up (58.9 s)
+       from opening to the first UI on screen: at most 239.1 ms at a time
+       20 swaps: at most 2769.2 ms at a time, median 154.7 ms
+       closing with a UI at work: 50.1 ms
+       closing with a UI in an endless loop: 150.7 ms
+       closing with a UI and one asleep: 78.2 ms
+       closing with a swap in progress: 320.0 ms
+       closing with a new UI in an endless loop: 60.2 ms
+ok   engine: title bar (4.4 s)
+ok   engine: shapes (6.1 s)
+     at most 18.9 of 255 apart, at 360,192
+FAIL engine: fields (21.0 s)
+     FAILED: step 6, 3: is {"after":"3","log":[],"text":"1start2","city":"b","fruit":{"id":2,"name":"Banana"},"size":null,"none":"plain text","some":true,"all":false,"yes":false,"side":"left","volume":30,"lines":"one","more":false,"late":"z"}, should be {"after":"3","log":[],"text":"31start2","city":"b","fruit":{"id":2,"name":"Banana"},"size":null,"none":"plain text","some":true,"all":false,"yes":false,"side":"left","volume":30,"lines":"one","more":false,"late":"z"}
+     48 steps, at the end {"after":"x","text":"31start24","city":"e","fruit":{"id":3,"name":"Cherry"},"size":2,"none":"another","some":false,"all":false,"yes":true,"side":"right","volume":10,"lines":"onex","more":true,"late":"z"}
+ok   engine: crash and restart (31.7 s)
+     the last good UI was back 726 ms after the app was started again
+ok   engine: window focus (10.2 s)
+     click: a focus, form focusin | leave: a blur, form focusout, window blur | return: window focus, a focus, form focusin
+ok   engine: reach (14.3 s)
+     40 steps, at the end {"after":"Space","off":false,"away":false,"hidden":false,"used":true,"text":"y","secret":"bocne twoad","log":["inside has the focus","inside","inside","inside lost it","inside has the focus","inside","inside lost it","under","over","under","last","last lost it","inside has the focus","inside lost it","under"]}
+ok   engine: hundred swaps (38.8 s)
+     100 swaps: median 117 ms, p95 537 ms, slowest 909 ms. 111 clicks in between.
+     memory of all processes: 19.1 MB before, 21.8 MB after (each with one sleeping UI)
+FAIL web: swaps without a glitch (39.8 s)
+     FAILED runtime_tests.cpp:262: watch_.running()
+     FAILED runtime_tests.cpp:345: !seen.empty() && is_near(seen.back().color, kRed) && (seen.size() == 1 || (seen.size() == 2 && is_near(seen[0].color, kNothing)))
+       30 swaps, 0 frames: 0 red, 0 green, 0 of neither, 0 switches, longest time between two frames 0 ms
+     FAILED runtime_tests.cpp:325: switches <= swaps && switches >= swaps - 2 * unseen
+     FAILED runtime_tests.cpp:326: red > swaps && green > swaps
+       swap time: median 154 ms, 95 % below 165 ms, slowest 180 ms
+   FAIL swaps_without_a_glitch
+FAIL web: way back without a glitch (9.6 s)
+     FAILED runtime_tests.cpp:262: watch_.running()
+       32 swaps, 0 frames: 0 red, 0 green, 0 of neither, 0 switches, longest time between two frames 0 ms
+     FAILED runtime_tests.cpp:325: switches <= swaps && switches >= swaps - 2 * unseen
+     FAILED runtime_tests.cpp:326: red > swaps && green > swaps
+       time to go back: median 39 ms, 95 % below 47 ms, slowest 54 ms
+   FAIL way_back_without_a_glitch
+ok   web: usage (15.5 s)
+     idle: 0 % of one core, 55.1 MB private memory, 64 fps, frames 15.6 ms (p95 15.7 ms)
+     minimized: 0 % of one core, 43.4 MB
+     playing: 1.7 % of one core, 58.4 MB private memory, 64 fps, frames 15.6 ms (p95 15.7 ms)
+FAIL engine: swaps without a glitch (36.3 s)
+     FAILED runtime_tests.cpp:262: watch_.running()
+     FAILED runtime_tests.cpp:345: !seen.empty() && is_near(seen.back().color, kRed) && (seen.size() == 1 || (seen.size() == 2 && is_near(seen[0].color, kNothing)))
+       30 swaps, 0 frames: 0 red, 0 green, 0 of neither, 0 switches, longest time between two frames 0 ms
+     FAILED runtime_tests.cpp:325: switches <= swaps && switches >= swaps - 2 * unseen
+     FAILED runtime_tests.cpp:326: red > swaps && green > swaps
+       swap time: median 62 ms, 95 % below 66 ms, slowest 78 ms
+   FAIL swaps_without_a_glitch
+FAIL engine: way back without a glitch (7.0 s)
+     FAILED runtime_tests.cpp:262: watch_.running()
+       32 swaps, 0 frames: 0 red, 0 green, 0 of neither, 0 switches, longest time between two frames 0 ms
+     FAILED runtime_tests.cpp:325: switches <= swaps && switches >= swaps - 2 * unseen
+     FAILED runtime_tests.cpp:326: red > swaps && green > swaps
+       time to go back: median 19 ms, 95 % below 34 ms, slowest 47 ms
+   FAIL way_back_without_a_glitch
+ok   engine: usage (14.4 s)
+     idle: 0 % of one core, 14.5 MB private memory, 61.8 fps, frames 16.15 ms (p95 16.41 ms)
+     minimized: 0 % of one core, 13.4 MB
+     playing: 13 % of one core, 14.6 MB private memory, 61 fps, frames 17.19 ms (p95 34.35 ms)
+FAIL processes left behind: 11448, 11624, 4932, 2616, 10124, 8336, 10296
+node:fs:1948
+  binding.unlink(getValidatedPath(path));
+          ^
+
+Error: EBUSY: resource busy or locked, unlink 'C:\Users\RUNNER~1\AppData\Local\Temp\diastole-tests-FABScH\native-web\browser_stands_still\webview\EBWebView\Default\declarative_performance_observer.db'
+    at unlinkSync (node:fs:1948:11)
+    at _unlinkSync (node:internal/fs/rimraf:215:14)
+    at rimrafSync (node:internal/fs/rimraf:196:7)
+    at node:internal/fs/rimraf:254:9
+    at Array.forEach (<anonymous>)
+    at _rmdirSync (node:internal/fs/rimraf:251:7)
+    at rimrafSync (node:internal/fs/rimraf:194:7)
+    at node:internal/fs/rimraf:254:9
+    at Array.forEach (<anonymous>)
+    at _rmdirSync (node:internal/fs/rimraf:251:7) {
+  errno: -4082,
+  code: 'EBUSY',
+  syscall: 'unlink',
+  path: 'C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\diastole-tests-FABScH\\native-web\\browser_stands_still\\webview\\EBWebView\\Default\\declarative_performance_observer.db'
+}
+
+Node.js v22.24.0
