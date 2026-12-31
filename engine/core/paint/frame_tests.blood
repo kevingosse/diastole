@@ -1,0 +1,11 @@
+namespace paint
+
+test "the frame's structs have the sizes the renderer expects" {
+    assert std.mem.size_of<Inst>() == 112
+    assert std.mem.size_of<Xform>() == 32
+    assert std.mem.size_of<ClipShape>() == 96
+    assert std.mem.size_of<GradientPaint>() == 64
+    assert std.mem.size_of<ColorStop>() == 32
+    assert std.mem.size_of<Cmd>() == 48
+    assert std.mem.size_of<FilterStep>() == 96
+}

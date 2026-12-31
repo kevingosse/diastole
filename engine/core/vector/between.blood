@@ -1,0 +1,114 @@
+/// How wide an outline is between two heights. Lines under text ask for that, because they leave out the letters.
+namespace vector
+
+/// From the leftmost to the rightmost place of the outline between `top` and `bottom`. None if nothing of it is there.
+/// Skia's rules: what's between two parts of the outline belongs to it, and control points count like others.
+pub fn Path.between(p: Path, top: f32, bottom: f32) -> Option<(f32, f32)> {
+    if !(p.hull.y0 <= bottom && p.hull.y1 >= top) { return .None }
+    let found = Extent {}
+    let at: u64 = 0
+    let from = dom.Point {}
+    let start = dom.Point {}
+    for op in p.ops {
+        match op {
+            .Move => {
+                from = p.point(at)
+                start = from
+                at += 1
+            }
+            .Lines(n) => {
+                for k in at..at + n.to_u64() {
+                    found.line(from, p.point(k), top, bottom)
+                    from = p.point(k)
+                }
+                at += n.to_u64()
+            }
+            .Quad => {
+                found.quad(from, p.point(at), p.point(at + 1), top, bottom)
+                from = p.point(at + 1)
+                at += 2
+            }
+            .Cubic => {
+                found.cubic(from, p.point(at), p.point(at + 1), p.point(at + 2), top, bottom)
+                from = p.point(at + 2)
+                at += 3
+            }
+            // Fonts have none.
+            .Arc => {
+                found.line(from, p.point(at + 4), top, bottom)
+                from = p.point(at + 4)
+                at += 5
+            }
+            .Close => {
+                found.line(from, start, top, bottom)
+                from = start
+            }
+        }
+    }
+    if found.x0 < found.x1 { .Some((found.x0, found.x1)) } else { .None }
+}
+
+priv fn Path.point(p: Path, i: u64) -> dom.Point { dom.Point { x: p.xs[i], y: p.ys[i] } }
+
+priv struct Extent { priv x0: f32 = std.f32.INFINITY, priv x1: f32 = std.f32.NEG_INFINITY }
+
+priv fn Extent.add(mut r: Extent, x: f32) {
+    r.x0 = least(x, r.x0)
+    r.x1 = most(x, r.x1)
+}
+priv fn Extent.add_inner(mut r: Extent, p: dom.Point, top: f32, bottom: f32) { if p.y > top && p.y < bottom { r.add(p.x) } }
+
+priv fn Extent.line(mut r: Extent, a: dom.Point, b: dom.Point, top: f32, bottom: f32) {
+    if least(a.y, b.y) > bottom || most(a.y, b.y) < top { return }
+    for y in [top, bottom] {
+        let t = (y - a.y) / (b.y - a.y)
+        if t >= 0.0 && t < 1.0 { r.add(a.x + t * (b.x - a.x)) }
+    }
+    r.add_inner(a, top, bottom)
+    r.add_inner(b, top, bottom)
+}
+
+priv fn Extent.quad(mut r: Extent, a: dom.Point, b: dom.Point, c: dom.Point, top: f32, bottom: f32) {
+    if least(least(a.y, b.y), c.y) > bottom || most(most(a.y, b.y), c.y) < top { return }
+    let i = a.y.to_f64() - 2.0 * b.y.to_f64() + c.y.to_f64()
+    let j = b.y.to_f64() - a.y.to_f64()
+    for y in [top, bottom] {
+        for t in roots(i, 2.0 * j, a.y.to_f64() - y.to_f64()) {
+            if t >= 0.0 && t <= 1.0 {
+                let u = 1.0 - t
+                r.add((u * u * a.x.to_f64() + 2.0 * u * t * b.x.to_f64() + t * t * c.x.to_f64()).to_f32())
+            }
+        }
+    }
+    for p in [a, b, c] { r.add_inner(p, top, bottom) }
+}
+
+priv fn Extent.cubic(mut r: Extent, a: dom.Point, b: dom.Point, c: dom.Point, d: dom.Point, top: f32, bottom: f32) {
+    // Fonts often have quadratic curves, which DirectWrite only gives as cubic ones.
+    let one = dom.Point { x: a.x + (b.x - a.x) * 1.5, y: a.y + (b.y - a.y) * 1.5 }
+    let other = dom.Point { x: d.x + (c.x - d.x) * 1.5, y: d.y + (c.y - d.y) * 1.5 }
+    if (one.x - other.x).abs() < 0.0005 && (one.y - other.y).abs() < 0.0005 {
+        r.quad(a, one, d, top, bottom)
+        return
+    }
+    if least(least(a.y, b.y), least(c.y, d.y)) > bottom || most(most(a.y, b.y), most(c.y, d.y)) < top { return }
+    // Pieces short enough to be lines: at the size of a letter that's far below a pixel.
+    let last = a
+    for k in 1..33 {
+        let t = k.to_f32() / 32.0
+        let u = 1.0 - t
+        let p = dom.Point { x: u * u * u * a.x + 3.0 * u * u * t * b.x + 3.0 * u * t * t * c.x + t * t * t * d.x, y: u * u * u * a.y + 3.0 * u * u * t * b.y + 3.0 * u * t * t * c.y + t * t * t * d.y }
+        r.line(last, p, top, bottom)
+        last = p
+    }
+    r.add_inner(b, top, bottom)
+    r.add_inner(c, top, bottom)
+}
+
+/// Where i t² + j t + k is 0. What isn't a number isn't one.
+priv fn roots(i: f64, j: f64, k: f64) -> [f64; 2] {
+    if i.abs() < 0.000000000001 { return [-k / j, std.f64.NAN] }
+    let root = (j * j - 4.0 * i * k).sqrt()
+    let far = -0.5 * (if j < 0.0 { j - root } else { j + root })
+    [far / i, k / far]
+}

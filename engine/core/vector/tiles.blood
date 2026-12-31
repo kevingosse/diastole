@@ -1,0 +1,197 @@
+/// Large masks are mostly empty or completely covered, and only their edges have anything to tell. So they are cut into
+/// squares. Those with an edge in them come next to each other, and take little room in a texture. Those that are
+/// completely covered are drawn as boxes, and nothing is left of the others.
+///
+/// High ones are cut in any case: in a texture, everything next to them would be as high as they are.
+namespace vector
+
+/// The side of a square in pixels. Smaller ones would take less room, but there would be more of them to draw.
+priv const TILE: u64 = 64
+/// Masks with fewer pixels than this stay whole, unless they are higher than HIGH.
+priv const WORTH_CUTTING: u64 = 20000
+priv const HIGH: u64 = 256
+/// No more squares than this come next to each other.
+priv const ACROSS: u64 = 32
+
+/// What to draw of a mask that has been cut.
+@derive(Copy, Eq, Show) pub struct Part {
+    /// Its place in the whole mask.
+    pub x: u32 = 0, pub y: u32 = 0, pub w: u32 = 0, pub h: u32 = 0
+    /// Where its pixels are in what is left of the mask.
+    pub u: u32 = 0, pub v: u32 = 0
+    /// It is completely covered, and has no pixels.
+    pub solid: bool = false
+}
+
+/// Leaves only the squares with an edge in them, and `parts` tells where they belong. `parts` is empty if the mask is
+/// better left as it is. Otherwise its size can become 0.
+pub fn Mask.cut(mut m: Mask, mut parts: Vec<Part>) {
+    parts.clear()
+    if m.w.to_u64() * m.h.to_u64() < WORTH_CUTTING && m.h.to_u64() <= HIGH { return }
+    if m.pieces.len() != 0 { cut_pieces(mut m, mut parts) } else { cut_coverage(mut m, mut parts) }
+}
+
+/// Gives the squares in `parts` their places. Returns the size of them all, or nothing if the mask is better left whole.
+priv fn arrange(m: Mask, mut parts: Vec<Part>) -> Option<(u64, u64)> {
+    let wide = std.num.min(TILE, m.w.to_u64())
+    let high = std.num.min(TILE, m.h.to_u64())
+    let count = parts.len()
+    if m.h.to_u64() <= HIGH && count * wide * high * 5 >= m.w.to_u64() * m.h.to_u64() * 4 { return .None }
+    let down = (count + ACROSS - 1) / ACROSS
+    let across = if down == 0 { 0 } else { (count + down - 1) / down }
+    for i in 0..count {
+        parts[i].u = (i % across * wide).to_u32()
+        parts[i].v = (i / across * high).to_u32()
+    }
+    .Some((across * wide, down * high))
+}
+
+// ---------------------------------------------------------------- pixels
+
+priv enum Square { Empty, Solid, Mixed }
+
+@overflow(wrap)
+priv fn cut_coverage(mut m: Mask, mut parts: Vec<Part>) {
+    let w = m.w.to_u64()
+    let h = m.h.to_u64()
+    let solid: Vec<Part> = []
+    let y: u64 = 0
+    while y < h {
+        let high = std.num.min(TILE, h - y)
+        // Where the covered squares began that end at `x`.
+        let from: Option<u64> = .None
+        let x: u64 = 0
+        while x < w {
+            let wide = std.num.min(TILE, w - x)
+            let square = look_at(m.coverage, y * w + x, w, wide, high)
+            if square is .Solid {
+                if from.is_none() { from = .Some(x) }
+            } else {
+                if from is .Some(start) { add_solid(mut solid, start, x, y, high) }
+                from = .None
+                if square is .Mixed { parts.push(Part { x: x.to_u32(), y: y.to_u32(), w: wide.to_u32(), h: high.to_u32() }) }
+            }
+            x += TILE
+        }
+        if from is .Some(start) { add_solid(mut solid, start, w, y, high) }
+        y += TILE
+    }
+    let .Some((wide, high)) = arrange(m, mut parts) else { return parts.clear() }
+
+    std.mem.swap(mut m.coverage, mut m.spare)
+    m.coverage.clear()
+    m.coverage.resize_u8(wide * high, 0)
+    for p in parts {
+        for row in 0..p.h.to_u64() {
+            let from = (p.y.to_u64() + row) * w + p.x.to_u64()
+            let to = (p.v.to_u64() + row) * wide + p.u.to_u64()
+            std.slice.copy_from(mut m.coverage.slice_mut(to, to + p.w.to_u64()), m.spare.view_of()[from..from + p.w.to_u64()])
+        }
+    }
+    m.w = wide.to_u32()
+    m.h = high.to_u32()
+    for s in solid { parts.push(s) }
+}
+
+/// Covered squares from `x0` to `x1`. If the row above has the same, both are one box.
+priv fn add_solid(mut solid: Vec<Part>, x0: u64, x1: u64, y: u64, h: u64) {
+    let i = solid.len()
+    while i > 0 {
+        i -= 1
+        let above = solid[i]
+        if (above.y + above.h).to_u64() < y { break }
+        if (above.y + above.h).to_u64() == y && above.x.to_u64() == x0 && (above.x + above.w).to_u64() == x1 {
+            solid[i].h += h.to_u32()
+            return
+        }
+    }
+    solid.push(Part { x: x0.to_u32(), y: y.to_u32(), w: (x1 - x0).to_u32(), h: h.to_u32(), solid: true })
+}
+
+/// Whether all bytes of a square are 0, or all 255. `stride` bytes are between two rows.
+@overflow(wrap)
+priv fn look_at(bytes: [u8], from: u64, stride: u64, w: u64, h: u64) -> Square {
+    let first = bytes[from]
+    if first != 0 && first != 255 { return .Mixed }
+    for row in 0..h {
+        let at = from + row * stride
+        let k: u64 = 0
+        while k + 32 <= w {
+            if std.simd.boolx32.bitmask(std.simd.u8x32.in_range(std.simd.u8x32.load_slice(bytes, at + k), first, first)) != 0xffff_ffff { return .Mixed }
+            k += 32
+        }
+        while k < w {
+            if bytes[at + k] != first { return .Mixed }
+            k += 1
+        }
+    }
+    if first == 0 { .Empty } else { .Solid }
+}
+
+// ---------------------------------------------------------------- pieces of strokes
+
+/// Every square gets its own copy of the pieces that touch it.
+priv fn cut_pieces(mut m: Mask, mut parts: Vec<Part>) {
+    let across = (m.w.to_u64() + TILE - 1) / TILE
+    let down = (m.h.to_u64() + TILE - 1) / TILE
+    let counts: Vec<u32> = Vec.filled(across * down, 0)
+    let all: u64 = 0
+    for p in m.pieces {
+        let r = p.squares(across, down)
+        for y in r.y0..r.y1 { for x in r.x0..r.x1 { if p.touches(x, y) { counts[y * across + x] += 1; all += 1 } } }
+    }
+    if all > m.pieces.len() * 4 + 2048 { return }
+    // From here on, the number of a square's part, or none.
+    let part_of = move counts
+    let first: Vec<u32> = []
+    let sum: u32 = 0
+    for y in 0..down {
+        for x in 0..across {
+            let count = part_of[y * across + x]
+            part_of[y * across + x] = NONE
+            if count == 0 { continue }
+            part_of[y * across + x] = parts.len().to_u32()
+            first.push(sum)
+            sum += count
+            let left = (x * TILE).to_u32()
+            let top = (y * TILE).to_u32()
+            parts.push(Part { x: left, y: top, w: std.num.min(TILE.to_u32(), m.w - left), h: std.num.min(TILE.to_u32(), m.h - top) })
+        }
+    }
+    let .Some((wide, high)) = arrange(m, mut parts) else { return parts.clear() }
+
+    let pieces: Vec<Piece> = Vec.filled(all, Piece {})
+    for p in m.pieces {
+        let r = p.squares(across, down)
+        for y in r.y0..r.y1 {
+            for x in r.x0..r.x1 {
+                let n = part_of[y * across + x]
+                if n == NONE || !p.touches(x, y) { continue }
+                let q = parts[n.to_u64()]
+                pieces[first[n.to_u64()].to_u64()] = Piece { x: p.x - q.x.to_f32(), y: p.y - q.y.to_f32(), at: q.u | q.v << 16, size: q.w | q.h << 16, ..p }
+                first[n.to_u64()] += 1
+            }
+        }
+    }
+    m.pieces = move pieces
+    m.w = wide.to_u32()
+    m.h = high.to_u32()
+}
+
+/// Squares by number, from (x0, y0) up to, but not including, (x1, y1).
+@derive(Copy) priv struct Squares { priv x0: u64, priv y0: u64, priv x1: u64, priv y1: u64 }
+
+/// Those in the box around a piece, with a pixel around it for soft edges.
+priv fn Piece.squares(p: Piece, across: u64, down: u64) -> Squares {
+    let b = p.bounds()
+    Squares { x0: square_at(b.x0 - 1.0, across).floor().to_u64(), y0: square_at(b.y0 - 1.0, down).floor().to_u64(), x1: square_at(b.x1 + 1.0, across).ceil().to_u64(), y1: square_at(b.y1 + 1.0, down).ceil().to_u64() }
+}
+@inline priv fn square_at(v: f32, count: u64) -> f32 { (v / TILE.to_f32()).clamp(0.0, count.to_f32()) }
+
+/// Whether the square isn't completely beside the piece. Long slanted ones pass few of the squares in the box around them.
+@inline priv fn Piece.touches(p: Piece, x: u64, y: u64) -> bool {
+    let middle = TILE.to_f32() * 0.5
+    let dx = (x * TILE).to_f32() + middle - p.x
+    let dy = (y * TILE).to_f32() + middle - p.y
+    (dy * p.ux - dx * p.uy).abs() <= p.half + 1.5 + middle * (p.ux.abs() + p.uy.abs())
+}

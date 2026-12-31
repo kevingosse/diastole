@@ -1,0 +1,69 @@
+/// Which part of the window differs from the frame before.
+///
+/// Instead of comparing thousands of instances, every step of the painting order leaves a record: which drawing it
+/// used, where, and under which clip. Where the records differ, both the old and the new place have to be drawn again.
+namespace paint
+
+@derive(Copy, Eq) struct Record {
+    kind: StepKind = .Box, node: u32 = 0
+    /// Stands for everything that decides what the pixels look like.
+    content: u64 = 0
+    /// The device pixels it can touch.
+    seen: Bounds = NOTHING
+    /// For the end of a group: a change in one of the `inside` records before it can show anywhere in it.
+    spreads: bool = false, inside: u32 = 0
+}
+
+/// A part of the window that shows a filtered copy of what's behind it.
+@derive(Copy, Eq) struct Window { seen: Bounds = NOTHING, reach: f32 = 0.0 }
+
+/// In device pixels. A width of 0 means everything, a negative one nothing.
+fn damage(old: [Record], new: [Record], windows: [Window], all_of_it: Bounds) -> dom.Rect {
+    // Usually nothing was added or removed, or only in one place.
+    let start: u64 = 0
+    let shorter = std.num.min(old.len, new.len)
+    let changed = NOTHING
+    let end: u64 = 0
+    let same = old.len == new.len && same_steps(old, new)
+    if same {
+        for i in 0..new.len {
+            if old[i] == new[i] { continue }
+            changed = changed.around(old[i].seen).around(new[i].seen)
+        }
+    } else {
+        while start < shorter && old[start] == new[start] { start += 1 }
+        while end < shorter - start && old[old.len - 1 - end] == new[new.len - 1 - end] { end += 1 }
+        for i in start..old.len - end { changed = changed.around(old[i].seen) }
+        for i in start..new.len - end { changed = changed.around(new[i].seen) }
+    }
+    // A change inside a filtered group shows wherever the filter spreads it, even if it happened where nothing can be seen.
+    for i in 0..new.len {
+        let r = new[i]
+        if !r.spreads { continue }
+        let first = i - r.inside.to_u64()
+        let touched = !same && first <= new.len - end && i >= start
+        if same { for j in first..i { if old[j] != new[j] { touched = true } } }
+        if touched { changed = changed.around(r.seen) }
+    }
+    if changed.empty() { return dom.Rect { w: -1.0 } }
+    for w in windows {
+        let sees = Bounds { x0: w.seen.x0 - w.reach, y0: w.seen.y0 - w.reach, x1: w.seen.x1 + w.reach, y1: w.seen.y1 + w.reach }
+        if !changed.common(sees).empty() { changed = changed.around(w.seen) }
+    }
+    let b = Bounds { x0: changed.x0.floor(), y0: changed.y0.floor(), x1: changed.x1.ceil(), y1: changed.y1.ceil() }.common(all_of_it)
+    if b.empty() { return dom.Rect { w: -1.0 } }
+    dom.Rect { x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0 }
+}
+
+fn same_steps(old: [Record], new: [Record]) -> bool {
+    for i in 0..new.len { if old[i].node != new[i].node || old[i].kind != new[i].kind { return false } }
+    true
+}
+
+@inline fn mix_in(h: u64, x: u64) -> u64 { (h ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29) }
+@inline fn mix_f32(h: u64, x: f32) -> u64 { mix_in(h, x.to_bits().to_u64()) }
+fn mix_affine(h: u64, m: dom.Affine) -> u64 { mix_f32(mix_f32(mix_f32(mix_f32(mix_f32(mix_f32(h, m.a), m.b), m.c), m.d), m.e), m.f) }
+fn mix_half4(h: u64, v: simd<f16, 4>) -> u64 {
+    let q = v.to_f32()
+    mix_f32(mix_f32(mix_f32(mix_f32(h, q.lane(0)), q.lane(1)), q.lane(2)), q.lane(3))
+}

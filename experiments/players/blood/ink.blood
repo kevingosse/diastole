@@ -1,0 +1,61 @@
+/// The colour system. Everything on screen is printed in three inks taken from one hue:
+/// a flat spot colour, a near-black ink and a tinted paper. Built in OKLCH so every hue
+/// lands at the same lightness and black type always reads on the spot colour.
+namespace player
+
+@derive(Copy) pub struct Inks { spot: ui.Color, deep: ui.Color, lite: ui.Color, ink: ui.Color, ink2: ui.Color, paper: ui.Color, paper2: ui.Color, line: ui.Color, mute: ui.Color }
+
+/// The track data speaks HSL-style hues; this bends them onto the OKLCH wheel.
+pub fn ok_hue(hue: f32) -> f32 {
+    let h = std.f32.rem_euclid(hue, 360.0)
+    let map: [f32; 7] = [29.0, 104.0, 142.0, 195.0, 262.0, 326.0, 389.0]
+    let seg = std.f32.min(std.f32.floor(h / 60.0), 5.0)
+    let i = seg.to_u64()
+    std.f32.lerp(map[i], map[i + 1], h / 60.0 - seg)
+}
+
+fn oklab_lin(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
+    let x = l + 0.39633778 * a + 0.21580376 * b
+    let y = l - 0.10556135 * a - 0.06385417 * b
+    let z = l - 0.08948418 * a - 1.2914855 * b
+    let l3 = x * x * x
+    let m3 = y * y * y
+    let s3 = z * z * z
+    (4.0767417 * l3 - 3.3077116 * m3 + 0.23096993 * s3, -1.268438 * l3 + 2.6097574 * m3 - 0.3413194 * s3, -0.0041960863 * l3 - 0.7034186 * m3 + 1.7076147 * s3)
+}
+
+/// Lightness, chroma and data hue to a linear colour, giving up chroma until it fits sRGB.
+pub fn lch(l: f32, c: f32, hue: f32) -> ui.Color {
+    let rad = ok_hue(hue) * std.f32.PI / 180.0
+    let (sn, cs) = std.f32.sin_cos(rad)
+    let ch = c
+    for _ in 0..14 {
+        let (r, g, b) = oklab_lin(l, ch * cs, ch * sn)
+        if r >= -0.002 && g >= -0.002 && b >= -0.002 && r <= 1.002 && g <= 1.002 && b <= 1.002 { break }
+        ch = ch * 0.92
+    }
+    let (r, g, b) = oklab_lin(l, ch * cs, ch * sn)
+    ui.Color { r: ui.clamp01(r), g: ui.clamp01(g), b: ui.clamp01(b), a: 1.0 }
+}
+
+pub fn inks(hue: f32) -> Inks {
+    let ink = lch(0.185, 0.028, hue)
+    let paper = lch(0.955, 0.016, hue)
+    Inks {
+        spot: lch(0.755, 0.155, hue), deep: lch(0.655, 0.165, hue), lite: lch(0.86, 0.10, hue)
+        ink, ink2: lch(0.27, 0.035, hue)
+        paper, paper2: lch(0.905, 0.03, hue)
+        line: ink.with_alpha(0.22), mute: ink.with_alpha(0.80)
+    }
+}
+
+pub fn mix_inks(a: Inks, b: Inks, t: f32) -> Inks {
+    if t >= 1.0 { return b }
+    if t <= 0.0 { return a }
+    Inks {
+        spot: a.spot.mix_srgb(b.spot, t), deep: a.deep.mix_srgb(b.deep, t), lite: a.lite.mix_srgb(b.lite, t)
+        ink: a.ink.mix_srgb(b.ink, t), ink2: a.ink2.mix_srgb(b.ink2, t)
+        paper: a.paper.mix_srgb(b.paper, t), paper2: a.paper2.mix_srgb(b.paper2, t)
+        line: a.line.mix_srgb(b.line, t), mute: a.mute.mix_srgb(b.mute, t)
+    }
+}

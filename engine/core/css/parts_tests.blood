@@ -1,0 +1,183 @@
+namespace css
+
+/// What base.css says about scrollbars.
+const BARS: str = "::-webkit-scrollbar { width: 10px; height: 10px } ::-webkit-scrollbar-thumb { background: gray; min-height: 24px } ::-webkit-scrollbar-thumb:hover { background: red } ::-webkit-scrollbar-corner { color: red }"
+
+/// Which parts an element has, sorted.
+priv fn Page.parts(p: Page, id: str) -> str {
+    let names: Vec<str> = []
+    let x = p.d.nodes[p.node(id).to_u64()].parts
+    while x != dom.NONE { names.push(p.d.nodes[x.to_u64()].tag.clone()); x = p.d.nodes[x.to_u64()].next }
+    names.sort_unstable()
+    std.text.join(names, " ")
+}
+
+priv fn Page.part(p: Page, id: str, tag: str) -> dom.Style { p.d.styles[p.d.part(p.node(id), tag).to_u64()].clone() }
+
+priv fn Page.bars(p: Page, id: str) -> str { let s = p.style(id); "${s.scrollbar_w.to_i32()} ${s.scrollbar_h.to_i32()}${if s.scrollbar_standard { " standard" } else { "" }}" }
+
+/// Sets the state of a part the way the engine does it.
+priv fn Page.touch_part(mut p: Page, id: str, tag: str, bits: u32) {
+    let part = p.d.part(p.node(id), tag)
+    p.d.nodes[part.to_u64()].state = bits
+    p.d.mark(part, dom.DIRTY_STYLE)
+}
+
+test "parts of what scrolls" {
+    provide { dom.Text.Ahem } {
+        let css = "${BARS} .scroll { overflow: auto } .y { overflow-y: scroll } .track::-webkit-scrollbar-track { background: blue } .wide::-webkit-scrollbar { width: 12.7px; min-height: 14px } .none::-webkit-scrollbar { display: none } .hidden { overflow: hidden } .stable { scrollbar-gutter: stable }"
+        let p = page(css, "<div id=\"a\" class=\"scroll\"></div><div id=\"b\" class=\"y track\"></div><div id=\"c\" class=\"scroll wide\"></div><div id=\"d\" class=\"scroll none\"></div><div id=\"e\" class=\"hidden\"></div><div id=\"f\"></div><div id=\"g\" class=\"hidden stable\"></div>")
+        assert p.parts("a") == "scrollbar scrollbar-thumb"
+        assert p.parts("b") == "scrollbar scrollbar-thumb scrollbar-track"
+        assert p.parts("e") == "" && p.parts("f") == ""
+        assert p.parts("g") == "scrollbar scrollbar-thumb"
+        assert p.bars("a") == "10 10"
+        assert p.bars("c") == "12 14"
+        assert p.bars("d") == "0 0"
+        assert p.part("b", "scrollbar-track").background == dom.Color { b: 1.0, a: 1.0 }
+        // An element that begins to scroll, stops, and goes away.
+        let count = p.d.nodes.len()
+        p.set_class("f", "scroll")
+        let _ = p.pass(0.1)
+        assert p.parts("f") == "scrollbar scrollbar-thumb"
+        p.set_class("f", "scroll track")
+        let _ = p.pass(0.1)
+        assert p.parts("f") == "scrollbar scrollbar-thumb scrollbar-track"
+        p.set_class("f", "scroll")
+        let _ = p.pass(0.1)
+        assert p.parts("f") == "scrollbar scrollbar-thumb"
+        p.set_class("f", "")
+        let _ = p.pass(0.1)
+        assert p.parts("f") == ""
+        p.set_class("f", "scroll")
+        let _ = p.pass(0.1)
+        let f = p.node("f")
+        p.d.detach(f)
+        p.d.drop_tree(f)
+        let _ = p.pass(0.1)
+        assert p.d.nodes.len() == count + 3
+    }
+}
+
+test "standard scrollbar properties win" {
+    provide { dom.Text.Ahem } {
+        let css = "${BARS} div { overflow: scroll } #b { scrollbar-width: thin } #c { scrollbar-width: none } #d { scrollbar-color: red blue } #e { scrollbar-width: auto; scrollbar-color: auto }"
+        let p = page(css, "<div id=\"a\"></div><div id=\"b\"></div><div id=\"c\"></div><div id=\"d\"><div id=\"f\"></div></div><div id=\"e\"></div>")
+        assert p.bars("a") == "10 10" && p.bars("e") == "10 10"
+        assert p.bars("b") == "10 10 standard" && p.parts("b") == ""
+        assert p.bars("c") == "0 0 standard"
+        assert p.bars("d") == "15 15 standard" && p.bars("f") == "15 15 standard"
+        let red = dom.Color { r: 1.0, a: 1.0 }
+        assert p.style("f").text.bar_colors == .Some((red, dom.Color { b: 1.0, a: 1.0 }))
+        p.set_style("d", "scrollbar-color: auto")
+        let _ = p.pass(0.1)
+        assert p.bars("d") == "10 10" && p.parts("f") == "scrollbar scrollbar-thumb"
+        assert p.dirt("f") & dom.DIRTY_LAYOUT != 0
+    }
+}
+
+test "parts have a state of their own" {
+    provide { dom.Text.Ahem } {
+        let p = page("${BARS} .x { overflow: auto } .x:hover::-webkit-scrollbar-thumb { background: lime } .x::-webkit-scrollbar-thumb:vertical:active { border: 1px solid } .x::-webkit-scrollbar-thumb:horizontal { background: black }", "<div id=\"x\" class=\"x\"></div>")
+        let gray = dom.Color { r: 0.5019608, g: 0.5019608, b: 0.5019608, a: 1.0 }
+        assert p.part("x", "scrollbar-thumb").background == gray
+        let _ = p.dirt("x")
+        p.touch_part("x", "scrollbar-thumb", dom.HOVER)
+        let _ = p.pass(0.1)
+        assert p.part("x", "scrollbar-thumb").background == dom.Color { r: 1.0, a: 1.0 }
+        assert p.dirt("x") == dom.DIRTY_PAINT
+        assert p.d.nodes[p.d.part(p.node("x"), "scrollbar-thumb").to_u64()].dirty == 0
+        p.set_state("x", dom.HOVER)
+        let _ = p.pass(0.1)
+        assert p.part("x", "scrollbar-thumb").background == dom.Color { g: 1.0, a: 1.0 }
+        p.touch_part("x", "scrollbar-thumb", dom.HOVER | dom.ACTIVE)
+        let _ = p.pass(0.1)
+        assert p.part("x", "scrollbar-thumb").border_top.width == 1.0
+        p.set_state("x", 0)
+        p.touch_part("x", "scrollbar-thumb", 0)
+        let _ = p.pass(0.1)
+        assert p.part("x", "scrollbar-thumb").background == gray
+        assert p.part("x", "scrollbar-thumb").border_top.width == 0.0
+    }
+}
+
+test "parts inherit and use variables" {
+    provide { dom.Text.Ahem } {
+        let css = "#x { overflow: auto; color: red } #x::-webkit-scrollbar { width: var(--w) } #x::-webkit-scrollbar-thumb { background: var(--c, white); border: 1px solid; width: 10vw; transition: background 1s }"
+        let p = page(css, "<div id=\"o\" style=\"--w: 6px\"><div id=\"x\"></div></div>")
+        let thumb = p.part("x", "scrollbar-thumb")
+        assert thumb.background == dom.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } && thumb.border_top.color == dom.Color { r: 1.0, a: 1.0 }
+        assert p.bars("x") == "6 15"
+        let _ = p.dirt("x")
+        p.set_style("o", "--w: 6px; --c: blue")
+        // Nothing moves on a scrollbar, whatever its rules say.
+        assert !p.pass(0.1)
+        assert p.part("x", "scrollbar-thumb").background == dom.Color { b: 1.0, a: 1.0 }
+        assert p.dirt("x") == dom.DIRTY_PAINT
+        p.set_style("o", "--w: 8px; --c: blue")
+        let _ = p.pass(0.1)
+        assert p.bars("x") == "8 15"
+        assert p.dirt("x") & dom.DIRTY_LAYOUT != 0
+        // Hidden and shown again.
+        p.set_style("o", "--w: 9px; display: none")
+        let _ = p.pass(0.1)
+        p.set_style("o", "--w: 9px")
+        let _ = p.pass(0.1)
+        assert p.bars("x") == "9 15"
+        assert p.part("x", "scrollbar-thumb").background == dom.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+        p.d.width = 500.0
+        let _ = p.pass(0.1)
+        assert p.part("x", "scrollbar-thumb").width == .Fixed(dom.Len { px: 50.0 })
+    }
+}
+
+test "parts of a slider" {
+    provide { dom.Text.Ahem } {
+        let css = "${BARS} .a::-webkit-slider-thumb { appearance: none; width: 11px; transition: transform 1s linear } .a:active::-webkit-slider-thumb { transform: scale(2) } .b::-webkit-slider-runnable-track { height: 4px } .b::-webkit-slider-thumb:hover { width: 5px }"
+        let p = page(css, "<input id=\"a\" class=\"a\" type=\"range\"><input id=\"b\" class=\"b\" type=\"range\"><input id=\"c\" type=\"range\"><input id=\"d\" class=\"a b\">")
+        assert p.parts("a") == "slider-thumb" && p.parts("b") == "slider-thumb slider-track"
+        assert p.parts("c") == "" && p.parts("d") == ""
+        let thumb = p.part("a", "slider-thumb")
+        assert thumb.display is .Block && thumb.border_box && !thumb.native_look && p.part("b", "slider-track").native_look
+        let _ = p.dirt("a")
+        p.set_state("a", dom.ACTIVE)
+        assert p.pass(0.1)
+        assert p.pass(0.5)
+        assert p.part("a", "slider-thumb").transforms[0] == .Scale(1.5, 1.5, 1.0)
+        assert p.dirt("a") == dom.DIRTY_PAINT
+        assert p.pass(0.4)
+        assert !p.pass(0.2)
+        assert p.part("a", "slider-thumb").transforms[0] == .Scale(2.0, 2.0, 1.0)
+        p.touch_part("b", "slider-thumb", dom.HOVER)
+        let _ = p.pass(0.1)
+        assert p.part("b", "slider-thumb").width == .Fixed(dom.Len { px: 5.0 })
+    }
+}
+
+test "a slider is laid out again when its parts change their size" {
+    provide { dom.Text.Ahem } {
+        let css = """
+            input { appearance: none }
+            input::-webkit-slider-thumb { appearance: none; width: 11px }
+            .tall::-webkit-slider-thumb { height: 30px }
+            .thick::-webkit-slider-thumb { border: 2px solid }
+            .far::-webkit-slider-thumb { margin-top: 3px }
+            .red::-webkit-slider-thumb { background: red }
+            .big::-webkit-slider-thumb { transform: scale(2) }
+            .plain::-webkit-slider-thumb { appearance: auto }
+            .rail::-webkit-slider-runnable-track { height: 4px }
+        """
+        let p = page(css, "<input id=\"a\" type=\"range\">")
+        let _ = p.pass(0.0)
+        let _ = p.dirt("a")
+        let both = dom.DIRTY_LAYOUT | dom.DIRTY_PAINT
+        for (class, bits) in [("tall", both), ("thick", both), ("far", both), ("red", dom.DIRTY_PAINT), ("big", dom.DIRTY_PAINT), ("plain", both), ("rail", both)] {
+            p.set_class("a", class)
+            let _ = p.pass(0.0)
+            assert p.dirt("a") == bits
+            p.set_class("a", "")
+            let _ = p.pass(0.0)
+            assert p.dirt("a") == bits
+        }
+    }
+}

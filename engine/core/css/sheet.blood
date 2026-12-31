@@ -1,0 +1,430 @@
+/// A parsed stylesheet: rules, conditions, layers, @keyframes and @property.
+namespace css
+
+/// One selector with its declarations. Rules are in source order, the built-in ones first.
+@derive(Copy) pub struct Rule {
+    /// Index into `Selectors.list`.
+    pub selector: u32
+    /// Range of `Sheet.decls`.
+    pub block: Span
+    /// Index into `Sheet.conditions`. 0 is always true.
+    pub condition: u32 = 0
+    /// Index into `Sheet.layers`. 0 is outside of all layers.
+    pub layer: u32 = 0
+    pub author: bool = true
+}
+
+@derive(Copy, Eq) pub enum Gate {
+    Always
+    /// Index into `Sheet.queries`.
+    Media(u32)
+    /// The nearest container with this name, or any if 0.
+    Container { name: u64, query: u32 }
+    /// @starting-style: counts only for the style an element's first transition starts from.
+    Starting
+}
+
+/// Both this gate and the one around it have to be open.
+@derive(Copy) pub struct Condition { pub outer: u32 = 0, pub gate: Gate = .Always }
+
+pub struct Layer {
+    pub name: str = "", pub outer: u32 = 0, pub depth: u32 = 0
+    /// Later layers win. Outside of layers is above all of them.
+    pub rank: u32 = 0
+}
+
+@derive(Copy) pub struct Moment {
+    /// Where it is, from 0 to 1.
+    pub at: f64, pub block: Span
+}
+
+pub struct KeyframesRule {
+    /// Its hash and its text.
+    pub name: u64, pub title: str = ""
+    pub moments: Vec<Moment> = [], pub author: bool = true
+}
+
+@derive(Copy, Eq, Show) pub enum Syntax { Any, Number, Integer, Length, LengthPercentage, Percentage, Color, Angle, Time }
+
+/// @property
+@derive(Copy) pub struct Registered {
+    /// Id in `Sheet.names`.
+    pub name: u32
+    pub syntax: Syntax = .Any
+    /// The value is a list of such things.
+    pub list: bool = false
+    pub inherits: bool = false
+    /// The initial value's tokens, or an empty range.
+    pub initial: Span = Span {}
+}
+
+pub struct Sheet {
+    /// What was skipped, one line each.
+    pub problems: Vec<str> = []
+    pub tokens: Tokens = Tokens {}, pub names: Names = Names {}
+    pub selectors: Selectors = Selectors {}, pub decls: Vec<Decl> = [], pub rules: Vec<Rule> = []
+    pub conditions: Vec<Condition> = [Condition {}], pub queries: Vec<Query> = []
+    pub layers: Vec<Layer> = [Layer {}]
+    pub keyframes: Vec<KeyframesRule> = [], pub registered: Vec<Registered> = []
+    priv scratch: Scratch = Scratch {}
+}
+
+/// Where a rule stands.
+@derive(Copy) priv struct Place { parent: Option<Span> = .None, condition: u32 = 0, layer: u32 = 0, author: bool = true, depth: u32 = 0 }
+
+const DEEPEST_NESTING: u32 = 32
+const MOST_PROBLEMS: u64 = 200
+
+/// Parses a stylesheet and puts the built-in one in front of it.
+pub fn Sheet.parse(text: str) -> Sheet {
+    let s = Sheet {}
+    s.add(BROWSER_SHEET, false)
+    s.add(text, true)
+    s.rank_layers()
+    s
+}
+
+priv fn Sheet.add(mut s: Sheet, text: str, author: bool) {
+    let p = Parse {}
+    std.mem.swap(mut p.tokens, mut s.tokens)
+    let from = p.tokens.list.len()
+    tokenize(text, mut p.tokens, mut s.names)
+    let end = p.tokens.list.len()
+    read_rules(mut s, mut p, Place { author }, from, end)
+    std.mem.swap(mut p.tokens, mut s.tokens)
+}
+
+priv fn note(mut s: Sheet, p: Parse, place: Place, t: Token, what: str) {
+    if !place.author || s.problems.len() >= MOST_PROBLEMS { return }
+    let line: u64 = 1
+    let text: [u8] = p.tokens.text
+    let at = t.from.to_u64()
+    // Built-in rules come first in the text and don't count.
+    let start = BROWSER_SHEET.len()
+    if at >= start { for i in start..at { if text[i] == '\n' { line += 1 } } }
+    s.problems.push("line $line: $what")
+}
+
+/// The index behind the bracket that closes the one at `at`, or `end`.
+priv fn behind_bracket(t: Tokens, at: u64, end: u64) -> u64 {
+    let open: u32 = 0
+    let i = at
+    while i < end {
+        match t.list[i].kind {
+            .Function | .OpenParen | .OpenSquare | .OpenCurly => { open += 1 }
+            .CloseParen | .CloseSquare | .CloseCurly => { if open <= 1 { return i + 1 }; open -= 1 }
+            _ => {}
+        }
+        i += 1
+    }
+    end
+}
+
+/// The next `{` or `;` outside of brackets, or `end`.
+priv fn next_stop(t: Tokens, at: u64, end: u64) -> u64 {
+    let i = at
+    while i < end {
+        match t.list[i].kind {
+            .OpenCurly | .Semicolon | .CloseCurly => return i
+            .Function | .OpenParen | .OpenSquare => { i = behind_bracket(t, i, end) }
+            _ => { i += 1 }
+        }
+    }
+    end
+}
+
+/// Reads rules between two tokens.
+priv fn read_rules(mut s: Sheet, mut p: Parse, place: Place, from: u64, end: u64) {
+    let at = from
+    while at < end {
+        let t = p.tokens.list[at]
+        if t.kind is .Semicolon | .CloseCurly { at += 1; continue }
+        let stop = next_stop(p.tokens, at, end)
+        if stop < end && p.tokens.list[stop].kind is .CloseCurly { at = stop + 1; continue }
+        let block = stop < end && p.tokens.list[stop].kind is .OpenCurly
+        let close = if block { behind_bracket(p.tokens, stop, end) } else { stop }
+        // Without a closing bracket the block runs to the end.
+        let inside = if block && close > stop + 1 && p.tokens.list[close - 1].kind is .CloseCurly { close - 1 } else { close }
+        if t.kind is .At { read_at_rule(mut s, mut p, place, at, stop, inside, block) }
+        else if block { read_style_rule(mut s, mut p, place, at, stop, inside) }
+        at = std.num.max(close, stop + 1)
+    }
+}
+
+priv fn read_style_rule(mut s: Sheet, mut p: Parse, place: Place, at: u64, open: u64, close: u64) {
+    if place.depth >= DEEPEST_NESTING { return }
+    p.over(at, open)
+    let list = s.selectors.read(mut p, place.parent, false, false)
+    let .Some(span) = list else {
+        note(mut s, p, place, p.tokens.list[at], "selector not understood")
+        return
+    }
+    if !p.done() {
+        note(mut s, p, place, p.tokens.list[at], "selector not understood")
+        return
+    }
+    let inner = place
+    inner.parent = .Some(span)
+    inner.depth += 1
+    read_block(mut s, mut p, inner, open + 1, close)
+}
+
+/// Gives the declarations since `from` to the selectors of the place.
+priv fn close_block(mut s: Sheet, place: Place, mut from: u64) {
+    if s.decls.len() == from { return }
+    let block = Span { from: from.to_u32(), to: s.decls.len().to_u32() }
+    let colors: Option<Span> = .None
+    if place.parent is .Some(span) {
+        for i in span.from..span.to {
+            let mine = block
+            if s.selectors.list[i.to_u64()].pseudo is .Selection {
+                mine = colors ?? selected(mut s, block)
+                colors = .Some(mine)
+            }
+            s.rules.push(Rule { selector: i, block: mine, condition: place.condition, layer: place.layer, author: place.author })
+        }
+    }
+    from = s.decls.len()
+}
+
+/// What a block with ::selection in front says to the element: the two colours are properties of their own there, and
+/// everything else is left out.
+priv fn selected(mut s: Sheet, block: Span) -> Span {
+    let from = s.decls.len().to_u32()
+    for i in block.from..block.to {
+        let d = s.decls[i.to_u64()]
+        if d.custom != 0 { continue }
+        match d.prop { .Color => { d.prop = .SelectedColor }, .BackgroundColor => { d.prop = .SelectedBackground }, _ => continue }
+        s.decls.push(d)
+    }
+    Span { from, to: s.decls.len().to_u32() }
+}
+
+/// The inside of a style rule: declarations and nested rules.
+priv fn read_block(mut s: Sheet, mut p: Parse, place: Place, from: u64, end: u64) {
+    let first = s.decls.len()
+    let at = from
+    while at < end {
+        let t = p.tokens.list[at]
+        if t.kind is .Semicolon | .CloseCurly { at += 1; continue }
+        let custom = t.kind is .Word && t.bits != 0 && at + 1 < end && p.tokens.list[at + 1].kind is .Colon
+        let stop = next_stop(p.tokens, at, end)
+        if custom {
+            // Its value may contain blocks.
+            while stop < end && p.tokens.list[stop].kind is .OpenCurly { stop = next_stop(p.tokens, behind_bracket(p.tokens, stop, end), end) }
+        }
+        let block = stop < end && p.tokens.list[stop].kind is .OpenCurly
+        if t.kind is .At || block {
+            close_block(mut s, place, mut first)
+            let close = if block { behind_bracket(p.tokens, stop, end) } else { stop }
+            let inside = if block && close > stop + 1 && p.tokens.list[close - 1].kind is .CloseCurly { close - 1 } else { close }
+            if t.kind is .At { read_at_rule(mut s, mut p, place, at, stop, inside, block) } else { read_style_rule(mut s, mut p, place, at, stop, inside) }
+            first = s.decls.len()
+            at = std.num.max(close, stop + 1)
+            continue
+        }
+        read_declaration(mut s, mut p, place, at, stop)
+        at = stop + 1
+    }
+    close_block(mut s, place, mut first)
+}
+
+priv fn read_declaration(mut s: Sheet, mut p: Parse, place: Place, at: u64, end: u64) {
+    let name = p.tokens.list[at]
+    if !(name.kind is .Word) || at + 1 >= end || !(p.tokens.list[at + 1].kind is .Colon) {
+        note(mut s, p, place, name, "declaration not understood")
+        return
+    }
+    let (stop, important) = value_end(p.tokens, at + 2, end)
+    match p.declare(name, at + 2, stop, important, mut s.scratch, mut s.decls) {
+        .UnknownProperty => note(mut s, p, place, name, "property ${p.tokens.said(name)} is not supported")
+        .BadValue => note(mut s, p, place, name, "value of ${p.tokens.said(name)} not understood")
+        _ => {}
+    }
+}
+
+/// An at-rule: its name at `at`, its condition up to `stop`, its block up to `end`.
+priv fn read_at_rule(mut s: Sheet, mut p: Parse, place: Place, at: u64, stop: u64, end: u64, block: bool) {
+    let name = p.tokens.word(p.tokens.list[at]).to_owned()
+    if place.depth >= DEEPEST_NESTING { return }
+    let inner = place
+    inner.depth += 1
+    p.over(at + 1, stop)
+    match name {
+        "media" => {
+            let q = read_media(mut p, mut s.queries)
+            inner.condition = gate(mut s, place, .Media(q))
+        }
+        "container" => {
+            let who: u64 = 0
+            if p.peek().kind is .Word && p.word() != "not" {
+                who = hash(p.tokens.said(p.peek()))
+                p.at += 1
+            }
+            let q = if p.done() { Option.Some(s.queries.len().to_u32()) } else { condition(mut p, mut s.queries, .Container) }
+            if q is .Some(i) { if i.to_u64() == s.queries.len() { s.queries.push(.Always(true)) } }
+            let known = p.done() && if q is .Some(i) { !asks_unknown(s.queries, i) } else { false }
+            if !known {
+                note(mut s, p, place, p.tokens.list[at], "container condition not understood")
+                return
+            }
+            let query = q ?? 0
+            inner.condition = gate(mut s, place, .Container { name: who, query })
+        }
+        "supports" => {
+            let list: Vec<Query> = []
+            let q = condition(mut p, mut list, .Supports)
+            let .Some(i) = q else { return }
+            if !p.done() { return }
+            if !holds(list, i, Surroundings { width: 0.0, height: 0.0 }) { return }
+        }
+        "starting-style" => { inner.condition = gate(mut s, place, .Starting) }
+        "layer" => {
+            while p.peek().kind is .Word {
+                inner.layer = find_layer(mut s, mut p, place.layer)
+                if !p.eat(.Comma) { break }
+            }
+            if !block { return }
+            if inner.layer == place.layer { inner.layer = new_layer(mut s, "", place.layer) }
+        }
+        "keyframes" | "-webkit-keyframes" => {
+            if block { read_keyframes(mut s, mut p, place, stop + 1, end) }
+            return
+        }
+        "property" => {
+            if block && !read_property(mut s, mut p, stop + 1, end) { note(mut s, p, place, p.tokens.list[at], "@property not understood") }
+            return
+        }
+        "charset" | "namespace" | "page" | "counter-style" | "view-transition" | "font-palette-values" | "font-feature-values" | "position-try" => return
+        "font-face" => { note(mut s, p, place, p.tokens.list[at], "@font-face is not supported, fonts come from the system"); return }
+        _ => { note(mut s, p, place, p.tokens.list[at], "@$name is not supported"); return }
+    }
+    if !block { return }
+    if place.parent.is_some() { read_block(mut s, mut p, inner, stop + 1, end) } else { read_rules(mut s, mut p, inner, stop + 1, end) }
+}
+
+priv fn gate(mut s: Sheet, place: Place, gate: Gate) -> u32 {
+    s.conditions.push(Condition { outer: place.condition, gate })
+    s.conditions.len().to_u32() - 1
+}
+
+// Layers
+
+priv fn new_layer(mut s: Sheet, name: str, outer: u32) -> u32 {
+    let depth = s.layers[outer.to_u64()].depth + 1
+    if depth > DEEPEST_NESTING { return outer }
+    s.layers.push(Layer { name: name.clone(), outer, depth })
+    s.layers.len().to_u32() - 1
+}
+
+/// The layer named here, `a.b` inside `outer`. Made when it's new.
+priv fn find_layer(mut s: Sheet, mut p: Parse, outer: u32) -> u32 {
+    let at = outer
+    while p.peek().kind is .Word {
+        let name = p.tokens.said(p.peek()).to_owned()
+        p.at += 1
+        let found: u32 = 0
+        for i in 1..s.layers.len() { if s.layers[i].outer == at && s.layers[i].name == name && name != "" { found = i.to_u32(); break } }
+        at = if found != 0 { found } else { new_layer(mut s, name, at) }
+        if !p.peek().is_delim('.') { break }
+        p.at += 1
+    }
+    at
+}
+
+/// Layers rank in order of appearance. What stands directly in a layer beats the layers inside it.
+priv fn Sheet.rank_layers(mut s: Sheet) {
+    let next: u32 = 1
+    rank_inside(mut s, 0, mut next)
+    s.layers[0].rank = next
+}
+
+priv fn rank_inside(mut s: Sheet, outer: u32, mut next: u32) {
+    for i in 1..s.layers.len() {
+        if s.layers[i].outer != outer { continue }
+        rank_inside(mut s, i.to_u32(), mut next)
+        s.layers[i].rank = next
+        next += 1
+    }
+}
+
+// Keyframes and custom properties
+
+/// `p` is on the name, the block is `from..end`.
+priv fn read_keyframes(mut s: Sheet, mut p: Parse, place: Place, from: u64, end: u64) {
+    let t = p.peek()
+    if !(t.kind is .Word | .Quoted) {
+        note(mut s, p, place, t, "@keyframes without a name")
+        return
+    }
+    let k = KeyframesRule { name: hash(p.tokens.said(t)), title: p.tokens.said(t).to_owned(), author: place.author }
+    let at = from
+    while at < end {
+        let stop = next_stop(p.tokens, at, end)
+        if stop >= end || !(p.tokens.list[stop].kind is .OpenCurly) { at = stop + 1; continue }
+        let close = behind_bracket(p.tokens, stop, end)
+        let inside = if close > stop + 1 && p.tokens.list[close - 1].kind is .CloseCurly { close - 1 } else { close }
+        let first = s.decls.len().to_u32()
+        p.declare_all(stop + 1, inside, mut s.scratch, mut s.decls)
+        let block = Span { from: first, to: s.decls.len().to_u32() }
+        p.over(at, stop)
+        while true {
+            let place_in_time: Option<f64> = if p.eat_word("from") { .Some(0.0) } else if p.eat_word("to") { .Some(1.0) } else { p.percent() }
+            if place_in_time is .Some(x) { if x >= 0.0 && x <= 1.0 { k.moments.push(Moment { at: x, block }) } }
+            if !p.eat(.Comma) { break }
+        }
+        at = std.num.max(close, stop + 1)
+    }
+    k.moments.sort_by({ (a: Moment, b: Moment) -> Ordering => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { a.block.from.cmp(b.block.from) } })
+    // The last @keyframes with a name counts.
+    for old in mut s.keyframes {
+        if old.name == k.name {
+            old = move k
+            return
+        }
+    }
+    s.keyframes.push(move k)
+}
+
+priv fn read_property(mut s: Sheet, mut p: Parse, from: u64, end: u64) -> bool {
+    let t = p.peek()
+    if !(t.kind is .Word) || t.bits == 0 { return false }
+    let r = Registered { name: t.bits.to_u32() }
+    let has_syntax = false
+    let at = from
+    while at < end {
+        let stop = next_stop(p.tokens, at, end)
+        if stop >= at + 3 && p.tokens.list[at + 1].kind is .Colon {
+            let v = p.tokens.list[at + 2]
+            match p.tokens.word(p.tokens.list[at]) {
+                "syntax" => {
+                    if !(v.kind is .Quoted) { return false }
+                    let (syntax, list) = syntax_of(p.tokens.said(v))
+                    r.syntax = syntax
+                    r.list = list
+                    has_syntax = true
+                }
+                "inherits" => { r.inherits = p.tokens.word(v) == "true" }
+                "initial-value" => { r.initial = Span { from: (at + 2).to_u32(), to: stop.to_u32() } }
+                _ => {}
+            }
+        }
+        at = stop + 1
+    }
+    if !has_syntax { return false }
+    for old in mut s.registered { if old.name == r.name { old = r; return true } }
+    s.registered.push(r)
+    true
+}
+
+/// Syntaxes with several alternatives are only told apart when they mean numbers of the same kind.
+priv fn syntax_of(text: str) -> (Syntax, bool) {
+    let name = text.trim()
+    let list = name.ends_with("+") || name.ends_with("#")
+    if list { name = name[0..name.len() - 1].clone() }
+    let syntax: Syntax = match name {
+        "<number>" => .Number, "<integer>" => .Integer, "<length>" => .Length, "<length-percentage>" | "<length> | <percentage>" | "<percentage> | <length>" => .LengthPercentage
+        "<percentage>" => .Percentage, "<color>" => .Color, "<angle>" => .Angle, "<time>" => .Time, _ => .Any
+    }
+    (syntax, list)
+}

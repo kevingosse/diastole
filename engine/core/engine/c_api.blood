@@ -1,0 +1,156 @@
+/// The functions of engine/include/dia_engine.h.
+///
+/// An engine is a number for C. Calls may come from any thread, but only one at a time.
+namespace engine
+
+struct Whole { platform: Platform, engine: Engine, events: Outbox = Outbox {} }
+
+fn media_of(bits: u32) -> css.Media { css.Media { dark: bits & 1 != 0, reduced_motion: bits & 2 != 0, hover: bits & 4 == 0 } }
+
+fn platform_of(engine: u64) -> Platform {
+    let p = Platform {}
+    let _ = std.hot.try_with_box<Whole, ()>(engine, { w => p = w.platform })
+    p
+}
+
+@export("dia_engine_new") pub fn new_engine(platform: Platform, css: [u8], width: f32, height: f32, scale: f32, media: u32, mac: u32) -> u64 {
+    let engine = Engine.new(std.text.from_utf8_lossy(css), width, height, scale, media_of(media))
+    engine.mac = mac != 0
+    std.hot.try_box_new_shared(Whole { platform, engine: move engine }) catch { _ => 0 }
+}
+
+@export("dia_engine_free") pub fn free_engine(engine: u64) { let _ = std.hot.try_box_drop<Whole>(engine) }
+
+@export("dia_engine_apply") pub fn apply(engine: u64, words: [u32], text: [u8]) -> u32 {
+    let answered = false
+    let p = platform_of(engine); provide { std.Unsafe } { provide { Calls } { provide { NativeText(p) } { provide { NativeAtlas(p), CanvasWords } { let _ = std.hot.try_with_box_mut<Whole, ()>(engine, { mut w => answered = w.engine.apply(words, std.text.from_utf8_lossy(text)) }) } } } }
+    if answered { 1 } else { 0 }
+}
+
+@export("dia_engine_resize") pub fn resize(engine: u64, width: f32, height: f32, scale: f32) { let _ = std.hot.try_with_box_mut<Whole, ()>(engine, { mut w => w.engine.resize(width, height, scale) }) }
+@export("dia_engine_media") pub fn set_media(engine: u64, media: u32) { let _ = std.hot.try_with_box_mut<Whole, ()>(engine, { mut w => w.engine.set_media(media_of(media)) }) }
+@export("dia_engine_active") pub fn set_active(engine: u64, on: u32) { let _ = std.hot.try_with_box_mut<Whole, ()>(engine, { mut w => w.engine.set_active(on != 0) }) }
+
+/// `dia_frame_head`. No `simd` in here: C's arrays aren't aligned like that.
+@derive(Copy) @repr(C) pub struct FrameHead {
+    width: u32 = 0, height: u32 = 0, x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0
+    page_red: f32 = 0.0, page_green: f32 = 0.0, page_blue: f32 = 0.0, page_alpha: f32 = 0.0
+}
+fn head_of(f: paint.Frame) -> FrameHead {
+    let page = f.page_color()
+    FrameHead {
+        width: f.width, height: f.height, x: f.damage.x, y: f.damage.y, w: f.damage.w, h: f.damage.h
+        page_red: page.lane(0), page_green: page.lane(1), page_blue: page.lane(2), page_alpha: page.lane(3)
+    }
+}
+
+@export("dia_engine_frame") pub fn frame(engine: u64, now: f64) -> u32 {
+    let result: u32 = 0
+    let p = platform_of(engine)
+    provide { std.Unsafe } { provide { Calls } { provide { NativeText(p) } { provide { NativeAtlas(p), CanvasWords } {
+        let _ = std.hot.try_with_box_mut<Whole, ()>(engine, { mut w =>
+            Calls.begin_frame(p.begin_frame, p.me)
+            result = w.engine.frame(now)
+            if result & CHANGED != 0 {
+                let f = w.engine.picture()
+                Calls.draw(p.draw, p.host, head_of(f), f.insts, f.xforms, f.clips, f.paints, f.stops, f.points, f.cmds, f.filters)
+            }
+        })
+    } } } }
+    result
+}
+
+/// Draws the last frame once more, for instance after the graphics card was lost.
+@export("dia_engine_redraw") pub fn redraw(engine: u64) { let _ = std.hot.try_with_box_mut<Whole, ()>(engine, { mut w => w.engine.draw_everything() }) }
+@export("dia_engine_next_blink") pub fn next_blink(engine: u64) -> f64 {
+    let at: f64 = 0.0
+    let _ = std.hot.try_with_box_mut<Whole, ()>(engine, { mut w => at = w.engine.next_blink() })
+    at
+}
+
+@export("dia_engine_pointer") pub fn pointer(engine: u64, input: PointerInput, now: f64) {
+    let p = platform_of(engine); provide { std.Unsafe } { provide { Calls } { provide { NativeText(p) } { provide { NativeAtlas(p), CanvasWords } { let _ = std.hot.try_with_box_mut<Whole, ()>(engine, { mut w => w.engine.pointer(input, now) }) } } } }
+}
+@export("dia_engine_key") pub fn key(engine: u64, up: u32, name: [u8], code: [u8], flags: u32, mods: u32) {
+    let p = platform_of(engine); provide { std.Unsafe } { provide { Calls } { provide { NativeText(p) } { provide { NativeAtlas(p), CanvasWords } { let _ = std.hot.try_with_box_mut<Whole, ()>(engine, { mut w => w.engine.key(up != 0, std.text.from_utf8_lossy(name), std.text.from_utf8_lossy(code), flags, mods) }) } } } }
+}
+@export("dia_engine_text") pub fn text(engine: u64, typed: [u8]) { let p = platform_of(engine); provide { std.Unsafe } { provide { Calls } { provide { NativeText(p) } { provide { NativeAtlas(p), CanvasWords } { let _ = std.hot.try_with_box_mut<Whole, ()>(engine, { mut w => w.engine.text(std.text.from_utf8_lossy(typed)) }) } } } } }
+@export("dia_engine_after_input") pub fn after_input(engine: u64) { let p = platform_of(engine); provide { std.Unsafe } { provide { Calls } { provide { NativeText(p) } { provide { NativeAtlas(p), CanvasWords } { let _ = std.hot.try_with_box_mut<Whole, ()>(engine, { mut w => w.engine.after_input() }) } } } } }
+@export("dia_engine_compose") pub fn compose(engine: u64, typed: [u8], caret: u32) { let p = platform_of(engine); provide { std.Unsafe } { provide { Calls } { provide { NativeText(p) } { provide { NativeAtlas(p), CanvasWords } { let _ = std.hot.try_with_box_mut<Whole, ()>(engine, { mut w => w.engine.compose(std.text.from_utf8_lossy(typed), caret) }) } } } } }
+
+@export("dia_engine_reports") pub fn reports(engine: u64) {
+    provide { std.Unsafe } { provide { Calls } {
+        let _ = std.hot.try_with_box_mut<Whole, ()>(engine, { mut w =>
+            std.mem.swap(mut w.events.list, mut w.engine.events.list)
+            std.mem.swap(mut w.events.text, mut w.engine.events.text)
+            w.engine.events.clear()
+            if w.events.list.len() != 0 { Calls.reports(w.platform.reports, w.platform.host, w.events.list, w.events.text) }
+        })
+    } }
+}
+
+/// Fills `out` and returns how many bytes there are.
+fn hand_over(text: str, mut out: [u8]) -> u64 {
+    if text.len() <= out.len { let _ = std.slice.copy_bytes(mut out, text) }
+    text.len()
+}
+
+@export("dia_engine_cursor") pub fn cursor(engine: u64, mut out: [u8]) -> u64 {
+    let said = ""
+    let _ = std.hot.try_with_box_mut<Whole, ()>(engine, { mut w => said = w.engine.cursor() })
+    hand_over(said, mut out)
+}
+@export("dia_engine_tip") pub fn tip(engine: u64, mut out: [u8]) -> u64 {
+    let said = ""
+    let _ = std.hot.try_with_box_mut<Whole, ()>(engine, { mut w => said = w.engine.tip() })
+    hand_over(said, mut out)
+}
+@export("dia_engine_lacking") pub fn lacking(engine: u64, mut out: [u8]) -> u64 {
+    let said = ""
+    let _ = std.hot.try_with_box_mut<Whole, ()>(engine, { mut w => said = w.engine.lacking() })
+    hand_over(said, mut out)
+}
+@export("dia_engine_caret") pub fn caret(engine: u64, mut out: [f32]) -> u32 {
+    let found: Option<dom.Rect> = .None
+    let p = platform_of(engine); provide { std.Unsafe } { provide { Calls } { provide { NativeText(p) } { provide { NativeAtlas(p), CanvasWords } { let _ = std.hot.try_with_box_mut<Whole, ()>(engine, { mut w => found = w.engine.caret_in_window() }) } } } }
+    let .Some(r) = found else { return 0 }
+    let all = [r.x, r.y, r.w, r.h]
+    for i in 0..std.num.min(out.len, 4) { out[i] = all[i] }
+    1
+}
+/// Fourteen numbers. Returns 0 if there is no such node.
+@export("dia_engine_measure") pub fn measure(engine: u64, node: u32, mut out: [f32]) -> u32 {
+    let found: Option<[f32; 14]> = .None
+    let p = platform_of(engine); provide { std.Unsafe } { provide { Calls } { provide { NativeText(p) } { provide { NativeAtlas(p), CanvasWords } { let _ = std.hot.try_with_box_mut<Whole, ()>(engine, { mut w => found = w.engine.measure(node) }) } } } }
+    let .Some(all) = found else { return 0 }
+    for i in 0..std.num.min(out.len, 14) { out[i] = all[i] }
+    1
+}
+@export("dia_engine_style") pub fn style(engine: u64, node: u32, property: [u8], mut out: [u8]) -> u64 {
+    let said = ""
+    let p = platform_of(engine); provide { std.Unsafe } { provide { Calls } { provide { NativeText(p) } { provide { NativeAtlas(p), CanvasWords } { let _ = std.hot.try_with_box_mut<Whole, ()>(engine, { mut w => said = w.engine.style(node, std.text.from_utf8_lossy(property)) }) } } } }
+    hand_over(said, mut out)
+}
+/// Five numbers.
+@export("dia_engine_text_size") pub fn measure_text(engine: u64, font: [u8], spacing: [u8], said: [u8], mut out: [f32]) {
+    let p = platform_of(engine)
+    provide { std.Unsafe } { provide { Calls } { provide { NativeText(p) } { provide { NativeAtlas(p) } {
+        let all = text_size(std.text.from_utf8_lossy(font), std.text.from_utf8_lossy(spacing), std.text.from_utf8_lossy(said))
+        for i in 0..std.num.min(out.len, 5) { out[i] = all[i] }
+    } } } }
+}
+@export("dia_engine_path_length") pub fn path_length(engine: u64, node: u32) -> f32 {
+    let length: f32 = 0.0
+    let p = platform_of(engine); provide { std.Unsafe } { provide { Calls } { provide { NativeText(p) } { let _ = std.hot.try_with_box_mut<Whole, ()>(engine, { mut w => length = w.engine.path_length(node) }) } } }
+    length
+}
+@export("dia_engine_marks") pub fn marks(engine: u64) -> u32 {
+    let count: u32 = 0
+    let p = platform_of(engine); provide { std.Unsafe } { provide { Calls } { provide { NativeText(p) } { let _ = std.hot.try_with_box_mut<Whole, ()>(engine, { mut w => count = w.engine.marks() }) } } }
+    count
+}
+@export("dia_engine_state") pub fn state(engine: u64, mut out: [u8]) -> u64 {
+    let said = ""
+    let _ = std.hot.try_with_box_mut<Whole, ()>(engine, { mut w => said = w.engine.state() })
+    hand_over(said, mut out)
+}

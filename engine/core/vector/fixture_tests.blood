@@ -1,0 +1,205 @@
+/// Compares with Chromium's software canvas, and with the exact coverage as far as `truth_tests.blood` can tell it.
+///
+/// A fixture holds one line of JSON per case, an empty line, and then the alpha of all cases, packed with deflate.
+/// `fixtures/redraw.js` draws them again with another version of Chromium.
+namespace vector
+
+/// How far our coverage is from another one, in levels of 0..255.
+@derive(Copy) priv struct Difference {
+    /// Over the pixels that aren't simply 0 or 255 in both.
+    priv mean: f32 = 0.0
+    priv most: f32 = 0.0
+}
+
+priv fn difference(ours: [f32], theirs: [f32]) -> Difference {
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    let most: f32 = 0.0
+    for k in 0..ours.len {
+        let a = ours[k]
+        let b = theirs[k]
+        // Pixels that are empty or full in both would only water down the mean.
+        if (a < 0.5 && b < 0.5) || (a > 254.5 && b > 254.5) { continue }
+        let d = (a - b).abs()
+        sum += d.to_f64()
+        count += 1
+        most = std.f32.max(most, d)
+    }
+    Difference { mean: if count > 0 { (sum / count.to_f64()).to_f32() } else { 0.0 }, most }
+}
+
+priv fn tenths(v: f32) -> f64 { (v.to_f64() * 10.0).round() / 10.0 }
+
+priv struct Case {
+    priv name: str = ""
+    priv path: Path = Path {}
+    priv m: dom.Affine = dom.Affine {}
+    /// None for fills.
+    priv pen: Option<Stroke> = .None
+    priv even_odd: bool = false
+    priv w: u64 = 0, priv h: u64 = 0
+    /// Chromium's coverage.
+    priv alpha: Vec<f32> = []
+}
+
+priv fn numbers(c: std.json.Cursor) -> Vec<f64> fails { std.json.Bad } {
+    let list = c
+    let out: Vec<f64> = []
+    while list.next_elem()? is .Some(v) { out.push(v.as_f64()?) }
+    out
+}
+
+/// Replays canvas calls like ["arc", 5, 5, 3, 0, 6.28, true].
+priv fn read_calls(calls: std.json.Cursor) -> Path fails { std.json.Bad } {
+    let p = Path {}
+    let list = calls
+    while list.next_elem()? is .Some(call) {
+        let parts = call
+        let .Some(first) = parts.next_elem()? else { continue }
+        let name = first.as_str()?
+        let a: Vec<f32> = []
+        let flag = false
+        let radii: [dom.Point; 4] = [dom.Point {}; 4]
+        while parts.next_elem()? is .Some(v) {
+            match v.kind()? {
+                .Bool => flag = v.as_bool()?
+                .Number => a.push(v.as_f64()?.to_f32())
+                .Array => {
+                    let corners = v
+                    let k: u64 = 0
+                    while corners.next_elem()? is .Some(corner) {
+                        radii[k] = dom.Point { x: corner.f64_or("x", 0.0)?.to_f32(), y: corner.f64_or("y", 0.0)?.to_f32() }
+                        k += 1
+                    }
+                }
+                _ => {}
+            }
+        }
+        if name == "moveTo" { p.move_to(a[0], a[1]) }
+        if name == "lineTo" { p.line_to(a[0], a[1]) }
+        if name == "quadraticCurveTo" { p.quad_to(a[0], a[1], a[2], a[3]) }
+        if name == "bezierCurveTo" { p.cubic_to(a[0], a[1], a[2], a[3], a[4], a[5]) }
+        if name == "arc" { p.arc(a[0], a[1], a[2], a[3], a[4], flag) }
+        if name == "arcTo" { p.arc_to(a[0], a[1], a[2], a[3], a[4]) }
+        if name == "ellipse" { p.ellipse(a[0], a[1], a[2], a[3], a[4], a[5], a[6], flag) }
+        if name == "rect" { p.rect(a[0], a[1], a[2], a[3]) }
+        if name == "roundRect" && a.len() == 5 { radii = [dom.Point { x: a[4], y: a[4] }; 4] }
+        if name == "roundRect" { p.round_rect(a[0], a[1], a[2], a[3], radii) }
+        if name == "closePath" { p.close() }
+    }
+    p
+}
+
+priv fn read_case(line: str) -> Case fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let out = Case { name: c.str_or("name", "")?, w: c.u64_or("w", 0)?, h: c.u64_or("h", 0)? }
+    if c.opt_str("d")? is .Some(d) { out.path = Path.parse(d) }
+    if c.opt_field("ops")? is .Some(ops) { out.path = read_calls(ops)? }
+    if c.opt_field("m")? is .Some(m) {
+        let v = numbers(m)?
+        out.m = dom.Affine { a: v[0].to_f32(), b: v[1].to_f32(), c: v[2].to_f32(), d: v[3].to_f32(), e: v[4].to_f32(), f: v[5].to_f32() }
+    }
+    if c.str_or("kind", "fill")? == "stroke" {
+        // A canvas, not SVG: no dots.
+        let pen = Stroke { width: c.f64_or("width", 1.0)?.to_f32(), miter_limit: c.f64_or("miter", 10.0)?.to_f32(), dash_offset: c.f64_or("offset", 0.0)?.to_f32(), dots: false }
+        let cap = c.str_or("cap", "butt")?
+        let join = c.str_or("join", "miter")?
+        if cap == "round" { pen.cap = .Round }
+        if cap == "square" { pen.cap = .Square }
+        if join == "round" { pen.join = .Round }
+        if join == "bevel" { pen.join = .Bevel }
+        if c.opt_field("dash")? is .Some(dash) { pen.dashes = [d.to_f32() for d in numbers(dash)?] }
+        out.pen = .Some(pen)
+    }
+    out.even_odd = c.str_or("rule", "nonzero")? == "evenodd"
+    out
+}
+
+priv fn read_cases(file: str) -> Vec<Case> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.compress.deflate.Error, std.Malformed } {
+    let packed = std.sys.Fs.read_regular_bounded(file, 1 << 26)?
+    let data = std.compress.deflate.inflate(packed.into_vec(), std.compress.deflate.Options { max_out: 1 << 28 })?
+    let out: Vec<Case> = []
+    let at: u64 = 0
+    while data[at] != '\n' {
+        let end = at
+        while data[end] != '\n' { end += 1 }
+        let line = std.bytes.Bytes.from_vec(data.slice(at, end)).into_str()?
+        out.push(read_case(line)?)
+        at = end + 1
+    }
+    at += 1
+    for k in 0..out.len() {
+        let size = out[k].w * out[k].h
+        out[k].alpha = [data[i].to_f32() for i in at..at + size]
+        at += size
+    }
+    out
+}
+
+/// Our own coverage of a case, in a window like Chromium's.
+priv fn draw_case(c: Case, mut mask: Mask) -> Vec<f32> {
+    let within = Clip { x1: c.w.to_i32(), y1: c.h.to_i32() }
+    if c.pen is .Some(pen) { stroke(c.path, pen, c.m, within, mut mask) } else { fill(c.path, c.m, if c.even_odd { .EvenOdd } else { .NonZero }, within, mut mask) }
+    in_window(mask, c)
+}
+
+/// The same with dashes of exact lengths, which the truth has and Chromium has not.
+priv fn draw_exactly(c: Case, mut mask: Mask) -> Vec<f32> {
+    let .Some(pen) = c.pen else { return draw_case(c, mut mask) }
+    let work = StrokeWork {}
+    let outline = Path {}
+    stroke_with(mut work, c.path, pen, Precision { scale: largest_scale(c.m), chord: 0.0 }, mut outline)
+    fill(outline, c.m, .NonZero, Clip { x1: c.w.to_i32(), y1: c.h.to_i32() }, mut mask)
+    in_window(mask, c)
+}
+
+priv fn in_window(mask: Mask, c: Case) -> Vec<f32> {
+    let out = Vec.filled<f32>(c.w * c.h, 0.0)
+    let w = mask.w.to_u64()
+    for y in 0..mask.h.to_u64() {
+        for x in 0..w {
+            out[(y + mask.y.to_u64()) * c.w + x + mask.x.to_u64()] = mask.coverage[y * w + x].to_f32()
+        }
+    }
+    out
+}
+
+/// What a case should look like.
+priv fn true_case(c: Case) -> Vec<f32> {
+    if c.pen is .Some(pen) { true_stroke(c.path, pen, c.m, c.w, c.h) } else { true_fill(c.path, c.m, c.even_odd, c.w, c.h) }
+}
+
+/// Draws all cases of a fixture. `typical` is how far, on average, the pixels on edges may be from Chromium's.
+///
+/// Chromium itself is about that far from the exact coverage, but we aren't: so the exact one is what sets tight limits.
+priv fn check(file: str, typical: f32) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.compress.deflate.Error, std.Malformed } {
+    let cases = read_cases("vector/fixtures/${file}.bin")?
+    let mask = Mask.new()
+    let sum: f32 = 0.0
+    let wrong: u64 = 0
+    for c in cases {
+        let chromium = difference(draw_case(c, mut mask), c.alpha)
+        let exact = difference(draw_exactly(c, mut mask), true_case(c))
+        sum += chromium.mean
+        // With the software rasteriser, Chromium leaves a hole when the pen is wider than the circle it goes round, and
+        // everywhere it makes long curves straight that bend by less than 0.2 % of their length. We do neither.
+        let differs = c.name == "smallCircle-thick" || (c.pen is .Some(_) && c.path.bounds().h > 500.0)
+        if exact.mean > 2.0 || exact.most > 6.0 || (chromium.mean > 45.0 && !differs) {
+            wrong += 1
+            std.sys.Stdio.eprintln("${c.name}: off by ${tenths(exact.mean)}, at most ${tenths(exact.most)}. From Chromium ${tenths(chromium.mean)}, at most ${tenths(chromium.most)}")
+        }
+    }
+    let mean = sum / cases.len().to_f32()
+    std.sys.Stdio.eprintln("${cases.len()} cases, ${tenths(mean)} levels from Chromium")
+    assert wrong == 0
+    assert mean < typical
+}
+
+@timeout(ms: 120000) test "fill rules" { provide { std.sys.Host } { check("rules", 7.0)? } }
+@timeout(ms: 120000) test "shapes of the canvas functions" { provide { std.sys.Host } { check("canvas", 12.0)? } }
+@timeout(ms: 120000) test "strokes with every cap and join" { provide { std.sys.Host } { check("strokes", 14.0)? } }
+@timeout(ms: 120000) test "dashes" { provide { std.sys.Host } { check("dashes", 12.0)? } }
+@timeout(ms: 120000) test "strokes under skewed transforms" { provide { std.sys.Host } { check("skewed", 13.0)? } }
+@timeout(ms: 120000) test "random paths" { provide { std.sys.Host } { check("random", 15.0)? } }
+@timeout(ms: 120000) test "shapes of real pages" { provide { std.sys.Host } { check("pages", 12.0)? } }
+@timeout(ms: 120000) test "shapes of the music players" { provide { std.sys.Host } { check("players", 12.0)? } }

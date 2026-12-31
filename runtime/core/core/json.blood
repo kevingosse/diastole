@@ -1,0 +1,492 @@
+/// A JSON value, a strict parser and a compact writer.
+///
+/// The parser reads text from UIs we don't trust, so it has hard limits: nesting depth, no duplicate keys, valid UTF-8
+/// only. Whatever it accepts can be written back and means the same to every other JSON parser.
+namespace core
+
+pub enum Json {
+    Null
+    Bool { on: bool }
+    Number { value: f64 }
+    Text { text: str }
+    List { items: Vec<Json> }
+    /// In the order of the text.
+    Object { members: Vec<Member> }
+}
+pub struct Member { pub key: str, pub value: Json }
+
+/// Why a text isn't JSON, and at which byte.
+@derive(Copy, Eq) pub enum Fault {
+    EndsEarly, UnknownWord, MoreText, TooDeep, EndsInArray, NoCommaInArray, NoName, NoColon, EndsInObject, NoCommaInObject, Twice
+    NoValue, BadNumber, TooLarge, BadHex, NotUtf8, EndsInString, Control, BadEscape
+}
+@derive(Copy) pub struct Unreadable { pub fault: Fault, pub at: u64 }
+
+pub fn Unreadable.text(u: Unreadable) -> str {
+    let what = match u.fault {
+        .EndsEarly => "the text ends too early", .UnknownWord => "unknown word", .MoreText => "unexpected text after the value"
+        .TooDeep => "nested too deeply", .EndsInArray => "the text ends inside an array", .NoCommaInArray => "expected ',' or ']'"
+        .NoName => "expected a member name", .NoColon => "expected ':'", .EndsInObject => "the text ends inside an object"
+        .NoCommaInObject => "expected ',' or '}'", .Twice => "the same member twice", .NoValue => "expected a value"
+        .BadNumber => "bad number", .TooLarge => "number out of range", .BadHex => "bad \\u escape", .NotUtf8 => "not valid UTF-8"
+        .EndsInString => "the text ends inside a string", .Control => "control character in a string", .BadEscape => "bad escape"
+    }
+    "$what at byte ${u.at}"
+}
+
+/// Deep enough for any real UI state, shallow enough for the smallest thread stack.
+const MOST_LEVELS: u64 = 100
+
+// ---- reading -------------------------------------------------------------------------------------------------------
+
+/// Reads exactly one value.
+pub fn parse_json(text: [u8]) -> Json fails { Unreadable } {
+    let at: u64 = 0
+    skip_space(text, mut at)
+    let value = read_value(text, mut at, 0)?
+    skip_space(text, mut at)
+    if at < text.len { fail Unreadable { fault: .MoreText, at } }
+    value
+}
+
+@inline fn skip_space(text: [u8], mut at: u64) {
+    while at < text.len && (text[at] == ' ' || text[at] == '\n' || text[at] == '\r' || text[at] == '\t') { at += 1 }
+}
+
+fn read_value(text: [u8], mut at: u64, depth: u64) -> Json fails { Unreadable } {
+    if at == text.len { fail Unreadable { fault: .EndsEarly, at } }
+    match text[at] {
+        '{' => read_object(text, mut at, depth)?
+        '[' => read_list(text, mut at, depth)?
+        '"' => Json.Text { text: read_string(text, mut at)? }
+        't' => { read_word(text, mut at, b"true")?; Json.Bool { on: true } }
+        'f' => { read_word(text, mut at, b"false")?; Json.Bool { on: false } }
+        'n' => { read_word(text, mut at, b"null")?; Json.Null }
+        _ => Json.Number { value: read_number(text, mut at)? }
+    }
+}
+
+fn read_word(text: [u8], mut at: u64, word: [u8]) fails { Unreadable } {
+    if text.len - at < word.len || std.bytes.cmp(text[at..at + word.len], word) != .Equal { fail Unreadable { fault: .UnknownWord, at } }
+    at += word.len
+}
+
+fn read_list(text: [u8], mut at: u64, depth: u64) -> Json fails { Unreadable } {
+    if depth >= MOST_LEVELS { fail Unreadable { fault: .TooDeep, at } }
+    at += 1
+    let items: Vec<Json> = []
+    skip_space(text, mut at)
+    if at < text.len && text[at] == ']' {
+        at += 1
+        return Json.List { items }
+    }
+    while true {
+        skip_space(text, mut at)
+        items.push(read_value(text, mut at, depth + 1)?)
+        skip_space(text, mut at)
+        if at == text.len { fail Unreadable { fault: .EndsInArray, at } }
+        let c = text[at]
+        if c != ',' && c != ']' { fail Unreadable { fault: .NoCommaInArray, at } }
+        at += 1
+        if c == ']' { break }
+    }
+    Json.List { items }
+}
+
+fn read_object(text: [u8], mut at: u64, depth: u64) -> Json fails { Unreadable } {
+    if depth >= MOST_LEVELS { fail Unreadable { fault: .TooDeep, at } }
+    at += 1
+    let members: Vec<Member> = []
+    skip_space(text, mut at)
+    if at < text.len && text[at] == '}' {
+        at += 1
+        return Json.Object { members }
+    }
+    while true {
+        skip_space(text, mut at)
+        if at == text.len || text[at] != '"' { fail Unreadable { fault: .NoName, at } }
+        let key = read_string(text, mut at)?
+        skip_space(text, mut at)
+        if at == text.len || text[at] != ':' { fail Unreadable { fault: .NoColon, at } }
+        at += 1
+        skip_space(text, mut at)
+        members.push(Member { key, value: read_value(text, mut at, depth + 1)? })
+        skip_space(text, mut at)
+        if at == text.len { fail Unreadable { fault: .EndsInObject, at } }
+        let c = text[at]
+        if c != ',' && c != '}' { fail Unreadable { fault: .NoCommaInObject, at } }
+        at += 1
+        if c == '}' { break }
+    }
+    // Two parsers could pick different ones, so what we check might not be what the app reads.
+    if has_twins(members) { fail Unreadable { fault: .Twice, at } }
+    Json.Object { members }
+}
+
+fn has_twins(members: [Member]) -> bool {
+    if members.len <= 12 {
+        for i in 1..members.len { for k in 0..i { if members[i].key == members[k].key { return true } } }
+        return false
+    }
+    let order: Vec<u64> = [i for i in 0..members.len]
+    order.sort_unstable_by { (a: u64, b: u64) -> Ordering => std.bytes.cmp(members[a].key, members[b].key) }
+    for i in 1..order.len() { if members[order[i]].key == members[order[i - 1]].key { return true } }
+    false
+}
+
+@inline fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn read_number(text: [u8], mut at: u64) -> f64 fails { Unreadable } {
+    // The library's function accepts more than JSON does (like "1." or "inf"), so check the shape first.
+    let end = text.len
+    let q = at
+    if q < end && text[q] == '-' { q += 1 }
+    if q == end || !is_digit(text[q]) { fail Unreadable { fault: .NoValue, at } }
+    if text[q] == '0' { q += 1 } else { while q < end && is_digit(text[q]) { q += 1 } }
+    if q < end && text[q] == '.' {
+        q += 1
+        if q == end || !is_digit(text[q]) { fail Unreadable { fault: .BadNumber, at } }
+        while q < end && is_digit(text[q]) { q += 1 }
+    }
+    if q < end && (text[q] == 'e' || text[q] == 'E') {
+        q += 1
+        if q < end && (text[q] == '+' || text[q] == '-') { q += 1 }
+        if q == end || !is_digit(text[q]) { fail Unreadable { fault: .BadNumber, at } }
+        while q < end && is_digit(text[q]) { q += 1 }
+    }
+    let value = std.num.parse_f64_bytes(text[at..q]) catch { _ => fail Unreadable { fault: .BadNumber, at } }
+    // JSON can't express infinity.
+    if value.abs() > std.f64.MAX { fail Unreadable { fault: .TooLarge, at } }
+    at = q
+    value
+}
+
+fn read_hex(text: [u8], mut at: u64) -> u32 fails { Unreadable } {
+    if text.len - at < 4 { fail Unreadable { fault: .BadHex, at } }
+    let code: u32 = 0
+    for _ in 0..4 {
+        let c = text[at]
+        at += 1
+        let digit = match c {
+            _ if c >= '0' && c <= '9' => c - '0'
+            _ if c >= 'a' && c <= 'f' => c - 'a' + 10
+            _ if c >= 'A' && c <= 'F' => c - 'A' + 10
+            _ => fail Unreadable { fault: .BadHex, at }
+        }
+        code = code * 16 + digit.to_u32()
+    }
+    code
+}
+
+/// The bytes up to a quote, a backslash or a control character need no closer look, if they are valid UTF-8.
+@inline fn end_of_run(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len && text[at] >= 0x20 && text[at] != '"' && text[at] != '\\' { at += 1 }
+    at
+}
+
+/// Where the character begins that isn't valid UTF-8. `wrong` is the first byte that doesn't fit, or the end.
+fn start_of_char(text: [u8], from: u64, wrong: u64) -> u64 {
+    let start = wrong
+    while start > from && wrong - start < 3 {
+        start -= 1
+        let c = text[start]
+        if c >= 0xC0 { return if start + (if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else { 2 }) > wrong { start } else { wrong } }
+        if c < 0x80 { break }
+    }
+    wrong
+}
+
+fn read_string(text: [u8], mut at: u64) -> str fails { Unreadable } {
+    let start = at + 1  // after the opening quote
+    let end = end_of_run(text, start)
+    let first = std.text.from_utf8_slice(text[start..end]) catch { e => fail Unreadable { fault: .NotUtf8, at: start_of_char(text, start, start + e.at) } }
+    at = end
+    if at < text.len && text[at] == '"' {
+        at += 1
+        return first
+    }
+    // Everything else is rare.
+    let out = first
+    while true {
+        if at == text.len { fail Unreadable { fault: .EndsInString, at } }
+        let c = text[at]
+        if c == '"' { break }
+        if c < 0x20 { fail Unreadable { fault: .Control, at } }
+        if c == '\\' {
+            at += 1
+            read_escape(text, mut at, mut out)?
+        }
+        let run = at
+        at = end_of_run(text, run)
+        let more = std.text.from_utf8_slice(text[run..at]) catch { e => fail Unreadable { fault: .NotUtf8, at: start_of_char(text, run, run + e.at) } }
+        out.push(more)
+    }
+    at += 1
+    out
+}
+
+fn read_escape(text: [u8], mut at: u64, mut out: str) fails { Unreadable } {
+    if at == text.len { fail Unreadable { fault: .EndsInString, at } }
+    let c = text[at]
+    at += 1
+    match c {
+        '"' | '\\' | '/' => out.push_byte(c)
+        'b' => out.push_byte(8)
+        'f' => out.push_byte(12)
+        'n' => out.push_byte('\n')
+        'r' => out.push_byte('\r')
+        't' => out.push_byte('\t')
+        'u' => {
+            let high = read_hex(text, mut at)?
+            if high >= 0xD800 && high < 0xDC00 && text.len - at >= 6 && text[at] == '\\' && text[at + 1] == 'u' {
+                let back = at
+                at += 2
+                let low = read_hex(text, mut at)?
+                if low >= 0xDC00 && low < 0xE000 {
+                    push_char(mut out, 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00))
+                    return
+                }
+                at = back
+            }
+            // JavaScript strings may hold half a character. UTF-8 can't, so it becomes the replacement character.
+            push_char(mut out, if high >= 0xD800 && high < 0xE000 { 0xFFFD } else { high })
+        }
+        _ => fail Unreadable { fault: .BadEscape, at: at - 1 }
+    }
+}
+
+fn push_char(mut out: str, code: u32) {
+    let one: Vec<u8> = []
+    let _ = one.push_scalar(code)
+    out.push(one.into_str_lossy())
+}
+
+// ---- writing -------------------------------------------------------------------------------------------------------
+
+pub fn Json.to_bytes(v: Json) -> Vec<u8> {
+    let out: Vec<u8> = []
+    v.write(mut out)
+    out
+}
+/// The same as text, for messages to people.
+pub fn Json.to_text(v: Json) -> str { v.to_bytes().into_str_lossy() }
+
+pub fn Json.write(v: Json, mut out: Vec<u8>) {
+    match v {
+        .Null => out.push_bytes(b"null")
+        .Bool { on } => if on { out.push_bytes(b"true") } else { out.push_bytes(b"false") }
+        .Number { value } => write_number(mut out, value)
+        .Text { text } => write_string(mut out, text)
+        .List { items } => {
+            out.push('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push(',') }
+                items[i].write(mut out)
+            }
+            out.push(']')
+        }
+        .Object { members } => {
+            out.push('{')
+            for i in 0..members.len() {
+                if i > 0 { out.push(',') }
+                write_string(mut out, members[i].key)
+                out.push(':')
+                members[i].value.write(mut out)
+            }
+            out.push('}')
+        }
+    }
+}
+
+pub fn write_string(mut out: Vec<u8>, text: [u8]) {
+    out.push('"')
+    let run: u64 = 0
+    let at: u64 = 0
+    while at < text.len {
+        let c = text[at]
+        if c >= 0x20 && c != '"' && c != '\\' {
+            at += 1
+            continue
+        }
+        out.push_bytes(text[run..at])
+        match c {
+            '"' => out.push_bytes(b"\\\"")
+            '\\' => out.push_bytes(b"\\\\")
+            '\n' => out.push_bytes(b"\\n")
+            '\r' => out.push_bytes(b"\\r")
+            '\t' => out.push_bytes(b"\\t")
+            _ => { out.push_bytes(b"\\u00"); out.push_hex(c.to_u64(), 2, .Lower) }
+        }
+        at += 1
+        run = at
+    }
+    out.push_bytes(text[run..])
+    out.push('"')
+}
+
+/// A text as JSON.
+pub fn quoted(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    write_string(mut out, text)
+    out
+}
+
+/// Whole numbers come without an exponent, so that simple readers in the app cope with them. Other ones are as short as
+/// possible: "0.5", "1e-07".
+pub fn write_number(mut out: Vec<u8>, value: f64) {
+    if !(value.abs() <= std.f64.MAX) { out.push_bytes(b"null"); return }  // what JSON.stringify does
+    if value.abs() < 1e15 && value == value.floor() { out.push_i64(value.to_i64()); return }
+    let shortest = ""
+    std.text.push_f64_shortest(mut shortest, value.abs())
+    // Its digits, and how many of them are before the point.
+    let digits: Vec<u8> = []
+    let point: i64 = 0
+    let exponent: i64 = 0
+    let seen_point = false
+    let text: [u8] = shortest
+    let at: u64 = 0
+    while at < text.len {
+        let c = text[at]
+        if c == 'e' {
+            exponent = std.num.parse_i64(shortest[at + 1..]) ?? 0
+            break
+        }
+        if c == '.' { seen_point = true } else {
+            if c != '0' || digits.len() != 0 { digits.push(c) } else if seen_point { point -= 1 }
+            if !seen_point && digits.len() != 0 { point += 1 }
+        }
+        at += 1
+    }
+    while digits.len() > 1 && digits[digits.len() - 1] == '0' { let _ = digits.pop() ?? '0' }
+    point += exponent
+    if value < 0.0 { out.push('-') }
+
+    let count = digits.len().to_i64()
+    let power = point - 1  // of the first digit
+    let long_power = power >= 100 || power <= -100
+    let short_form = (if count > 1 { count + 1 } else { count }) + (if long_power { 5 } else { 4 })
+    let plain_form = if point <= 0 { 2 - point + count } else if point < count { count + 1 } else { point }
+    if plain_form > short_form {
+        out.push(digits[0])
+        if count > 1 {
+            out.push('.')
+            out.push_bytes(digits.view_of()[1..])
+        }
+        out.push('e')
+        out.push(if power < 0 { '-' } else { '+' })
+        if power.abs() < 10 { out.push('0') }
+        out.push_i64(power.abs())
+    } else if point <= 0 {
+        out.push_bytes(b"0.")
+        for _ in 0..-point { out.push('0') }
+        out.push_bytes(digits)
+    } else if point < count {
+        out.push_bytes(digits.view_of()[..point.to_u64()])
+        out.push('.')
+        out.push_bytes(digits.view_of()[point.to_u64()..])
+    } else {
+        write_large(mut out, value.abs())
+    }
+}
+
+const HALF: u64 = 1000000000000000000
+
+/// All digits of a whole number from 1e15 on. They fit into two halves of 18 digits each.
+fn write_large(mut out: Vec<u8>, value: f64) {
+    let bits = value.to_bits()
+    let doublings = (bits >> 52).to_i64() - 1075
+    let low = (bits & 0xF_FFFF_FFFF_FFFF) | 0x10_0000_0000_0000
+    let high: u64 = 0
+    while doublings < 0 { low = low >> 1; doublings += 1 }
+    while doublings > 0 {
+        low = low * 2
+        high = high * 2 + low / HALF
+        low = low % HALF
+        doublings -= 1
+    }
+    if high == 0 { out.push_u64(low); return }
+    out.push_u64(high)
+    let rest = "$low"
+    for _ in rest.len()..18 { out.push('0') }
+    out.push_str(rest)
+}
+
+// ---- using ---------------------------------------------------------------------------------------------------------
+
+pub fn Json.object() -> Json { Json.Object { members: [] } }
+pub fn Json.list() -> Json { Json.List { items: [] } }
+pub fn Json.of(text: view str) -> Json { Json.Text { text: text.to_owned() } }
+pub fn Json.number(value: f64) -> Json { Json.Number { value } }
+pub fn Json.count(value: u64) -> Json { Json.Number { value: value.to_f64() } }
+pub fn Json.truth(on: bool) -> Json { Json.Bool { on } }
+
+pub fn Json.is_null(v: Json) -> bool { v is .Null }
+pub fn Json.is_object(v: Json) -> bool { v is .Object { .. } }
+
+/// A missing member, or a value that isn't an object, gives nothing.
+pub fn Json.find(v: Json, key: str) -> Option<view Json> {
+    if v is .Object { members } { for m in members { if m.key == key { return .Some(m.value) } } }
+    .None
+}
+/// Safe on any value: a missing member, or one of another kind, gives the fallback.
+pub fn Json.text(v: Json, key: str, fallback: str = "") -> str {
+    if v.find(key) is .Some(m) { if m is .Text { text } { return text.clone() } }
+    fallback.clone()
+}
+pub fn Json.num(v: Json, key: str, fallback: f64 = 0.0) -> f64 {
+    if v.find(key) is .Some(m) { if m is .Number { value } { return value } }
+    fallback
+}
+pub fn Json.flag(v: Json, key: str, fallback: bool = false) -> bool {
+    if v.find(key) is .Some(m) { if m is .Bool { on } { return on } }
+    fallback
+}
+
+/// Takes the members out, to change them. Blood can't change an enum's content in place.
+pub fn Json.take_members(mut v: Json) -> Vec<Member> {
+    match move std.mem.replace(mut v, move Json.Null) { .Object { members } => members, _ => [] }
+}
+pub fn Json.take_items(mut v: Json) -> Vec<Json> {
+    match move std.mem.replace(mut v, move Json.Null) { .List { items } => items, _ => [] }
+}
+
+/// Adds or replaces a member. Turns anything else into an object first.
+pub fn Json.set(mut v: Json, key: str, move value: Json) {
+    let members = v.take_members()
+    put_member(mut members, key, move value)
+    v = Json.Object { members }
+}
+pub fn put_member(mut members: Vec<Member>, key: str, move value: Json) {
+    for i in 0..members.len() { if members[i].key == key { members[i].value = value; return } }
+    members.push(Member { key: key.clone(), value })
+}
+pub fn Json.push(mut v: Json, move value: Json) {
+    let items = v.take_items()
+    items.push(value)
+    v = Json.List { items }
+}
+
+/// Members in another order count as different. That is fine for its use: skipping values that didn't change.
+pub fn same(a: Json, b: Json) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true
+        (.Bool { on: x }, .Bool { on: y }) => x == y
+        (.Number { value: x }, .Number { value: y }) => x == y
+        (.Text { text: x }, .Text { text: y }) => x == y
+        (.List { items: x }, .List { items: y }) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { if !same(x[i], y[i]) { return false } }
+            true
+        }
+        (.Object { members: x }, .Object { members: y }) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { if x[i].key != y[i].key || !same(x[i].value, y[i].value) { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
+pub fn member(key: str, move value: Json) -> Member { Member { key: key.clone(), value } }
+pub fn object(move members: Vec<Member>) -> Json { Json.Object { members } }

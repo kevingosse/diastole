@@ -1,0 +1,76 @@
+/// Single values, read the way a declaration reads them.
+namespace css
+
+/// Declares `text` and returns what it sets, or an error.
+priv fn declared(text: str) -> Result<Scratch, Answer> {
+    let s = Sheet {}
+    let p = Parse {}
+    tokenize(text, mut p.tokens, mut s.names)
+    let end = p.tokens.list.len()
+    let out: Vec<Decl> = []
+    let trial = Scratch {}
+    let answer = p.declare(p.tokens.list[0], 2, end, false, mut trial, mut out)
+    if !(answer is .Fine) { return .Err(answer) }
+    let done = Scratch {}
+    for d in out {
+        if !(d.kind is .Value) { continue }
+        p.over(d.from.to_u64(), d.to.to_u64())
+        std.mem.swap(mut p.exprs, mut done.style.exprs)
+        assert p.read(d.prop, mut done.style, mut done.extra)
+        std.mem.swap(mut p.exprs, mut done.style.exprs)
+    }
+    .Ok(move done)
+}
+
+/// Reads an SVG attribute, where numbers need no unit.
+priv fn attribute(prop: Prop, text: str) -> dom.Style {
+    let p = Parse { unitless: true }
+    p.tokens.push_plain(text)
+    p.over(0, p.tokens.list.len())
+    let s = dom.Style {}
+    let x = Extra {}
+    assert p.read(prop, mut s, mut x)
+    s
+}
+
+test "the transform attribute of SVG has its own syntax" {
+    assert attribute(.Transform, "translate(10 20) scale(2)").transforms == [dom.Transform.Translate(dom.Len { px: 10.0 }, dom.Len { px: 20.0 }, 0.0), .Scale(2.0, 2.0, 1.0)]
+    assert attribute(.Transform, "translate(10-5)").transforms == [dom.Transform.Translate(dom.Len { px: 10.0 }, dom.Len { px: -5.0 }, 0.0)]
+    assert attribute(.Transform, "rotate(-16 19 12)").transforms == [
+        dom.Transform.Translate(dom.Len { px: 19.0 }, dom.Len { px: 12.0 }, 0.0), .Rotate(-16.0), .Translate(dom.Len { px: -19.0 }, dom.Len { px: -12.0 }, 0.0)
+    ]
+    assert attribute(.Transform, "rotate(45),skewX(3)").transforms == [dom.Transform.Rotate(45.0), .Skew(3.0, 0.0)]
+    assert attribute(.Transform, "matrix(1 0 0 1 5,6)").transforms == [dom.Transform.Matrix(dom.Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 5.0, f: 6.0 })]
+    // The property itself wants units and commas.
+    assert declared("transform: rotate(45)").is_err() && declared("transform: translate(10px 20px)").is_err()
+}
+
+test "mask-composite tells for each mask how it meets those below it" {
+    provide { dom.Text.Ahem } {
+        for (text, wanted) in [
+            ("mask-composite: exclude", "Exclude Exclude Exclude "), ("-webkit-mask-composite: xor, source-over", "Exclude Add Exclude ")
+            ("mask-composite: add, subtract, intersect, exclude", "Add Subtract Intersect "), ("", "Add Add Add ")
+        ] {
+            let p = page("#x { mask: url(a), url(b), url(c); $text }", "<div id=\"x\"></div>")
+            let mixes = ""
+            for m in p.style("x").masks { mixes.push("${std.text.strip_prefix("${m.mix}", "MaskMix.") ?? "?"} ") }
+            assert mixes == wanted
+        }
+    }
+    assert declared("mask-composite: nonsense").is_err()
+    let trick = declared("mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0)")?.style
+    assert trick.masks.len() == 2 && trick.masks[0].mix is .Exclude && trick.masks[1].mix is .Add
+    assert trick.masks[0].clip is .ContentBox && trick.masks[0].origin is .ContentBox && trick.masks[1].clip is .BorderBox
+}
+
+test "layers without a position get 0%" {
+    let s = declared("background: url(a) no-repeat, url(b) right 4px top 50% / 10px auto")?.style
+    assert s.backgrounds.len() == 2
+    assert s.backgrounds[0].x == dom.Len {} && s.backgrounds[0].repeat_x is .NoRepeat
+    assert s.backgrounds[1].x == dom.Len { px: -4.0, pct: 1.0 } && s.backgrounds[1].y == dom.Len { pct: 0.5 }
+    assert s.backgrounds[1].repeat_x is .Repeat
+}
+
+test "stop-opacity is kept apart until the colour is known" {
+    assert declared("stop-opacity: 40%")?.extra.stop_opacity == 0.4
+}

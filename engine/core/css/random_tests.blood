@@ -1,0 +1,540 @@
+/// Throws random input at the package. A normal run takes eight seeds, this takes more:
+///     blood test css -k random --release --seeds 100:2000
+namespace css
+
+struct Dice { x: u64 }
+
+/// splitmix64
+@overflow(wrap) fn Dice.roll(mut d: Dice) -> u64 {
+    d.x += 0x9e37_79b9_7f4a_7c15
+    let z = d.x
+    z = (z ^ z >> 30) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ z >> 27) * 0x94d0_49bb_1331_11eb
+    z ^ z >> 31
+}
+
+fn Dice.below(mut d: Dice, n: u64) -> u64 { if n == 0 { 0 } else { d.roll() % n } }
+fn Dice.one_in(mut d: Dice, n: u64) -> bool { d.below(n) == 0 }
+fn Dice.word(mut d: Dice, list: [str]) -> str { list[d.below(list.len)].clone() }
+
+// Text that means nothing
+
+const SOUP: [str; 118] = [
+    "{", "}", "(", ")", "[", "]", ";", ":", ",", ".", "#", "@", "!", "/", "*", "&", ">", "+", "~", "|", "=", "\"", "'", "\\", " ", "\n", "<!--", "-->", "/*", "*/", "url("
+    "@media (min-width: 1px) {", "@media not all and (", "@container x (width > 1px) {", "@supports (", "@layer a, b;", "@layer a {", "@keyframes k {", "@property --p {", "@starting-style {", "@import 'x';", "@font-face {"
+    "from {", "50% {", "to {", ".a {", ".b > .c {", "* {", ":root {", "&:hover {", "::before", "::after {", "::placeholder", ":is(", ":where(", ":not(", ":has(", ":nth-child(2n+1", ":nth-last-of-type(", "[title", "^=", "$="
+    "var(--a)", "var(--a,", "var(--b)", "--a:", "--b:", "calc(", "min(", "max(", "clamp(", "round(", "atan2(", "pow(", "hypot(", "log(", "mod("
+    "0", "1", "-1", "1px", "50%", "1e39px", "-1e39", "1e-45em", "99999999999999999999", "infinity", "-infinity", "nan", "pi", "1fr", "10cqw", "2rem", "1turn", "1e30s", "-5ms"
+    "#fff", "#12345678", "#1", "rgb(", "rgb(from red r g b / calc(", "oklch(", "hsl(", "color-mix(in oklch longer hue,", "linear-gradient(", "conic-gradient(from", "cubic-bezier(", "linear(", "steps("
+    "none", "auto", "inherit", "initial", "revert-layer", "red", "currentcolor", "infinite", "!important;"
+]
+
+const SHORTHANDS: [str; 34] = [
+    "margin", "padding", "border", "border-top", "border-width", "border-radius", "border-image", "background", "mask", "font", "flex", "grid", "grid-area", "grid-template", "gap", "inset", "place-items", "overflow", "outline", "list-style"
+    "transition", "animation", "text-decoration", "white-space", "columns", "container", "all", "-webkit-mask", "margin-inline", "padding-block", "border-inline", "inset-inline", "flex-flow", "text-wrap"
+]
+
+const VALUES: [str; 97] = [
+    "0", "1", "-1", "2.5", "1px", "-3px", "50%", "150%", "1em", "2rem", "10vw", "5cqh", "1fr", "0.3s", "-100ms", "90deg", "1turn", "1e39px", "-1e39%", "1e-44px", "99999999999", "calc(1px + 50%)", "calc(1px * infinity)", "calc(0 / 0)", "calc(1em * (2 - 3 * 4))"
+    "min(10px, 5%)", "max(1em, 2vw, 3%)", "clamp(1px, 50%, 3em)", "calc(100% - min(10px, 5%))", "round(up, 13px, 5px)", "abs(-3px)", "sin(45deg)", "var(--a)", "var(--b, 3px)", "var(--c, var(--a))", "env(safe-area-inset-top)"
+    "none", "auto", "normal", "inherit", "initial", "unset", "revert", "center", "flex-start", "space-between", "stretch", "solid", "dashed", "hidden", "scroll", "visible", "block", "flex", "grid", "inline", "contents", "absolute", "sticky", "bold", "italic", "both", "infinite", "alternate", "ease-in", "all", "opacity", "transform", "allow-discrete"
+    "red", "#8af", "#8af3", "transparent", "currentcolor", "rgb(1 2 3 / 40%)", "hsl(120deg 50% 50%)", "oklch(0.7 0.1 calc(30 * 4))", "color-mix(in oklch, red 30%, blue)", "rgb(from red g b r)", "light-dark(red, blue)"
+    "translate(10%, 5px)", "scale(2)", "rotate(1e9turn)", "matrix(1, 0, 0, 0, 0, 0)", "perspective(0)", "blur(3px)", "drop-shadow(1px 1px red)", "linear-gradient(red, blue 50%)", "radial-gradient(circle at 10% 10%, red 0 0, blue)", "url(x)", "polygon(0 0, 1px 1px)", "inset(1px round 2px)"
+    "repeat(auto-fill, minmax(10px, 1fr))", "repeat(3, [a] 1fr)", "'text'", "counter(n)", "attr(title)"
+]
+
+/// Something that looks like a declaration, but seldom makes sense.
+priv fn Dice.declaration(mut d: Dice, mut out: str) {
+    let k = d.below(10)
+    if k == 0 { out.push(if d.one_in(2) { "--a" } else { "--b" }) } else if k < 4 { out.push(d.word(SHORTHANDS)) } else { out.push(Prop.of(d.below(Prop.count())).css()) }
+    out.push(": ")
+    for _ in 0..1 + d.below(5) {
+        out.push(d.word(VALUES))
+        out.push(if d.one_in(6) { ", " } else if d.one_in(12) { " / " } else { " " })
+    }
+    if d.one_in(15) { out.push("!important") }
+    out.push("; ")
+}
+
+fn Dice.nonsense(mut d: Dice, pieces: u64) -> str {
+    let out = ""
+    for _ in 0..pieces {
+        let k = d.below(20)
+        if k < 9 { out.push(d.word(SOUP)) } else if k < 18 { d.declaration(mut out) } else if k == 18 { out.push(d.word(VALUES)) } else {
+            // Any bytes.
+            let bytes: Vec<u8> = []
+            for _ in 0..1 + d.below(6) { bytes.push((d.roll() & 0xff).to_u8()) }
+            out.push(std.text.from_utf8_lossy(bytes))
+        }
+        if d.one_in(2) { out.push(" ") }
+    }
+    out
+}
+
+/// Takes pieces out of a text, repeats them, and puts others in.
+fn Dice.damage(mut d: Dice, text: str, times: u64) -> str {
+    let out = text.clone()
+    for _ in 0..times {
+        let a = d.below(out.len() + 1)
+        let b = std.num.min(a + d.below(if d.one_in(8) { 3000 } else { 30 }), out.len())
+        while !out.is_char_boundary(a) { a -= 1 }
+        while !out.is_char_boundary(b) { b += 1 }
+        let middle = match d.below(5) {
+            0 => ""
+            1 => { let twice = out[a..b].clone(); twice.push(out[a..b]); twice }
+            2 => { let s = ""; d.declaration(mut s); s }
+            _ => d.word(SOUP)
+        }
+        out = "${out[0..a]}${middle}${out[b..out.len()]}"
+    }
+    out
+}
+
+// Documents and what happens to them
+
+const TAGS_USED: [str; 14] = ["div", "div", "div", "span", "b", "li", "button", "input", "textarea", "svg", "path", "img", "a", "h1"]
+const CLASSES_USED: [str; 6] = ["a", "b", "c", "d", "e", "f"]
+const ATTRS_USED: [str; 9] = ["title", "type", "placeholder", "width", "fill", "transform", "disabled", "data-x", "hidden"]
+const ATTR_VALUES: [str; 10] = ["", "a", "checkbox", "range", "50", "10%", "red", "rotate(45 1 2) scale(1e30)", "a b", "x"]
+
+priv fn Dice.classes(mut d: Dice) -> Vec<str> {
+    let out: Vec<str> = []
+    for _ in 0..d.below(4) { out.push(d.word(CLASSES_USED)) }
+    out
+}
+
+/// A tree of elements and texts below a random element. Returns its top.
+fn Dice.tree(mut d: Dice, mut doc: dom.Doc, parent: u32, before: u32, size: u64) -> u32 {
+    let made: Vec<u32> = []
+    for i in 0..size {
+        let up = if i == 0 { parent } else { made[d.below(made.len())] }
+        let above = doc.nodes[up.to_u64()].role
+        if i > 0 && d.one_in(6) {
+            let t = doc.add(dom.Node { kind: .Text, text: "some text" })
+            doc.insert(up, t, dom.NONE)
+            continue
+        }
+        let tag = d.word(TAGS_USED)
+        let node = dom.Node { kind: .Element, role: role_of(tag, above is .Svg | .SvgChild), tag: move tag, classes: d.classes(), state: if d.one_in(6) { d.below(256).to_u32() } else { 0 } }
+        if d.one_in(8) { node.id = "only" }
+        if d.one_in(5) { node.attrs.push(dom.Attr { name: d.word(ATTRS_USED), value: d.word(ATTR_VALUES) }) }
+        let n = doc.add(move node)
+        doc.insert(up, n, if i == 0 { before } else { dom.NONE })
+        made.push(n)
+    }
+    made[0]
+}
+
+/// An element of the document other than the root, or NONE.
+priv fn Dice.element(mut d: Dice, doc: dom.Doc) -> u32 {
+    for _ in 0..50 {
+        let n = d.below(doc.nodes.len())
+        if n > 1 && doc.nodes[n].kind is .Element && doc.nodes[n].parent != dom.NONE { return n.to_u32() }
+    }
+    dom.NONE
+}
+
+priv fn is_inside(doc: dom.Doc, n: u32, top: u32) -> bool {
+    let p = n
+    while p != dom.NONE { if p == top { return true }; p = doc.nodes[p.to_u64()].parent }
+    false
+}
+
+/// Changes something. `inline` are style attributes to choose from.
+fn Dice.happen(mut d: Dice, mut doc: dom.Doc, inline: [str]) {
+    let n = d.element(doc)
+    if n == dom.NONE { let _ = d.tree(mut doc, dom.ROOT, dom.NONE, 5); return }
+    let at = n.to_u64()
+    match d.below(12) {
+        0 | 1 | 2 => { doc.nodes[at].classes = d.classes(); doc.mark(n, dom.DIRTY_STYLE) }
+        3 | 4 => { doc.nodes[at].state ^= 1u32 << d.below(8).to_u32(); doc.mark(n, dom.DIRTY_STYLE) }
+        5 | 6 | 7 => { doc.nodes[at].inline = d.word(inline); doc.mark(n, dom.DIRTY_STYLE) }
+        8 => {
+            if doc.nodes[at].attrs.len() > 0 && d.one_in(2) { doc.nodes[at].attrs.clear() } else { doc.nodes[at].attrs = [dom.Attr { name: d.word(ATTRS_USED), value: d.word(ATTR_VALUES) }] }
+            doc.mark(n, dom.DIRTY_STYLE)
+        }
+        9 => { doc.detach(n); doc.drop_tree(n) }
+        10 => {
+            let before = if d.one_in(2) { n } else { dom.NONE }
+            let _ = d.tree(mut doc, doc.nodes[at].parent, before, 1 + d.below(6))
+        }
+        _ => {
+            // Somewhere else, but not into itself.
+            let to = d.element(doc)
+            if to != dom.NONE && !is_inside(doc, to, n) { doc.insert(to, n, dom.NONE) }
+        }
+    }
+}
+
+/// Lets things happen to a random document with this stylesheet and these style attributes.
+fn Dice.live(mut d: Dice, css: str, inline: Vec<str>) needs { dom.Text } {
+    let doc = dom.Doc.new(d.below(2000).to_f32(), d.below(2000).to_f32(), if d.one_in(4) { 0.0 } else { 1.5 })
+    let _ = d.tree(mut doc, dom.ROOT, dom.NONE, 1 + d.below(30))
+    let e = Engine.new(Sheet.parse(css), Media { dark: d.one_in(2), hover: true })
+    let now: f64 = 0.0
+    for _ in 0..12 {
+        let _ = e.update(mut doc, now)
+        for _ in 0..d.below(4) { d.happen(mut doc, inline) }
+        now += match d.below(5) { 0 => 0.0, 1 => 1.0e300, 2 => -1.0, 3 => 0.016, _ => 0.5 }
+        if d.one_in(4) {
+            let n = d.element(doc)
+            if n != dom.NONE {
+                let id = e.animate(n, Keyframes { start: now, duration: match d.below(4) { 0 => 0.0, 1 => -1.0, 2 => std.f64.NAN, _ => 0.3 }, frames: inline.clone() })
+                if d.one_in(2) { e.cancel(id) }
+            }
+        }
+        if d.one_in(6) { e.finish_all() }
+        for b in mut doc.boxes { if d.one_in(20) { b.w = match d.below(4) { 0 => std.f32.NAN, 1 => std.f32.INFINITY, _ => d.below(1000).to_f32() } } }
+        let n = d.element(doc)
+        if n != dom.NONE { let _ = e.computed(doc, n, Prop.of(d.below(Prop.count())).css()); let _ = e.computed(doc, n, "--a") }
+    }
+}
+
+fn random_soup(seed: u64) needs { dom.Text } {
+    let d = Dice { x: seed }
+    let css = d.nonsense(5 + d.below(200))
+    d.live(css, [d.nonsense(3), d.nonsense(8), d.nonsense(1), ""])
+}
+
+test "random: any stylesheet gives some result" (seed: u64) {
+    provide { dom.Text.Ahem } { for i in 0..20 { random_soup(seed * 20 + i) } }
+}
+
+const PAGES: [str; 8] = ["kanban", "music", "monitor", "chat", "settings", "hud", "player", "stress"]
+
+/// Lets things happen to a real page whose stylesheet and style attributes have been damaged.
+fn random_damage(seed: u64, times: u64) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let d = Dice { x: seed }
+    let text = load(d.word(PAGES))?
+    let facts = read_fonts(text)?
+    provide { FixtureFonts(facts) } {
+        for _ in 0..times {
+            let c = std.json.Cursor.new(text)
+            let css = d.damage(c.field("css")?.as_str()?, 1 + d.below(30))
+            let r = Replay { d: dom.Doc.new(1200.0, 800.0, 1.0), e: Engine.new(Sheet.parse(css), Media { hover: true }) }
+            let nodes = c.field("nodes")?
+            while nodes.next_elem()? is .Some(x) { r.make(x.index(0)?.as_u64()?, x.index(1)?.as_u64()?, 0, x.index(2)?.as_str()?, if x.index(2)?.as_str()? == "#" { .None } else { .Some(x.index(3)?) })? }
+            let inline: Vec<str> = [""]
+            for n in r.d.nodes { if n.inline != "" && inline.len() < 30 { inline.push(d.damage(n.inline, 1)) } }
+            let now: f64 = 0.0
+            for _ in 0..10 {
+                let _ = r.e.update(mut r.d, now)
+                for _ in 0..1 + d.below(5) { d.happen(mut r.d, inline) }
+                now += 0.1
+            }
+        }
+    }
+}
+
+test "random: damaged pages" (seed: u64) {
+    provide { std.sys.Host } { random_damage(seed, 3)? }
+}
+
+// Targeted updates against styling from scratch
+
+const SIMPLE: [str; 37] = [
+    ":hover", ":active", ":focus", ":focus-within", ":focus-visible", ":disabled", ":checked", ":first-child", ":last-child", ":only-child", ":nth-child(2n+1)", ":nth-last-child(2)", ":nth-child(2 of .a)"
+    ":first-of-type", ":last-of-type", ":nth-of-type(2)", ":empty", ":root", ":placeholder-shown", "[title]", "[title=a]", "[data-x~=b]", "[class*=a]"
+    ":not(.a)", ":not(.a .b)", ":not(:hover)", ":is(.a, .b.c)", ":where(.d > .e)", ":is(.a:hover .b, .c + .d)", ":has(.a)", ":has(> .b)", ":has(+ .c)", ":has(~ .d:hover)", ":has(.a > .b)", ":not(:has(.e))", ":has(.a + .b)", ":has(:hover)"
+]
+
+const SENSIBLE: [str; 135] = [
+    "color: red", "color: #123456", "color: inherit", "color: currentcolor", "color: var(--a, blue)", "color: canvastext", "font-size: 20px", "font-size: 1.5em", "font-size: 80%", "font-size: larger", "font-size: small", "font-size: var(--size)", "line-height: 1.5", "line-height: 2em"
+    "--a: green", "--a: oklch(0.7 0.1 30)", "--a: var(--b)", "--a: var(--c, 1)", "--b: pink", "--b: inherit", "--b: initial", "--b: var(--a)", "--c: var(--a) var(--b)", "--size: 2em", "--size: 10px", "--w: 3", "--w: calc(var(--w) + 1)"
+    "width: 10em", "width: calc(var(--w) * 10px)", "width: 10cqw", "height: 5cqh", "height: 50%", "width: 5vw", "height: 10vh", "margin: 1rem", "margin: var(--w)", "padding: 1em", "padding: 1lh", "min-width: min(50%, 10em)", "max-width: max(var(--size), 10%)"
+    "display: none", "display: block", "display: flex", "display: grid", "display: contents", "display: inline", "display: -webkit-box", "position: absolute", "position: fixed", "position: static", "visibility: hidden", "visibility: inherit", "visibility: visible"
+    "opacity: 0.5", "opacity: 1", "transform: translateX(10px)", "transform: translate(1em, 50%)", "transform: none", "translate: 1em", "scale: 2", "rotate: 10deg", "filter: blur(1px)", "will-change: transform", "z-index: 1", "isolation: isolate"
+    "background: var(--a)", "background-color: currentcolor", "background: linear-gradient(red, var(--a)) 5px 5px / 10px, url(x)", "background-position: 10px, 20px", "background-size: 1em", "background: none", "mask: linear-gradient(red, transparent)", "mask-size: 1em", "clip-path: inset(1em)"
+    "border: 1px solid", "border-width: 0.5em", "border-color: inherit", "border-style: solid", "border-color: var(--a)", "border-top: none", "outline: 2px solid", "border-radius: 1em 2px", "box-shadow: 0 0 1em currentcolor", "text-shadow: 0 0 2px", "text-shadow: none"
+    "cursor: pointer", "white-space: nowrap", "letter-spacing: 0.1em", "text-decoration: underline", "text-align: center", "font-weight: bold", "font-weight: bolder", "font-family: monospace", "font: 12px/1 serif", "font-variant-numeric: tabular-nums", "font-feature-settings: 'ss01'"
+    "fill: currentcolor", "stroke: red", "stroke-width: 0.1em", "content: 'x'", "content: attr(title)", "content: counter(n)", "content: none", "content: var(--a)", "counter-increment: n", "counter-reset: n"
+    "container-type: inline-size", "container-type: size", "container: c / inline-size", "color-scheme: dark", "color-scheme: light dark", "app-region: drag", "app-region: no-drag", "accent-color: var(--a)", "appearance: none"
+    "all: unset", "all: inherit", "all: revert", "overflow: hidden", "aspect-ratio: 2", "gap: 1em", "background: revert", "color: revert-layer", "border: 2px inset #345", "border-style: outset", "border-color: revert"
+    "overflow: auto", "overflow: auto", "overflow-x: scroll", "scrollbar-width: thin", "scrollbar-width: none", "scrollbar-color: red var(--a)", "scrollbar-gutter: stable", "transform-style: preserve-3d", "transform: rotateX(20deg) translateZ(1em)"
+]
+
+const AROUND_RULES: [str; 9] = [
+    "@media (min-width: 500px)", "@media (hover)", "@media (prefers-color-scheme: dark)", "@container (min-width: 300px)", "@container c (width > 100px)", "@container (height < 200px)", "@layer x", "@supports (display: grid)", "@media (min-width: 200px) and (max-height: 900px)"
+]
+
+const PARTS_USED: [str; 9] = [
+    "::-webkit-scrollbar", "::-webkit-scrollbar", "::-webkit-scrollbar-track", "::-webkit-scrollbar-thumb", "::-webkit-scrollbar-thumb:hover"
+    "::-webkit-slider-thumb", "::-webkit-slider-thumb:hover", "::-webkit-slider-thumb:active", "::-webkit-slider-runnable-track"
+]
+
+priv fn Dice.compound(mut d: Dice) -> str {
+    let out = if d.one_in(4) { d.word(["div", "span", "li", "button", "input", "svg", "path", "*"]) } else { "" }
+    for _ in 0..d.below(3) { out.push("."); out.push(d.word(CLASSES_USED)) }
+    if d.one_in(12) { out.push("#only") }
+    if d.one_in(4) { out.push(d.word(SIMPLE)) }
+    if out == "" { ".${d.word(CLASSES_USED)}" } else { out }
+}
+
+priv fn Dice.block(mut d: Dice) -> str {
+    let out = "{ "
+    for _ in 0..1 + d.below(4) { out.push(d.word(SENSIBLE)); out.push(if d.one_in(12) { " !important; " } else { "; " }) }
+    if d.one_in(15) { out.push("&${d.compound()} { ${d.word(SENSIBLE)} } ") }
+    out.push("}")
+    out
+}
+
+/// A rule that can match something.
+fn Dice.rule(mut d: Dice) -> str {
+    let out = d.compound()
+    for _ in 0..d.below(3) { out.push(d.word([" ", " ", " > ", " + ", " ~ "])); out.push(d.compound()) }
+    if d.one_in(6) { out.push(d.word(["::before", "::after", "::placeholder"])) } else if d.one_in(6) { out.push(d.word(PARTS_USED)) }
+    out = "${out} ${d.block()}"
+    if d.one_in(8) { "${d.word(AROUND_RULES)} { ${out} }" } else { out }
+}
+
+/// Styles a copy of the document from nothing. Returns what is different, or "".
+fn unlike_fresh(d: dom.Doc, e: Engine, css: str) -> str needs { dom.Text } {
+    let f = dom.Doc.new(d.width, d.height, d.scale)
+    let twins: Vec<u32> = []
+    for _ in d.nodes { twins.push(dom.NONE) }
+    let n = dom.ROOT
+    while n != dom.NONE {
+        let at = n.to_u64()
+        if !(d.nodes[at].kind is .Pseudo) {
+            let node = d.nodes[at].clone()
+            node.parent = dom.NONE
+            node.first = dom.NONE
+            node.last = dom.NONE
+            node.prev = dom.NONE
+            node.next = dom.NONE
+            node.parts = dom.NONE
+            if n == dom.ROOT {
+                node.dirty = f.nodes[at].dirty
+                f.nodes[at] = move node
+                twins[at] = n
+            } else {
+                node.dirty = 0
+                twins[at] = f.add(move node)
+                f.insert(twins[d.nodes[at].parent.to_u64()], twins[at], dom.NONE)
+            }
+            f.boxes[twins[at].to_u64()] = d.boxes[at]
+        }
+        n = next_in(d, dom.ROOT, n, true)
+    }
+    let g = Engine.new(Sheet.parse(css), e.media)
+    let _ = g.settle_again(mut f, e.now)
+    // Parts are only there now, and so are the states they are in.
+    n = dom.ROOT
+    while n != dom.NONE {
+        let p = d.nodes[n.to_u64()].parts
+        while p != dom.NONE {
+            let q = if twins[n.to_u64()] == dom.NONE { dom.NONE } else { f.part(twins[n.to_u64()], d.nodes[p.to_u64()].tag) }
+            if q != dom.NONE && d.nodes[p.to_u64()].state != 0 {
+                f.nodes[q.to_u64()].state = d.nodes[p.to_u64()].state
+                f.mark(q, dom.DIRTY_STYLE)
+            }
+            p = d.nodes[p.to_u64()].next
+        }
+        n = next_in(d, dom.ROOT, n, true)
+    }
+    let _ = g.settle_again(mut f, e.now)
+
+    n = dom.ROOT
+    while n != dom.NONE {
+        let at = n.to_u64()
+        let shown = true
+        if d.nodes[at].kind is .Element {
+            let t = twins[at].to_u64()
+            shown = !(f.styles[t].display is .None)
+            let what = unlike(d, at, f, t)
+            if shown {
+                for (x, y, name) in [(e.entries[at].before, g.entries[t].before, "::before"), (e.entries[at].after, g.entries[t].after, "::after"), (e.entries[at].placeholder, g.entries[t].placeholder, "::placeholder")] {
+                    if what != "" { break }
+                    if (x == 0) != (y == 0) { what = "${name}: ${if x == 0 { "missing" } else { "too many" }}" } else if x != 0 {
+                        what = unlike(d, x.to_u64(), f, y.to_u64())
+                        if what != "" { what = "${name} ${what}" }
+                    }
+                }
+            }
+            if shown && what == "" {
+                for tag in PART_TAGS {
+                    let (x, y) = (d.part(n, tag), f.part(twins[at], tag))
+                    if what != "" { break }
+                    if (x == dom.NONE) != (y == dom.NONE) { what = "${tag}: ${if x == dom.NONE { "missing" } else { "too many" }}" } else if x != dom.NONE {
+                        what = unlike(d, x.to_u64(), f, y.to_u64())
+                        if what != "" { what = "${tag} ${what}" }
+                    }
+                }
+            }
+            if what != "" { return "node ${n} (${d.nodes[at].tag}) ${what}" }
+        }
+        n = next_in(d, dom.ROOT, n, shown)
+    }
+    ""
+}
+
+/// Updates until containers have nothing new to say, like the engine does between two layouts.
+fn Engine.settle_again(mut e: Engine, mut d: dom.Doc, now: f64) needs { dom.Text } {
+    for _ in 0..3 {
+        let _ = e.update(mut d, now)
+        if !e.containers_changed(d) { return }
+    }
+}
+
+/// What to show of two styles that differ in one property.
+priv fn of_interest(prop: Prop, a: dom.Style, b: dom.Style) -> str {
+    match prop {
+        .MaskImage => "${a.masks} but is ${b.masks}"
+        .BackgroundImage => "${a.backgrounds} but is ${b.backgrounds}"
+        _ => shown_difference("${a}", "${b}")
+    }
+}
+
+/// The first property in which two nodes differ.
+priv fn unlike(d: dom.Doc, n: u64, f: dom.Doc, t: u64) -> str {
+    let all = STYLED
+    while all.pull() is .Some(prop) { if !same(prop, d.styles[n], f.styles[t]) { return "${prop.css()}: ${of_interest(prop, f.styles[t], d.styles[n])}" } }
+    // The size of scrollbars and so on. Without a box nobody asks for them.
+    if !(d.styles[n].display is .None) && d.styles[n].exprs.len() == 0 && f.styles[t].exprs.len() == 0 && d.styles[n] != f.styles[t] { return "something that isn't a property" }
+    if d.nodes[n].text != f.nodes[t].text { "text \"${d.nodes[n].text}\" instead of \"${f.nodes[t].text}\"" } else { "" }
+}
+
+/// A node before an update. `parts` is the number of its pseudo-elements.
+priv struct Earlier { style: dom.Style, bits: u32, parts: u32, text: str }
+
+/// Whether something around a node wasn't displayed before, or was put somewhere else. Then everything in it starts anew.
+priv fn came_along(d: dom.Doc, old: Vec<Earlier>, n: u32) -> bool {
+    let p = d.nodes[n.to_u64()].parent
+    while p != dom.NONE {
+        if p.to_u64() >= old.len() || old[p.to_u64()].style.display is .None || old[p.to_u64()].bits & dom.DIRTY_TREE != 0 { return true }
+        p = d.nodes[p.to_u64()].parent
+    }
+    false
+}
+
+priv fn count_parts(d: dom.Doc, n: u64) -> u32 {
+    let count: u32 = 0
+    for first in [d.nodes[n].parts, d.nodes[n].first] {
+        let p = first
+        while p != dom.NONE { if d.nodes[p.to_u64()].kind is .Pseudo { count += 1 }; p = d.nodes[p.to_u64()].next }
+    }
+    count
+}
+
+/// Whether the dirty bits tell exactly what changed.
+priv fn wrong_bits(d: dom.Doc, old: Vec<Earlier>) -> str {
+    let n = dom.ROOT
+    while n != dom.NONE {
+        let at = n.to_u64()
+        let bits = d.nodes[at].dirty
+        if bits & (dom.DIRTY_STYLE | dom.DIRTY_TREE) != 0 { return "node ${n} still has work for the style" }
+        let shown = !(d.styles[at].display is .None)
+        if bits & (dom.DIRTY_LAYOUT | dom.DIRTY_PAINT | dom.DIRTY_MOVE) != 0 {
+            let p = d.nodes[at].parent
+            while p != dom.NONE {
+                if d.nodes[p.to_u64()].dirty & dom.DIRTY_BELOW == 0 { return "node ${n} can't be found from ${p}" }
+                p = d.nodes[p.to_u64()].parent
+            }
+        }
+        // Nodes that are new have everything to do.
+        if !(d.nodes[at].kind is .Text) && at < old.len() && old[at].style.text.family != "" && old[at].bits & dom.DIRTY_TREE == 0 {
+            let needed: u32 = 0
+            let who = ""
+            let all = STYLED
+            while all.pull() is .Some(prop) { if !same(prop, old[at].style, d.styles[at]) { needed |= prop.dirt(); who.push(prop.css()); who.push(" ") } }
+            // Who paints something again moves it as well.
+            if bits & dom.DIRTY_PAINT != 0 { needed &= ~dom.DIRTY_MOVE }
+            if bits & needed != needed { return "node ${n} has the bits ${bits}, but ${who}changed" }
+            let same_parts = count_parts(d, at) == old[at].parts && d.nodes[at].text == old[at].text
+            let p = d.nodes[at].parts
+            while p != dom.NONE && same_parts { same_parts = p.to_u64() < old.len() && old[p.to_u64()].style == d.styles[p.to_u64()]; p = d.nodes[p.to_u64()].next }
+            if needed == 0 && same_parts && bits & ~old[at].bits & (dom.DIRTY_LAYOUT | dom.DIRTY_PAINT | dom.DIRTY_MOVE) != 0 && old[at].style == d.styles[at] && !came_along(d, old, n) { return "node ${n} has the bits ${bits}, but nothing changed" }
+        }
+        let p = d.nodes[at].parts
+        while p != dom.NONE {
+            let i = p.to_u64()
+            if d.nodes[i].dirty != 0 { return "node ${n}: its part ${p} has the bits ${d.nodes[i].dirty}" }
+            if shown && bits & dom.DIRTY_PAINT == 0 && (i >= old.len() || old[i].style != d.styles[i]) { return "node ${n}: its part ${p} changed, but it only has the bits ${bits}" }
+            p = d.nodes[i].next
+        }
+        n = next_in(d, dom.ROOT, n, shown)
+    }
+    ""
+}
+
+const INLINE_USED: [str; 14] = ["", "", "--a: 1", "--a: teal; --w: 2", "--w: 7", "--size: 5px", "color: blue", "font-size: 2em", "display: none", "display: grid", "opacity: 0.2", "container-type: size", "transform: scale(2)", "position: absolute; left: var(--size)"]
+
+/// The document as text, one node per line.
+fn drawn(d: dom.Doc) -> str {
+    let out = ""
+    let n = dom.ROOT
+    while n != dom.NONE {
+        let node = d.nodes[n.to_u64()]
+        let p = node.parent
+        while p != dom.NONE { out.push("  "); p = d.nodes[p.to_u64()].parent }
+        out.push("${n} ${if node.kind is .Text { "text" } else { node.tag }}")
+        if node.id != "" { out.push("#${node.id}") }
+        for c in node.classes { out.push(".${c}") }
+        for a in node.attrs { out.push(" ${a.name}=${a.value}") }
+        if node.inline != "" { out.push(" {${node.inline}}") }
+        if node.state != 0 { out.push(" state ${node.state}") }
+        let q = node.parts
+        while q != dom.NONE { out.push(" [${q} ${d.nodes[q.to_u64()].tag} state ${d.nodes[q.to_u64()].state}]"); q = d.nodes[q.to_u64()].next }
+        out.push("\n")
+        n = next_in(d, dom.ROOT, n, true)
+    }
+    out
+}
+
+/// Lets things happen to a random document. Returns what went wrong, or "".
+fn targeted(rules: Vec<str>, seed: u64, size: u64, steps: u64) -> str needs { dom.Text } {
+    let css = std.text.join(rules, "\n")
+    let d = Dice { x: seed }
+    let doc = dom.Doc.new(600.0, 800.0, 1.0)
+    let _ = d.tree(mut doc, dom.ROOT, dom.NONE, size)
+    let e = Engine.new(Sheet.parse(css), Media { hover: true })
+    let last = ""
+    for step in 0..steps {
+        let old: Vec<Earlier> = []
+        for i in 0..doc.nodes.len() { old.push(Earlier { style: doc.styles[i].clone(), bits: doc.nodes[i].dirty, parts: count_parts(doc, i), text: doc.nodes[i].text.clone() }) }
+        e.settle_again(mut doc, step.to_f64())
+        let what = unlike_fresh(doc, e, css)
+        if what == "" { what = wrong_bits(doc, old) }
+        if what != "" { return "in step ${step}: ${what}\nbefore:\n${last}after, ${doc.width}x${doc.height} at ${doc.scale}, dark ${e.media.dark}, hover ${e.media.hover}:\n${drawn(doc)}" }
+        last = drawn(doc)
+        for n in mut doc.nodes { n.dirty = 0 }
+        for _ in 0..1 + d.below(3) { d.happen(mut doc, INLINE_USED) }
+        for i in 1..doc.nodes.len() {
+            // The mouse goes over parts, too.
+            if doc.nodes[i].parts == dom.NONE || !d.one_in(4) { continue }
+            let p = doc.nodes[i].parts
+            doc.nodes[p.to_u64()].state ^= if d.one_in(2) { dom.HOVER } else { dom.ACTIVE }
+            doc.mark(p, dom.DIRTY_STYLE)
+        }
+        for b in mut doc.boxes { if d.one_in(10) { b.w = (d.below(8) * 80).to_f32(); b.h = (d.below(8) * 50).to_f32() } }
+        if d.one_in(8) { doc.width = (d.below(5) * 200).to_f32() }
+        if d.one_in(20) { doc.scale = if doc.scale == 1.0 { 1.5 } else { 1.0 } }
+        if d.one_in(12) { e.set_media(Media { dark: d.one_in(2), hover: d.one_in(2) }) }
+    }
+    ""
+}
+
+/// Leaves out rules and steps for as long as something still goes wrong, so that a failure can be read.
+priv fn smallest(rules: Vec<str>, seed: u64, size: u64, steps: u64) -> str needs { dom.Text } {
+    let left = rules.clone()
+    let i: u64 = 0
+    while i < left.len() {
+        let fewer: Vec<str> = []
+        for k in 0..left.len() { if k != i { fewer.push(left[k].clone()) } }
+        if targeted(fewer, seed, size, steps) != "" { left = move fewer } else { i += 1 }
+    }
+    "seed ${seed}, ${size} nodes, ${targeted(left, seed, size, steps)}\n${std.text.join(left, "\n")}"
+}
+
+/// One random stylesheet. Returns a failure in its smallest form, or "".
+fn random_targeted(seed: u64) -> str needs { dom.Text } {
+    let d = Dice { x: seed }
+    let rules: Vec<str> = []
+    for _ in 0..1 + d.below(40) { rules.push(d.rule()) }
+    let size = 1 + d.below(25)
+    if targeted(rules, seed, size, 10) == "" { "" } else { smallest(rules, seed, size, 10) }
+}
+
+test "random: a targeted update gives the same as a fresh start" (seed: u64) {
+    provide { dom.Text.Ahem } { for i in 0..20 { assert random_targeted(seed * 20 + i) == "" } }
+}

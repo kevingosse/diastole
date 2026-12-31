@@ -1,0 +1,164 @@
+namespace layout
+
+// How the package works
+//
+// Every box answers questions its parent asks: "how wide do you want to be?" (`wants`) and "what happens to you in this
+// much room?" (`lay`). An answer depends only on the box's own subtree and on the question, never on where the box is,
+// so answers are kept per node and given again. Asked with `.Measure`, `lay` only answers. Asked with `.Place` it also
+// writes the geometry of everything inside.
+//
+// After a change, the boxes it touched answer the old questions again (`settle` in layout.blood). Only when an answer
+// differs has the parent anything to do.
+
+/// Stands for a length that isn't known: a height that depends on the content, or a baseline that doesn't exist.
+const UNKNOWN: f32 = -100000000.0
+/// The largest length, as in Chromium: 2^25 px. Everything from a style is cut to it, which also removes infinities.
+const LIMIT: f32 = 33554430.0
+
+@inline fn known(x: f32) -> bool { x > -50000000.0 }
+
+/// Chromium counts in 1/64 px and cuts off the rest. Doing the same puts every rounding error where Chromium has it.
+/// An f32 holds these steps exactly up to 262,144 px, so sums don't depend on the order of adding.
+@inline fn snap(x: f32) -> f32 { (x * 64.0).trunc() * 0.015625 }
+@inline fn snap_up(x: f32) -> f32 { (x * 64.0).ceil() * 0.015625 }
+@inline fn snap_near(x: f32) -> f32 { (x * 64.0).round() * 0.015625 }
+
+@inline fn max(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline fn min(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+/// The minimum wins over the maximum, as everywhere in CSS.
+@inline fn clamp(x: f32, low: f32, high: f32) -> f32 { max(low, min(x, high)) }
+
+@inline fn sum_x(e: dom.Edges) -> f32 { e.left + e.right }
+@inline fn sum_y(e: dom.Edges) -> f32 { e.top + e.bottom }
+
+@derive(Copy, Eq, Show) enum Mode { Measure, Place }
+
+/// The room a parent offers.
+@derive(Copy, Eq, Show) struct Space {
+    /// Width available to the margin box. With EXACT_W, the width the border box gets. UNKNOWN: as wide as the content likes.
+    w: f32 = UNKNOWN, h: f32 = UNKNOWN
+    /// What percentages in the child's own style refer to.
+    base_w: f32 = UNKNOWN, base_h: f32 = UNKNOWN
+    how: u32 = 0
+}
+const EXACT_W: u32 = 1
+const EXACT_H: u32 = 2
+/// With EXACT_H: percentages inside don't resolve against the height.
+const LOOSE_H: u32 = 4
+/// An automatic width shrinks to the content instead of filling the room.
+const FIT_W: u32 = 8
+/// An automatic width or height fills the room even if the box has an aspect ratio.
+const FILL_W: u32 = 16
+const FILL_H: u32 = 32
+/// Like FILL_H, but in a box with an aspect ratio it only gives the width, and that the height.
+const FILL_H_SOFT: u32 = 256
+/// As if `width` or `height` was `auto`. Replaced elements, the only ones asked with IGNORE_W, leave out the limits too.
+const IGNORE_W: u32 = 64
+const IGNORE_H: u32 = 128
+
+/// Adjoining margins: the largest positive and the most negative one count.
+@derive(Copy, Eq, Show) struct Strut { up: f32 = 0.0, down: f32 = 0.0 }
+
+@inline fn Strut.add(s: Strut, m: f32) -> Strut { if m >= 0.0 { Strut { up: max(s.up, m), ..s } } else { Strut { down: min(s.down, m), ..s } } }
+@inline fn Strut.join(s: Strut, t: Strut) -> Strut { Strut { up: max(s.up, t.up), down: min(s.down, t.down) } }
+@inline fn Strut.sum(s: Strut) -> f32 { s.up + s.down }
+
+/// What a parent learns about a child. Lengths are measured from the top left corner of the child's border box.
+@derive(Copy, Eq, Show) struct Answer {
+    w: f32 = 0.0, h: f32 = 0.0
+    /// First baseline, and the one that counts when the box stands in a line. UNKNOWN when there is none.
+    first: f32 = UNKNOWN, last: f32 = UNKNOWN
+    /// The border box height the content asks for, before `height`, `min-height` and `max-height`.
+    content_h: f32 = 0.0
+    /// Margins of children that stick out of the top and the bottom edge.
+    above: Strut = Strut {}, below: Strut = Strut {}
+    /// How far the content reaches to the right and down, the box itself included. 0 when there is nothing.
+    reach_x: f32 = 0.0, reach_y: f32 = 0.0
+    /// Where it begins at the left and at the top: 0, or less when something sticks out.
+    from_x: f32 = 0.0, from_y: f32 = 0.0
+    is: u32 = 0
+}
+/// Nothing separates the margin above from the margin below: all of them are one, kept in `above`.
+const THROUGH: u32 = 1
+/// The subtree holds absolute or fixed boxes that are placed by an ancestor.
+const LEAKS_ABSOLUTE: u32 = 2
+const LEAKS_FIXED: u32 = 4
+const LEAKS: u32 = 6
+/// In a line, the box sits with its bottom margin edge on the baseline.
+const EDGE_BASELINE: u32 = 8
+/// Absolute boxes inside may reach further than `reach_x` and `reach_y` say, unless the box was placed.
+const UNSURE: u32 = 16
+/// A vertical scrollbar appeared, because the content is too high.
+const BAR: u32 = 32
+/// `last` only counts in a line.
+const LINE_ONLY: u32 = 64
+
+/// Border box widths a box asks for: as narrow as possible without overflow, and without any wrapping.
+@derive(Copy, Eq, Show) struct Wants {
+    min: f32 = 0.0, max: f32 = 0.0
+    /// The answer depends on a height that comes from around the box, through an aspect ratio.
+    by_height: bool = false
+}
+
+/// Makes room for something that wants `w`, with margins of `m` px in total.
+fn Wants.cover(mut out: Wants, w: Wants, m: f32) {
+    out.min = max(out.min, w.min + m)
+    out.max = max(out.max, w.max + m)
+    if w.by_height { out.by_height = true }
+}
+
+/// A question and its answer. `used`: the run in which the box around it asked last. `made`: the run that found the answer,
+/// asking the boxes inside, or an earlier one that found something the answer is based on.
+@derive(Copy) struct Asked { space: Space = Space {}, answer: Answer = Answer {}, used: u64 = 0, made: u64 = 0, valid: bool = false }
+
+/// Everything kept about one node between runs.
+struct Cell {
+    /// What the style says about the kind of box, see `traits_of`. 0 until the node was looked at.
+    traits: u32 = 0
+    state: u32 = 0
+    /// Number of ancestors.
+    depth: u32 = 0
+    next_changed: u32 = 0
+    /// Its `layer_of` when it was last looked at.
+    layer: u32 = 0
+    /// Counts changes to the text and inline elements directly in this box; a `Flow` remembers which count it was built from.
+    version: u32 = 0
+    /// Its first run of inline content, an index into `Layout.flows`.
+    flow: u32 = 0
+
+    /// The last question asked with `.Place`. All geometry below this node belongs to it.
+    placed: Asked = Asked {}
+    /// Other questions.
+    asked: [Asked; 3] = [Asked {}, Asked {}, Asked {}]
+    next_asked: u32 = 0
+    /// The run in which the box around it last asked something whose answer was dropped, 0 for never.
+    lost: u64 = 0
+    /// `inner_wants` for the content height `wants_h`. The rest is as in `Asked`.
+    wants: Wants = Wants {}, wants_h: f32 = 0.0, wants_valid: bool = false, wants_used: u64 = 0, wants_made: u64 = 0
+    /// What `needs_since` found in the run `need_at`.
+    need: u64 = 0, need_at: u64 = 0
+
+    // Geometry, written by `.Place`. Position from the border box of the box that lays this one out (`layer_of`), or for
+    // absolute boxes of the one they are placed in. Inline elements: the rectangle around all their pieces.
+    x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0
+    /// The box that `x` and `y` count from.
+    holder: u32 = 0
+    /// Behind the ellipsis of its line, or below the last line of a clamped block: takes room, but isn't shown.
+    cut: bool = false
+    border: dom.Edges = dom.Edges {}, padding: dom.Edges = dom.Edges {}
+    bar_w: f32 = 0.0, bar_h: f32 = 0.0
+    scroll_w: f32 = 0.0, scroll_h: f32 = 0.0
+    /// Where an absolute box would have been. `side` 0, 0.5 or 1: this is the place of its left (top) edge, centre, or right (bottom) edge.
+    static_x: f32 = 0.0, static_y: f32 = 0.0, side_x: f32 = 0.0, side_y: f32 = 0.0
+    /// With IN_AREA: the grid area an absolute box is placed in. Inline elements: see `span_area`.
+    area: dom.Rect = dom.Rect {}
+    /// The run in which it was copied to the document last.
+    shown_at: u64 = 0
+}
+
+/// Bits of `Cell.state`.
+/// Listed in `Layout.changed`: the box must be laid out again.
+const STALE: u32 = 1
+/// The kind of box must be found out again, because the box around it is another kind now.
+const RENEW: u32 = 2
+const IN_AREA: u32 = 4

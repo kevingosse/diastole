@@ -1,0 +1,290 @@
+/// The conditions of @media, @container and @supports.
+namespace css
+
+@derive(Copy, Eq, Show) pub enum Measure {
+    Width, Height, Ratio, Resolution
+    /// The same on every computer the engine runs on.
+    Known(u32)
+}
+@derive(Copy, Eq, Show) pub enum Compare { Less, AtMost, Equal, AtLeast, More }
+
+/// One node of a condition. Numbers point to other nodes.
+@derive(Copy, Eq, Show) pub enum Query {
+    Always(bool), Not(u32), And(u32, u32), Or(u32, u32)
+    /// A feature or a value that means nothing here. Its opposite isn't true either.
+    Unknown
+    /// Lengths in px, resolutions in device pixels per px.
+    Size { what: Measure, how: Compare, value: f64 }
+    Portrait(bool), Dark(bool), ReducedMotion(bool), Hover(bool)
+}
+
+/// What the window and the user's settings are like.
+@derive(Copy, Eq, Show) pub struct Media { pub dark: bool = false, pub reduced_motion: bool = false, pub hover: bool = true }
+
+/// What a condition is held against: the window, or a container.
+@derive(Copy) pub struct Surroundings {
+    pub width: f64, pub height: f64, pub scale: f64 = 1.0, pub media: Media = Media {}
+    /// Conditions on a size the container doesn't have are unknown.
+    pub has_width: bool = true, pub has_height: bool = true
+}
+
+pub fn holds(queries: Vec<Query>, at: u32, f: Surroundings) -> bool { answer_of(queries, at, f) ?? false }
+
+/// Yes, no or unknown (mediaqueries-4, "evaluating media features").
+priv fn answer_of(queries: Vec<Query>, at: u32, f: Surroundings) -> Option<bool> {
+    match queries[at.to_u64()] {
+        .Always(b) => .Some(b)
+        .Unknown => .None
+        .Not(q) => .Some(!answer_of(queries, q, f)?)
+        .And(a, b) => match (answer_of(queries, a, f), answer_of(queries, b, f)) { (.Some(false), _) | (_, .Some(false)) => .Some(false), (.Some(true), .Some(true)) => .Some(true), _ => .None }
+        .Or(a, b) => match (answer_of(queries, a, f), answer_of(queries, b, f)) { (.Some(true), _) | (_, .Some(true)) => .Some(true), (.Some(false), .Some(false)) => .Some(false), _ => .None }
+        .Size { what, how, value } => {
+            let x = match what {
+                .Width => { if !f.has_width { return .None }; f.width }
+                .Height => { if !f.has_height { return .None }; f.height }
+                .Ratio => { if !f.has_width || !f.has_height { return .None }; f.width / std.f64.max(f.height, 0.001) }
+                .Resolution => f.scale
+                .Known(n) => n.to_f64()
+            }
+            .Some(match how { .Less => x < value, .AtMost => x <= value, .Equal => x == value, .AtLeast => x >= value, .More => x > value })
+        }
+        .Portrait(b) => if f.has_width && f.has_height { .Some((f.height >= f.width) == b) } else { .None }
+        .Dark(b) => .Some(f.media.dark == b)
+        .ReducedMotion(b) => .Some(f.media.reduced_motion == b)
+        .Hover(b) => .Some(f.media.hover == b)
+    }
+}
+
+/// Whether a condition asks for something unknown. For containers that makes all of it false.
+pub fn asks_unknown(queries: Vec<Query>, at: u32) -> bool {
+    match queries[at.to_u64()] {
+        .Unknown => true
+        .Not(q) => asks_unknown(queries, q)
+        .And(a, b) | .Or(a, b) => asks_unknown(queries, a) || asks_unknown(queries, b)
+        _ => false
+    }
+}
+
+priv fn put_query(mut out: Vec<Query>, q: Query) -> u32 {
+    out.push(q)
+    out.len().to_u32() - 1
+}
+
+/// The sizes a condition asks for: bits 1 width, 2 height.
+pub fn axes_of(queries: Vec<Query>, at: u32) -> u32 {
+    match queries[at.to_u64()] {
+        .Not(q) => axes_of(queries, q)
+        .And(a, b) | .Or(a, b) => axes_of(queries, a) | axes_of(queries, b)
+        .Size { what, .. } => match what { .Width => 1, .Height => 2, .Ratio => 3, _ => 0 }
+        .Portrait(_) => 3
+        _ => 0
+    }
+}
+
+/// The condition of @media, up to `p.end`. What can't be read is false.
+pub fn read_media(mut p: Parse, mut out: Vec<Query>) -> u32 {
+    if p.done() { return put_query(mut out, .Always(true)) }
+    let whole: Option<u32> = .None
+    while true {
+        let one = media_query(mut p, mut out)
+        if one.is_none() || !p.done() && !(p.peek().kind is .Comma) { one = .Some(put_query(mut out, .Always(false))) }
+        whole = if whole is .Some(w) { .Some(put_query(mut out, .Or(w, one ?? 0))) } else { one }
+        p.skip_argument()
+        if !p.eat(.Comma) { break }
+    }
+    whole ?? 0
+}
+
+/// `not screen and (min-width: 400px)`
+priv fn media_query(mut p: Parse, mut out: Vec<Query>) -> Option<u32> {
+    let negated = p.word() == "not" && p.ahead(1).kind is .Word
+    if negated || p.word() == "only" { p.at += 1 }
+    if negated && p.word() is "not" | "only" | "and" | "or" { return .None }
+    let q: u32 = 0
+    if p.peek().kind is .Word && p.word() != "not" {
+        q = put_query(mut out, .Always(p.word() is "all" | "screen"))
+        p.at += 1
+        if p.eat_word("and") {
+            let from = p.at
+            let right = condition(mut p, mut out, .Media)?
+            // Behind a type, `or` needs parentheses.
+            let open: u32 = 0
+            for i in from..p.at {
+                match p.tokens.list[i].kind { .Function | .OpenParen => { open += 1 }, .CloseParen => { open = open.saturating_sub(1) }, _ => { if open == 0 && p.tokens.word(p.tokens.list[i]) == "or" { return .None } } }
+            }
+            q = put_query(mut out, .And(q, right))
+        }
+    } else { q = condition(mut p, mut out, .Media)? }
+    .Some(if negated { put_query(mut out, .Not(q)) } else { q })
+}
+
+@derive(Copy, Eq) pub enum Purpose { Media, Container, Supports }
+
+/// `not (a) and (b)`, `(a) or (b)`
+pub fn condition(mut p: Parse, mut out: Vec<Query>, purpose: Purpose) -> Option<u32> {
+    if p.eat_word("not") { let q = in_parens(mut p, mut out, purpose)?; return .Some(put_query(mut out, .Not(q))) }
+    let q = in_parens(mut p, mut out, purpose)?
+    // Mixing the two needs parentheses.
+    let link = p.word().to_owned()
+    while link is "and" | "or" && p.eat_word(link) {
+        let r = in_parens(mut p, mut out, purpose)?
+        q = put_query(mut out, if link == "and" { .And(q, r) } else { .Or(q, r) })
+    }
+    if p.word() is "and" | "or" { .None } else { .Some(q) }
+}
+
+priv fn in_parens(mut p: Parse, mut out: Vec<Query>, purpose: Purpose) -> Option<u32> {
+    if p.depth >= DEEPEST { return .None }
+    if p.peek().kind is .Function {
+        // selector(...), style(...), font-tech(...): only the first can be answered with yes.
+        let name = p.function().to_owned()
+        p.at += 1
+        let yes = false
+        if purpose is .Supports && name == "selector" {
+            let scratch = Selectors {}
+            let from = p.at
+            p.skip_argument()
+            let end = p.end
+            let to = p.at
+            p.at = from
+            p.end = to
+            yes = scratch.read(mut p, .None, false, false).is_some() && p.done()
+            p.at = to
+            p.end = end
+        } else { p.skip_argument() }
+        // selector() takes one, not a list.
+        while p.eat(.Comma) { p.skip_argument(); yes = false }
+        if !p.close() { return .None }
+        return .Some(put_query(mut out, if purpose is .Supports { .Always(yes) } else { .Unknown }))
+    }
+    if !p.eat(.OpenParen) { return .None }
+    let from = p.at
+    let nested = p.peek().kind is .OpenParen | .Function && !(purpose is .Media | .Container && p.function() is "calc" | "min" | "max" | "clamp")
+    let q: Option<u32> = if nested || p.word() == "not" {
+        p.depth += 1
+        let inside = condition(mut p, mut out, purpose)
+        p.depth -= 1
+        inside
+    } else if purpose is .Supports { .Some(put_query(mut out, .Always(supported(mut p)))) } else { feature(mut p, mut out, purpose) }
+    if q.is_some() && p.close() { return q }
+    // What can't be read doesn't spoil the rest.
+    p.at = from
+    p.skip_argument()
+    while p.eat(.Comma) { p.skip_argument() }
+    if !p.close() { return .None }
+    .Some(put_query(mut out, if purpose is .Supports { .Always(false) } else { .Unknown }))
+}
+
+/// `property: value` in @supports.
+priv fn supported(mut p: Parse) -> bool {
+    let name = p.peek()
+    p.at += 1
+    let colon = p.eat(.Colon)
+    let from = p.at
+    p.skip_argument()
+    while p.eat(.Comma) { p.skip_argument() }
+    if !(name.kind is .Word) || !colon { return false }
+    let (at, end, depth) = (p.at, p.end, p.depth)
+    let scratch = Scratch {}
+    let found: Vec<Decl> = []
+    let answer = p.declare(name, from, value_end(p.tokens, from, at).0, false, mut scratch, mut found)
+    p.at = at
+    p.end = end
+    p.depth = depth
+    !(answer is .UnknownProperty | .BadValue)
+}
+
+priv fn comparison(mut p: Parse) -> Option<Compare> {
+    let t = p.peek()
+    if !(t.kind is .Delim) { return .None }
+    let or_equal = p.ahead(1).is_delim('=')
+    let how: Compare = match t.bits.to_u8() { '<' => if or_equal { .AtMost } else { .Less }, '>' => if or_equal { .AtLeast } else { .More }, '=' => .Equal, _ => return .None }
+    p.at += if or_equal && !(how is .Equal) { 2 } else { 1 }
+    .Some(how)
+}
+
+priv fn mirrored(c: Compare) -> Compare { match c { .Less => .More, .AtMost => .AtLeast, .Equal => .Equal, .AtLeast => .AtMost, .More => .Less } }
+
+/// The value something is compared with. Lengths are in px.
+priv fn measure(mut p: Parse, what: Measure) -> Option<f64> {
+    match what {
+        .Width | .Height => .Some(p.length()?.to_f64())
+        .Ratio => {
+            let x = p.number(0.0)?
+            .Some(if p.eat_slash() { x / std.f64.max(p.number(0.0)?, 0.000001) } else { x })
+        }
+        .Known(_) => p.number(0.0)
+        .Resolution => p.resolution()
+    }
+}
+
+/// The inside of the parentheses: `width >= 400px`, `min-width: 400px`, `400px < width < 900px`, `hover`.
+priv fn feature(mut p: Parse, mut out: Vec<Query>, purpose: Purpose) -> Option<u32> {
+    if !(p.peek().kind is .Word) {
+        // The name comes behind the first comparison.
+        let from = p.at
+        while !p.done() && comparison(mut p).is_none() { p.at += 1 }
+        let what = measured(p.word(), purpose)?
+        p.at = from
+        let low = measure(mut p, what)?
+        let how = comparison(mut p)?
+        p.at += 1
+        let left = put_query(mut out, .Size { what, how: mirrored(how), value: low })
+        if p.peek().kind is .CloseParen || p.done() { return .Some(left) }
+        let second = comparison(mut p)?
+        // Both have to point the same way.
+        let ordered = match (how, second) { (.Less | .AtMost, .Less | .AtMost) | (.More | .AtLeast, .More | .AtLeast) => true, _ => false }
+        if !ordered { return .None }
+        let right = put_query(mut out, .Size { what, how: second, value: measure(mut p, what)? })
+        return .Some(put_query(mut out, .And(left, right)))
+    }
+    let name = p.word().to_owned()
+    p.at += 1
+    if measured(name, purpose) is .Some(what) {
+        if comparison(mut p) is .Some(how) { return .Some(put_query(mut out, .Size { what, how, value: measure(mut p, what)? })) }
+        if p.eat(.Colon) { return .Some(put_query(mut out, .Size { what, how: .Equal, value: measure(mut p, what)? })) }
+        return .Some(put_query(mut out, .Size { what, how: .More, value: 0.0 }))
+    }
+    let given = p.eat(.Colon)
+    if purpose is .Media && name.starts_with("-webkit-") && name.ends_with("device-pixel-ratio") {
+        let how: Compare = match name { "-webkit-min-device-pixel-ratio" => .AtLeast, "-webkit-max-device-pixel-ratio" => .AtMost, "-webkit-device-pixel-ratio" => .Equal, _ => return .None }
+        return .Some(put_query(mut out, .Size { what: .Resolution, how, value: p.number(0.0)? }))
+    }
+    if given && name.len() > 4 && (name.starts_with("min-") || name.starts_with("max-")) {
+        let what = measured(name[4..], purpose)?
+        return .Some(put_query(mut out, .Size { what, how: if name.starts_with("min-") { .AtLeast } else { .AtMost }, value: measure(mut p, what)? }))
+    }
+    let value = p.word().to_owned()
+    if given && value == "" { return .None }
+    if given { p.at += 1 }
+    if name == "orientation" && value is "" | "portrait" | "landscape" { return .Some(put_query(mut out, if given { .Portrait(value == "portrait") } else { .Always(true) })) }
+    if !(purpose is .Media) { return .None }
+    .Some(put_query(mut out, match (name, value) {
+        ("prefers-color-scheme", "") => .Always(true), ("prefers-color-scheme", "dark") => .Dark(true), ("prefers-color-scheme", "light") => .Dark(false)
+        ("prefers-reduced-motion", "" | "reduce") => .ReducedMotion(true), ("prefers-reduced-motion", "no-preference") => .ReducedMotion(false)
+        ("hover" | "any-hover", "" | "hover") => .Hover(true), ("hover" | "any-hover", "none") => .Hover(false)
+        // Without a mouse there are fingers.
+        ("pointer" | "any-pointer", "") => .Always(true), ("pointer" | "any-pointer", "none") => .Always(false)
+        ("pointer" | "any-pointer", "fine") => .Hover(true), ("pointer" | "any-pointer", "coarse") => .Hover(false)
+        ("prefers-contrast" | "prefers-reduced-transparency", "no-preference") => .Always(true), ("prefers-contrast", "" | "more" | "less" | "custom") => .Always(false)
+        ("prefers-reduced-transparency", "" | "reduce") => .Always(false), ("forced-colors", "none") => .Always(true), ("forced-colors", "" | "active") => .Always(false)
+        ("scripting", "" | "enabled") => .Always(true), ("scripting", "none" | "initial-only") => .Always(false)
+        ("update", "" | "fast") => .Always(true), ("update", "none" | "slow") => .Always(false)
+        ("color-gamut", "" | "srgb") => .Always(true), ("color-gamut", "p3" | "rec2020") => .Always(false)
+        ("dynamic-range" | "video-dynamic-range", "" | "standard") => .Always(true), ("dynamic-range" | "video-dynamic-range", "high") => .Always(false)
+        ("display-mode", "" | "browser") => .Always(true), ("display-mode", "standalone" | "fullscreen" | "minimal-ui" | "picture-in-picture" | "window-controls-overlay") => .Always(false)
+        ("overflow-block" | "overflow-inline", "" | "scroll") => .Always(true), ("overflow-block" | "overflow-inline", "none" | "paged") => .Always(false)
+        ("device-posture", "" | "continuous") => .Always(true), ("device-posture", "folded") => .Always(false), ("-webkit-transform-3d", "") => .Always(true)
+        _ => return .None
+    }))
+}
+
+priv fn measured(name: str, purpose: Purpose) -> Option<Measure> {
+    match name { "width" => return .Some(.Width), "height" => return .Some(.Height), "aspect-ratio" => return .Some(.Ratio), _ => {} }
+    if purpose is .Container { return match name { "inline-size" => .Some(.Width), "block-size" => .Some(.Height), _ => .None } }
+    match name {
+        "device-width" => .Some(.Width), "device-height" => .Some(.Height), "device-aspect-ratio" => .Some(.Ratio), "resolution" => .Some(.Resolution)
+        "color" => .Some(.Known(8)), "color-index" | "monochrome" | "grid" => .Some(.Known(0)), "horizontal-viewport-segments" | "vertical-viewport-segments" => .Some(.Known(1))
+        _ => .None
+    }
+}

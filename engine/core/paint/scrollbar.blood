@@ -1,0 +1,233 @@
+/// Scrollbars: those that a style sheet describes, with the parts in `dom.Node.parts`, and those of the system, which look
+/// like Chromium's on Windows, on every system.
+namespace paint
+
+/// One bar in CSS px, from the top left corner of the border box. On whole device pixels, if the box is.
+@derive(Copy, Eq, Show) pub struct Bar {
+    pub whole: dom.Rect = dom.Rect {}
+    /// Where the thumb can go: between the arrows, or inside the margins of the track.
+    pub track: dom.Rect = dom.Rect {}
+    /// Empty when there's nothing to scroll, or no room for it.
+    pub thumb: dom.Rect = dom.Rect {}
+    /// How far the content scrolls when the thumb moves by one px.
+    pub ratio: f32 = 0.0
+}
+
+/// What there is at a point of a bar. `Back` and `Forth` are the arrows, `Before` and `After` the track beside the thumb.
+@derive(Copy, Eq, Show) pub enum BarSpot { None, Back, Before, Thumb, After, Forth }
+
+/// The bar under the pointer.
+@derive(Copy, Eq, Show) pub struct BarState { pub node: u32 = 0, pub vertical: bool = false, pub spot: BarSpot = .None }
+
+// The system's bars, in CSS px. `scrollbar-width: thin` makes everything narrower and shorter by the same factor.
+const BAR: f32 = 15.0
+const BAR_ARROW: f32 = 18.0
+const BAR_THUMB: f32 = 9.0
+const BAR_SHORTEST: f32 = 17.0
+
+@derive(Copy) struct BarColors {
+    thumb: dom.Color
+    /// Under the pointer, also while it's dragged.
+    hot: dom.Color, track: dom.Color
+}
+const BAR_LIGHT: BarColors = BarColors { thumb: gray(139.0), hot: gray(99.0), track: gray(252.0) }
+const BAR_DARK: BarColors = BarColors { thumb: gray(159.0), hot: gray(209.0), track: gray(44.0) }
+/// Without any rules, for documents that don't come with kit/web/base.css.
+const NO_RULES: dom.Color = dom.Color { r: 0.50196, g: 0.50196, b: 0.50196, a: 0.5 }
+
+fn gray(v: f32) -> dom.Color { dom.Color { r: v / 255.0, g: v / 255.0, b: v / 255.0, a: 1.0 } }
+
+/// None when that direction has no scrollbar.
+pub fn scrollbar(d: dom.Doc, n: u32, vertical: bool) -> Option<Bar> {
+    let b = box_of(d, n)
+    let size = if vertical { b.bar_w } else { b.bar_h }
+    if size <= 0.0 { return .None }
+    let k = d.scale
+    let room_w = ((b.w - b.border.left - b.border.right - b.bar_w) * k).round()
+    let room_h = ((b.h - b.border.top - b.border.bottom - b.bar_h) * k).round()
+    let room = if vertical { room_h } else { room_w }
+    if room <= 0.0 { return .None }
+    // In whole device pixels from here on, rounded like in Chromium.
+    let total = ((if vertical { b.scroll_h } else { b.scroll_w }) * k).round()
+    let hidden = total - room
+    // With `scrollbar-gutter: stable` there's room for a bar that isn't there.
+    if hidden <= 0.0 && !((if vertical { style_of(d, n).overflow_y } else { style_of(d, n).overflow_x }) is .Scroll) { return .None }
+    let ends = bar_ends(d, n, vertical, size * k)
+    let track = most(room - ends.before - ends.after, 0.0)
+    let length = if hidden > 0.0 { most((room / total * track).round(), ends.shortest) } else { 0.0 }
+    if length > track { length = 0.0 }
+    let free = track - length
+    let scrolled = (if vertical { node_of(d, n).scroll_y } else { node_of(d, n).scroll_x }) * k
+    let at = if hidden > 0.0 { std.f32.clamp(scrolled / hidden, 0.0, 1.0) * free } else { 0.0 }
+    at = if at > 0.0 && at < 1.0 { 1.0 } else { at.floor() }
+    let ratio = if length > 0.0 && free > 0.0 { hidden / free } else { 0.0 }
+
+    // The strip that the bar lies in.
+    let strip = if vertical { dom.Rect { x: b.w - b.border.right - size, y: b.border.top, w: size } } else { dom.Rect { x: b.border.left, y: b.h - b.border.bottom - size, h: size } }
+    .Some(Bar { whole: along(strip, vertical, 0.0, room / k), track: along(strip, vertical, ends.before / k, track / k), thumb: along(strip, vertical, (ends.before + at) / k, length / k), ratio })
+}
+fn along(strip: dom.Rect, vertical: bool, from: f32, length: f32) -> dom.Rect { if vertical { dom.Rect { y: strip.y + from, h: length, ..strip } } else { dom.Rect { x: strip.x + from, w: length, ..strip } } }
+
+/// In device pixels: what's at both ends of the track, and how long the thumb is at least.
+@derive(Copy) struct BarEnds { before: f32 = 0.0, after: f32 = 0.0, shortest: f32 = 0.0 }
+
+fn bar_ends(d: dom.Doc, n: u32, vertical: bool, size: f32) -> BarEnds {
+    let s = style_of(d, n)
+    if s.scrollbar_standard {
+        let arrow = (size * BAR_ARROW / BAR).round()
+        return BarEnds { before: arrow, after: arrow, shortest: (size * BAR_SHORTEST / BAR).floor() }
+    }
+    let ends = BarEnds { shortest: 24.0 * d.scale }
+    let track = d.part(n, "scrollbar-track")
+    if track != dom.NONE {
+        let t = style_of(d, track)
+        ends.before = (margin_px(t, if vertical { t.margin_top } else { t.margin_left }, 0.0) * d.scale).trunc()
+        ends.after = (margin_px(t, if vertical { t.margin_bottom } else { t.margin_right }, 0.0) * d.scale).trunc()
+    }
+    let thumb = d.part(n, "scrollbar-thumb")
+    if thumb != dom.NONE {
+        let t = style_of(d, thumb)
+        ends.shortest = (part_length(t, if vertical { t.height } else { t.width }, if vertical { t.min_height } else { t.min_width }, if vertical { t.max_height } else { t.max_width }) * d.scale).trunc()
+    }
+    ends
+}
+
+/// The size of a thumb is its smallest length. `auto` is as long as a bar is wide.
+fn part_length(s: dom.Style, size: dom.Size, least_size: dom.Size, most_size: dom.Size) -> f32 {
+    let v = if size is .Fixed(l) { s.resolve(l, 0.0) } else { BAR }
+    if most_size is .Fixed(l) { v = least(v, s.resolve(l, 0.0)) }
+    if least_size is .Fixed(l) { v = most(v, s.resolve(l, 0.0)) }
+    most(v, 0.0)
+}
+
+/// What a point of the border box, in CSS px, belongs to.
+pub fn Bar.spot(b: Bar, vertical: bool, x: f32, y: f32) -> BarSpot {
+    if !inside_rect(b.whole, x, y) { return .None }
+    let at = if vertical { y } else { x }
+    let (from, to) = if vertical { (b.track.y, b.track.y + b.track.h) } else { (b.track.x, b.track.x + b.track.w) }
+    if at < from { return .Back }
+    if at >= to { return .Forth }
+    let (start, end) = if vertical { (b.thumb.y, b.thumb.y + b.thumb.h) } else { (b.thumb.x, b.thumb.x + b.thumb.w) }
+    if at < start { .Before } else if at < end { .Thumb } else { .After }
+}
+
+fn draw_scrollbars(d: dom.Doc, n: u32, x: f32, y: f32, hot: BarState, mut out: Drawing) needs { Atlas } {
+    out.on_screen = false
+    let s = style_of(d, n)
+    if !s.text.visible { return }
+    let k = d.scale
+    let across = scrollbar(d, n, false)
+    let down = scrollbar(d, n, true)
+    for vertical in [true, false] {
+        let .Some(bar) = if vertical { down } else { across } else { continue }
+        if s.scrollbar_standard {
+            draw_system_bar(s, bar, vertical, if hot.node == n && hot.vertical == vertical { hot.spot } else { .None }, x, y, k, mut out)
+            continue
+        }
+        let any = false
+        for (tag, at) in [("scrollbar", bar.whole), ("scrollbar-track", bar.track), ("scrollbar-thumb", bar.thumb)] {
+            let part = d.part(n, tag)
+            if part == dom.NONE { continue }
+            any = true
+            if at.w > 0.0 && at.h > 0.0 { draw_part(d, part, at, x, y, 0, mut out) }
+        }
+        if any || bar.thumb.w <= 0.0 || bar.thumb.h <= 0.0 { continue }
+        let t = bar.thumb
+        let b = Bounds { x0: snap(x + (t.x + 2.0) * k), y0: snap(y + (t.y + 2.0) * k), x1: snap(x + (t.x + t.w - 2.0) * k), y1: snap(y + (t.y + t.h - 2.0) * k) }
+        let round = least(b.x1 - b.x0, b.y1 - b.y0) * 0.5
+        out.add(filled(b, Radii { x: all(round), y: all(round) }, NO_RULES), b)
+    }
+    if s.scrollbar_standard && across is .Some(a) && down is .Some(b) {
+        let corner = rect_px(dom.Rect { x: b.whole.x, y: a.whole.y, w: b.whole.w, h: a.whole.h }, x, y, k)
+        out.add(filled(corner, Radii {}, bar_colors(s).track), corner)
+    }
+}
+
+/// A part of a scrollbar or slider, given in CSS px from (x, y). `xform` is a number in `out.xforms`.
+fn draw_part(d: dom.Doc, part: u32, at: dom.Rect, x: f32, y: f32, xform: u32, mut out: Drawing) needs { Atlas } {
+    let s = style_of(d, part)
+    if s.display is .None || !s.text.visible { return }
+    let k = d.scale
+    let padding = dom.Edges { top: s.resolve(s.padding_top, 0.0), right: s.resolve(s.padding_right, 0.0), bottom: s.resolve(s.padding_bottom, 0.0), left: s.resolve(s.padding_left, 0.0) }
+    decorate(s, Area { x: x + at.x * k, y: y + at.y * k, w: at.w * k, h: at.h * k, border: s.border_widths(), padding }, k, xform, mut out)
+}
+
+fn rect_px(r: dom.Rect, x: f32, y: f32, k: f32) -> Bounds { Bounds { x0: snap(x + r.x * k), y0: snap(y + r.y * k), x1: snap(x + (r.x + r.w) * k), y1: snap(y + (r.y + r.h) * k) } }
+
+// ---------------------------------------------------------------- the system's
+
+fn bar_colors(s: dom.Style) -> BarColors {
+    let .Some(own) = s.text.bar_colors else { return if s.text.dark { BAR_DARK } else { BAR_LIGHT } }
+    BarColors { thumb: own.0, hot: standing_out(own.0, own.1), track: own.1 }
+}
+
+fn draw_system_bar(s: dom.Style, bar: Bar, vertical: bool, spot: BarSpot, x: f32, y: f32, k: f32, mut out: Drawing) needs { Atlas } {
+    let c = bar_colors(s)
+    let b = rect_px(bar.whole, x, y, k)
+    if c.track.a > 0.0 { out.add(filled(b, Radii {}, c.track), b) }
+    let wide = if vertical { b.x1 - b.x0 } else { b.y1 - b.y0 }
+    draw_arrow(b, vertical, false, wide, if spot is .Back { c.hot } else { c.thumb }, mut out)
+    draw_arrow(b, vertical, true, wide, if spot is .Forth { c.hot } else { c.thumb }, mut out)
+    if bar.thumb.w <= 0.0 || bar.thumb.h <= 0.0 { return }
+    let t = rect_px(bar.thumb, x, y, k)
+    let inset = ((wide - (wide * BAR_THUMB / BAR).round()) * 0.5).floor()
+    if vertical { t.x0 += inset; t.x1 -= inset } else { t.y0 += inset; t.y1 -= inset }
+    let round = least(t.x1 - t.x0, t.y1 - t.y0) * 0.5
+    out.add(filled(t, Radii { x: all(round), y: all(round) }, if spot is .Thumb { c.hot } else { c.thumb }), t)
+}
+
+/// A small triangle with round corners at one end of a bar.
+fn draw_arrow(b: Bounds, vertical: bool, forth: bool, wide: f32, color: dom.Color, mut out: Drawing) needs { Atlas } {
+    let size = (wide * 8.0 / BAR).round()
+    let middle = if vertical { (b.x0 + b.x1) * 0.5 } else { (b.y0 + b.y1) * 0.5 }
+    // From the end of the bar: where the sides would meet, and the long side.
+    let tip = size * 0.4445
+    let base = size * 1.418
+    let half = size * 0.682
+    let end = if vertical { if forth { b.y1 } else { b.y0 } } else if forth { b.x1 } else { b.x0 }
+    let way: f32 = if forth { -1.0 } else { 1.0 }
+    // Drawn with x across the bar, and y from its end.
+    let p = vector.Path.new()
+    p.move_to(0.0, base)
+    p.arc_to(-half, base, 0.0, tip, size * 0.16)
+    p.arc_to(0.0, tip, half, base, size * 0.19)
+    p.arc_to(half, base, 0.0, base, size * 0.16)
+    p.close()
+    let m = if vertical { dom.Affine { a: 1.0, d: way, e: middle, f: end } } else { dom.Affine { a: 0.0, b: 1.0, c: way, d: 0.0, e: end, f: middle } }
+    let mask = vector.Mask.new()
+    vector.fill(p, m, .NonZero, pixels(b), mut mask)
+    add_mask(mut mask, color, 0, true, mut out)
+}
+
+// ---------------------------------------------------------------- colours that stand out
+
+/// The colour of a thumb under the pointer, as Chromium derives it from `scrollbar-color`: different enough from the thumb at
+/// rest, and then from the track.
+fn standing_out(thumb: dom.Color, track: dom.Color) -> dom.Color {
+    let c = dom.Color { a: 1.0, ..thumb }
+    contrasting(contrasting(c, c, 1.8), dom.Color { a: 1.0, ..track }, 3.0)
+}
+
+/// `c`, mixed with as much white or black as it takes to get this contrast with `ground`.
+fn contrasting(c: dom.Color, ground: dom.Color, ratio: f32) -> dom.Color {
+    let below = brightness(ground)
+    if contrast(brightness(c), below) >= ratio { return c }
+    // What is further away from the ground: 0.179 has the same contrast with both.
+    let goal: f32 = if below < 0.179 { 1.0 } else { 0.0 }
+    let low: u32 = 0
+    let high: u32 = 255
+    while low < high {
+        let middle = (low + high) / 2
+        if contrast(brightness(toward(c, goal, middle)), below) >= ratio { high = middle } else { low = middle + 1 }
+    }
+    toward(c, goal, low)
+}
+fn toward(c: dom.Color, goal: f32, steps: u32) -> dom.Color {
+    let t = steps.to_f32() / 255.0
+    dom.Color { r: c.r + (goal - c.r) * t, g: c.g + (goal - c.g) * t, b: c.b + (goal - c.b) * t, a: 1.0 }
+}
+
+fn contrast(a: f32, b: f32) -> f32 { (most(a, b) + 0.05) / (least(a, b) + 0.05) }
+/// Relative luminance, as in WCAG.
+fn brightness(c: dom.Color) -> f32 { 0.2126 * light_of(c.r) + 0.7152 * light_of(c.g) + 0.0722 * light_of(c.b) }
+fn light_of(v: f32) -> f32 { if v <= 0.04045 { v / 12.92 } else { std.f32.pow((v + 0.055) / 1.055, 2.4) } }

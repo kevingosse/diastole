@@ -1,0 +1,299 @@
+namespace layout
+
+// CSS Grid, section 12: how wide or high the tracks become.
+
+@derive(Copy, Eq) enum Low { Fixed, MinContent, MaxContent, Auto }
+@derive(Copy, Eq) enum High { Fixed, MinContent, MaxContent, Auto, Fit, Flex }
+
+@derive(Copy) struct GridTrack {
+    track: dom.Track = dom.Track {}
+    low: Low = .Auto, high: High = .Auto
+    /// Flex factor, or the argument of fit-content().
+    factor: f32 = 0.0
+    size: f32 = 0.0, limit: f32 = 0.0
+    /// Found for `limit` so far, UNKNOWN without items; also what the current step adds to a size.
+    more: f32 = 0.0
+    /// The limit was endless until now, so the next step may still raise it.
+    open: bool = false
+    /// Distance to the track before it, and where it begins in the content box.
+    gap: f32 = 0.0, at: f32 = 0.0
+    /// An auto-fit track that nothing was placed in.
+    gone: bool = false
+}
+const ENDLESS: f32 = 1000000000.0
+
+/// Why tracks are sized: to lay out the container, or to find out how narrow or wide it wants to be.
+@derive(Copy, Eq) enum Goal { Layout, Narrowest, Widest }
+
+/// The inner size of the container on this axis. If `size` is UNKNOWN, automatic tracks are stretched to `least` at least.
+@derive(Copy) struct Room { size: f32 = UNKNOWN, least: f32 = 0.0, goal: Goal = .Layout, stretch: bool = false }
+
+/// Prepares the tracks `t0` to `t1` and returns whether any of them needs to know its items.
+fn start_tracks(mut l: Layout, s: dom.Style, t0: u64, t1: u64, room: Room, gap: f32) -> bool {
+    let asks = false
+    let before = false
+    for k in t0..t1 {
+        let t = l.tracks[k]
+        t.gap = if before && !t.gone { gap } else { 0.0 }
+        t.more = UNKNOWN
+        t.open = false
+        if t.gone { t.low = .Fixed; t.high = .Fixed; t.size = 0.0; t.limit = 0.0; l.tracks[k] = t; continue }
+        before = true
+        t.size = 0.0
+        t.low = match t.track.min {
+            .Fixed(v) => { let x = px_known(s, v, room.size); if known(x) { t.size = max(x, 0.0); .Fixed } else { .Auto } }
+            .MinContent => .MinContent
+            .MaxContent => .MaxContent
+            _ => .Auto
+        }
+        t.limit = ENDLESS
+        t.high = match t.track.max {
+            .Fixed(v) => { let x = px_known(s, v, room.size); if known(x) { t.limit = max(x, t.size); .Fixed } else { .Auto } }
+            .MinContent => .MinContent
+            .MaxContent => .MaxContent
+            .Auto => .Auto
+            .Fr(n) => { t.factor = if n > 0.0 { min(n, 1000000.0) } else { 0.0 }; .Flex }
+            .FitContent(v) => { let x = px_known(s, v, room.size); if known(x) { t.factor = max(x, 0.0); .Fit } else { .Auto } }
+        }
+        if !(t.low is .Fixed) || !(t.high is .Fixed) && !(t.high is .Flex && known(room.size)) { asks = true }
+        l.tracks[k] = t
+    }
+    asks
+}
+
+/// Sizes the tracks `t0` to `t1`. The items from `i0` to `i1` know what they ask for (`low`, `min`, `max`).
+fn size_tracks(mut l: Layout, t0: u64, t1: u64, i0: u64, i1: u64, column: bool, room: Room) {
+    // Section 12.5: items in a single track first, then those that span more, the ones with flexible tracks last.
+    let widest: u32 = 1
+    let flexible = false
+    for i in i0..i1 {
+        let item = l.grid_items[i]
+        let r = if column { item.columns } else { item.rows }
+        if r.span > 1 {
+            if crosses_flex(l, t0, r) { flexible = true } else { widest = std.num.max(widest, r.span) }
+            continue
+        }
+        let k = t0 + r.start.to_u64()
+        let t = l.tracks[k]
+        if t.high is .Flex { flexible = true; continue }
+        t.size = max(t.size, match t.low { .Fixed => 0.0, .MinContent => item.min, .MaxContent => item.max, .Auto => item.low })
+        t.more = max(t.more, match t.high { .MinContent => item.min, .MaxContent | .Auto | .Fit => item.max, .Fixed | .Flex => 0.0 })
+        l.tracks[k] = t
+    }
+    for k in t0..t1 {
+        let t = l.tracks[k]
+        match t.high {
+            .MinContent | .MaxContent | .Auto => { t.limit = if known(t.more) { t.more } else { ENDLESS } }
+            .Fit => { t.limit = if known(t.more) { min(t.more, max(t.factor, t.size)) } else { ENDLESS } }
+            .Fixed | .Flex => {}
+        }
+        t.limit = max(t.limit, t.size)
+        l.tracks[k] = t
+    }
+    let span: u32 = 1
+    while span < widest {
+        let next = widest
+        for i in i0..i1 {
+            let r = if column { l.grid_items[i].columns } else { l.grid_items[i].rows }
+            if r.span > span && r.span < next && !crosses_flex(l, t0, r) { next = r.span }
+        }
+        span = next
+        spread_items(mut l, t0, t1, i0, i1, column, span, false)
+    }
+    if flexible { spread_items(mut l, t0, t1, i0, i1, column, 0, true) }
+    for k in t0..t1 { if l.tracks[k].limit >= ENDLESS { l.tracks[k].limit = l.tracks[k].size } }
+
+    maximize(mut l, t0, t1, room)
+    expand_flexible(mut l, t0, t1, i0, i1, column, room)
+
+    // Section 12.8: automatic tracks take what's left.
+    if room.stretch {
+        let free = (if known(room.size) { room.size } else { room.least }) - tracks_sum(l, t0, t1)
+        let count: f32 = 0.0
+        for k in t0..t1 { if l.tracks[k].high is .Auto { count += 1.0 } }
+        if free > 0.0 && count > 0.0 { for k in t0..t1 { if l.tracks[k].high is .Auto { l.tracks[k].size += free / count } } }
+    }
+}
+
+fn tracks_sum(l: Layout, t0: u64, t1: u64) -> f32 {
+    let sum: f32 = 0.0
+    for k in t0..t1 { sum += l.tracks[k].size + l.tracks[k].gap }
+    sum
+}
+
+fn crosses_flex(l: Layout, t0: u64, r: Reach) -> bool {
+    for k in t0 + r.start.to_u64()..t0 + r.end().to_u64() { if l.tracks[k].high is .Flex { return true } }
+    false
+}
+
+/// Which part of section 12.5 is being done: the size or the limit of tracks, for which contribution of the items.
+@derive(Copy, Eq) enum Step { Minimums, ContentMinimums, MaxMinimums, Maximums, MaxMaximums }
+
+/// Like Chromium, this makes no difference between laying out and looking for the smallest or largest size.
+fn takes_part(t: GridTrack, step: Step, flexible: bool) -> bool {
+    if flexible && !(t.high is .Flex) { return false }
+    match step {
+        .Minimums => !(t.low is .Fixed)
+        .ContentMinimums => t.low is .MinContent | .MaxContent
+        .MaxMinimums => t.low is .MaxContent
+        .Maximums => t.high is .MinContent | .MaxContent | .Auto | .Fit
+        .MaxMaximums => t.high is .MaxContent | .Auto | .Fit
+    }
+}
+
+/// Makes room for the items that span `span` tracks, or for all that touch flexible tracks.
+fn spread_items(mut l: Layout, t0: u64, t1: u64, i0: u64, i1: u64, column: bool, span: u32, flexible: bool) {
+    for step in [Step.Minimums, Step.ContentMinimums, Step.MaxMinimums, Step.Maximums, Step.MaxMaximums] {
+        let limits = step is .Maximums | .MaxMaximums
+        if limits && flexible { continue }
+        for k in t0..t1 { l.tracks[k].more = 0.0 }
+        for i in i0..i1 {
+            let item = l.grid_items[i]
+            let r = if column { item.columns } else { item.rows }
+            if flexible { if !crosses_flex(l, t0, r) { continue } } else if r.span != span || crosses_flex(l, t0, r) { continue }
+            let want = match step { .Minimums => item.low, .ContentMinimums | .Maximums => item.min, .MaxMinimums | .MaxMaximums => item.max }
+            spread_item(mut l, t0 + r.start.to_u64(), t0 + r.end().to_u64(), want, step, flexible)
+        }
+        for k in t0..t1 {
+            let t = l.tracks[k]
+            if limits {
+                if t.more > 0.0 || t.limit >= ENDLESS && takes_part(t, step, flexible) && t.open {
+                    t.limit = (if t.limit >= ENDLESS { t.size } else { t.limit }) + t.more
+                }
+                if step is .MaxMaximums { t.open = false }
+            } else {
+                t.size += t.more
+                if t.limit < t.size { t.limit = t.size }
+            }
+            l.tracks[k] = t
+        }
+    }
+}
+
+/// Section 12.5.1: shares out what an item needs beyond the tracks it spans. `more` collects the largest share per track.
+fn spread_item(mut l: Layout, a: u64, b: u64, want: f32, step: Step, flexible: bool) {
+    let limits = step is .Maximums | .MaxMaximums
+    let free = want
+    let count: u64 = 0
+    for k in a..b {
+        let t = l.tracks[k]
+        free -= (if limits && t.limit < ENDLESS { t.limit } else { t.size }) + if k > a { t.gap } else { 0.0 }
+        if takes_part(t, step, flexible) { count += 1 }
+    }
+    if count == 0 { return }
+    if limits { for k in a..b { if l.tracks[k].limit >= ENDLESS && takes_part(l.tracks[k], step, flexible) { l.tracks[k].open = true } } }
+    if free <= 0.0 { return }
+    l.shares.clear()
+    for _ in a..b { l.shares.push(0.0) }
+
+    if flexible {
+        // Flexible tracks share by their factors.
+        let factors: f32 = 0.0
+        for k in a..b { if takes_part(l.tracks[k], step, flexible) { factors += l.tracks[k].factor } }
+        for k in a..b { if takes_part(l.tracks[k], step, flexible) { l.shares[k - a] = if factors > 0.0 { free * (l.tracks[k].factor / factors) } else { free / count.to_f32() } } }
+        free = 0.0
+    }
+    // Equal shares, up to the limit of each track.
+    let rounds = b - a + 1
+    while free > 0.0001 && rounds > 0 {
+        rounds -= 1
+        let open: f32 = 0.0
+        for k in a..b { if takes_part(l.tracks[k], step, flexible) && l.shares[k - a] < headroom(l.tracks[k], limits) { open += 1.0 } }
+        if open == 0.0 { break }
+        let each = free / open
+        for k in a..b {
+            if !takes_part(l.tracks[k], step, flexible) { continue }
+            let left = headroom(l.tracks[k], limits) - l.shares[k - a]
+            if left > 0.0 { let add = min(each, left); l.shares[k - a] += add; free -= add }
+        }
+    }
+    if free > 0.0001 {
+        // Beyond the limits: first the tracks whose maximum depends on the content too. fit-content() keeps its limit.
+        let any: f32 = 0.0
+        for k in a..b { if takes_part(l.tracks[k], step, flexible) && grows_beyond(l.tracks[k], step) { any += 1.0 } }
+        if any > 0.0 || !limits { for k in a..b {
+            if takes_part(l.tracks[k], step, flexible) && (any == 0.0 || grows_beyond(l.tracks[k], step)) { l.shares[k - a] += free / if any == 0.0 { count.to_f32() } else { any } }
+        } }
+    }
+    for k in a..b { l.tracks[k].more = max(l.tracks[k].more, l.shares[k - a]) }
+}
+
+/// How far a track may grow in this step.
+fn headroom(t: GridTrack, limits: bool) -> f32 {
+    if !limits { return if t.limit >= ENDLESS { ENDLESS } else { t.limit - t.size } }
+    if t.high is .Fit { return max(t.factor - if t.limit >= ENDLESS { t.size } else { t.limit }, 0.0) }
+    if t.limit >= ENDLESS || t.open { ENDLESS } else { 0.0 }
+}
+
+fn grows_beyond(t: GridTrack, step: Step) -> bool {
+    match step {
+        .Minimums | .ContentMinimums => !(t.high is .Fixed)
+        .MaxMinimums => t.high is .MaxContent | .Auto | .Fit
+        .Maximums | .MaxMaximums => !(t.high is .Fit)
+    }
+}
+
+/// Section 12.6: tracks grow up to their limits as long as there is room.
+fn maximize(mut l: Layout, t0: u64, t1: u64, room: Room) {
+    if !known(room.size) {
+        if !(room.goal is .Narrowest) { for k in t0..t1 { l.tracks[k].size = max(l.tracks[k].size, l.tracks[k].limit) } }
+        return
+    }
+    let free = room.size - tracks_sum(l, t0, t1)
+    let rounds = t1 - t0 + 1
+    while free > 0.001 && rounds > 0 {
+        rounds -= 1
+        let open: f32 = 0.0
+        for k in t0..t1 { if l.tracks[k].size < l.tracks[k].limit { open += 1.0 } }
+        if open == 0.0 { return }
+        let each = free / open
+        for k in t0..t1 {
+            let left = l.tracks[k].limit - l.tracks[k].size
+            if left > 0.0 { let add = min(each, left); l.tracks[k].size += add; free -= add }
+        }
+    }
+}
+
+/// Section 12.7: the size of one fr, and from it the flexible tracks.
+fn expand_flexible(mut l: Layout, t0: u64, t1: u64, i0: u64, i1: u64, column: bool, room: Room) {
+    let any = false
+    for k in t0..t1 { if l.tracks[k].high is .Flex { any = true } }
+    if !any { return }
+    let fr: f32 = 0.0
+    if known(room.size) { fr = find_fr(l, t0, t1, room.size) }
+    else if !(room.goal is .Narrowest) {
+        for k in t0..t1 { if l.tracks[k].high is .Flex { fr = max(fr, l.tracks[k].size / max(l.tracks[k].factor, 1.0)) } }
+        for i in i0..i1 {
+            let r = if column { l.grid_items[i].columns } else { l.grid_items[i].rows }
+            if crosses_flex(l, t0, r) { fr = max(fr, find_fr(l, t0 + r.start.to_u64(), t0 + r.end().to_u64(), l.grid_items[i].max)) }
+        }
+    }
+    // Like Chromium: whole steps of 1/64 px, what is cut off goes to the next track.
+    let carry: f32 = 0.0
+    for k in t0..t1 {
+        if !(l.tracks[k].high is .Flex) { continue }
+        let exact = fr * l.tracks[k].factor + carry
+        let size = snap(exact + 0.0005)
+        if size >= l.tracks[k].size { l.tracks[k].size = size; carry = max(exact - size, 0.0) }
+    }
+}
+
+fn find_fr(l: Layout, a: u64, b: u64, size: f32) -> f32 {
+    // A track that is larger than its share already doesn't flex, and the others get less. Shares only become smaller, so
+    // every round settles one more track.
+    let last = ENDLESS
+    loop {
+        let left = size
+        let factors: f32 = 0.0
+        for k in a..b {
+            let t = l.tracks[k]
+            if k > a { left -= t.gap }
+            if t.high is .Flex && t.size <= last * t.factor { factors += t.factor } else { left -= t.size }
+        }
+        let fr = max(left, 0.0) / max(factors, 1.0)
+        let fits = true
+        for k in a..b { let t = l.tracks[k]; if t.high is .Flex && t.size <= last * t.factor && t.size > fr * t.factor { fits = false } }
+        if fits || fr >= last { return fr }
+        last = fr
+    }
+}

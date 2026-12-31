@@ -1,0 +1,131 @@
+/// A mask that was cut and put together again is the same as before.
+namespace vector
+
+/// Puts the parts back. Every pixel may come from one part only.
+priv fn put_together(m: Mask, parts: [Part], w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(w * h, 0)
+    let from: Vec<u8> = Vec.filled(w * h, 0)
+    for p in parts {
+        assert p.w > 0 && p.h > 0 && (p.x + p.w).to_u64() <= w && (p.y + p.h).to_u64() <= h
+        assert p.solid || (p.u + p.w <= m.w && p.v + p.h <= m.h)
+        for y in 0..p.h.to_u64() {
+            for x in 0..p.w.to_u64() {
+                let at = (p.y.to_u64() + y) * w + p.x.to_u64() + x
+                out[at] = if p.solid { 255 } else { m.coverage[(p.v.to_u64() + y) * m.w.to_u64() + p.u.to_u64() + x] }
+                from[at] += 1
+            }
+        }
+    }
+    for n in from { assert n <= 1 }
+    out
+}
+
+/// A landscape of this size, in pixels.
+priv fn hill(w: f32, h: f32) -> Path {
+    let p = Path.new()
+    p.move_to(0.0, h)
+    for i in 0..=40u32 {
+        let x = i.to_f32() / 40.0
+        let (sin, _) = (x * 8.0 + 2.2).sin_cos()
+        p.line_to(x * w, h * (0.45 + 0.4 * sin))
+    }
+    p.line_to(w, h)
+    p.close()
+    p
+}
+
+test "a mask that was cut is the same as before" {
+    let parts: Vec<Part> = []
+    let mask = Mask.new()
+    let paths: Vec<Path> = []
+    paths.push(hill(1000.0, 400.0))
+    // A frame, a disc, a box between pixels and one on them, and a thin line from top to bottom.
+    for i in 0..5u32 {
+        let p = Path.new()
+        match i {
+            0 => { p.rect(10.5, 10.5, 700.0, 500.0); p.rect(30.0, 30.0, 660.0, 460.0) }
+            1 => { p.arc(400.0, 350.0, 333.3, 0.0, std.f32.TAU, false); p.close() }
+            2 => p.rect(3.3, 4.4, 500.0, 300.0)
+            3 => p.rect(3.0, 4.0, 500.0, 300.0)
+            _ => p.rect(100.2, 0.0, 20.0, 1500.0)
+        }
+        paths.push(move p)
+    }
+    let saves: [u64; 6] = [3, 2, 2, 1, 100000, 1]
+    for i in 0..paths.len() {
+        fill(paths[i], dom.Affine {}, .EvenOdd, Clip { x1: 2000, y1: 2000 }, mut mask)
+        let (w, h, before) = (mask.w, mask.h, mask.coverage.clone())
+        mask.cut(mut parts)
+        assert parts.len() != 0 && (mask.h <= 64 || mask.w >= 1024)
+        assert mask.coverage.len() == mask.w.to_u64() * mask.h.to_u64()
+        assert mask.coverage.len() * saves[i] <= before.len() + 4096
+        assert put_together(mask, parts, w.to_u64(), h.to_u64()) == before
+    }
+}
+
+test "masks without anything to gain stay whole" {
+    let parts: Vec<Part> = [Part {}]
+    let mask = Mask.new()
+    let small = Path.new()
+    small.arc(50.0, 50.0, 49.9, 0.0, std.f32.TAU, false)
+    fill(small, dom.Affine {}, .NonZero, Clip { x1: 200, y1: 200 }, mut mask)
+    let before = mask.coverage.clone()
+    mask.cut(mut parts)
+    assert parts.len() == 0 && mask.w == 100 && mask.h == 100 && mask.coverage == before
+    // Stripes everywhere.
+    let full = Path.new()
+    for i in 0..100u32 { full.rect(i.to_f32() * 5.0, 0.0, 2.5, 250.0) }
+    fill(full, dom.Affine {}, .NonZero, Clip { x1: 1000, y1: 1000 }, mut mask)
+    mask.cut(mut parts)
+    assert parts.len() == 0 && mask.w == 498 && mask.h == 250
+}
+
+test "high masks get low" {
+    let parts: Vec<Part> = []
+    let mask = Mask.new()
+    let line = Path.new()
+    line.move_to(5.0, 0.0)
+    line.line_to(6.0, 1200.0)
+    stroke(line, Stroke { width: 2.0 }, dom.Affine {}, Clip { x1: 2000, y1: 2000 }, mut mask)
+    let (w, h, before) = (mask.w, mask.h, mask.coverage.clone())
+    mask.cut(mut parts)
+    assert w <= 5 && h >= 1200 && mask.h == 64 && mask.w <= 19 * w
+    assert put_together(mask, parts, w.to_u64(), h.to_u64()) == before
+}
+
+test "the pieces of a stroke reach the same pixels after it was cut" {
+    let parts: Vec<Part> = []
+    let ring = Path.new()
+    ring.arc(300.0, 250.0, 230.0, 2.3, 7.0, false)
+    let zigzag = Path.new()
+    zigzag.move_to(5.0, 5.0)
+    for i in 1..=6u32 { zigzag.line_to(i.to_f32() * 90.0, if i % 2 == 0 { 20.0 } else { 460.0 }) }
+    let round = Path.new()
+    round.append(hill(600.0, 400.0), dom.Affine {})
+    let pens = [Stroke { width: 40.0, cap: .Round }, Stroke { width: 6.0, join: .Miter, miter_limit: 10.0 }, Stroke { width: 3.0, dashes: [30.0, 12.0] }]
+    let paths = [move ring, move zigzag, move round]
+    for i in 0..3u64 {
+        let mask = Mask.new()
+        assert stroke_in_pieces(paths[i], pens[i], dom.Affine {}, Clip { x1: 700, y1: 600 }, mut mask) || i == 1
+        if mask.pieces.len() == 0 { continue }
+        let (w, h) = (mask.w.to_u64(), mask.h.to_u64())
+        let whole = draw_pieces(mask, Clip { x0: mask.x, y0: mask.y, x1: mask.x + w.to_i32(), y1: mask.y + h.to_i32() })
+        let count = mask.pieces.len()
+        mask.cut(mut parts)
+        assert parts.len() != 0 && mask.pieces.len() >= count
+        let cut: Vec<f32> = Vec.filled(w * h, 0.0)
+        for p in mask.pieces {
+            // The part it belongs to.
+            let part = Part {}
+            for q in parts { if q.u | q.v << 16 == p.at { part = q } }
+            assert p.size == (part.w | part.h << 16) && part.w != 0
+            for y in 0..part.h {
+                for x in 0..part.w {
+                    let at = (part.y + y).to_u64() * w + (part.x + x).to_u64()
+                    cut[at] = most(cut[at], piece_at(p, x.to_f32() + 0.5, y.to_f32() + 0.5) * 255.0)
+                }
+            }
+        }
+        for k in 0..w * h { assert (cut[k] - whole[k]).abs() < 0.1 }
+    }
+}

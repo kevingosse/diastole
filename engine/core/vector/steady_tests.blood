@@ -1,0 +1,61 @@
+/// What happens on every frame must not allocate. The first round may, all later ones must not.
+namespace vector
+
+priv struct Drawing {
+    priv shapes: Vec<Path> = []
+    priv pens: Vec<Stroke> = []
+    priv data: Vec<str> = []
+}
+
+priv fn everyday_shapes() -> Drawing {
+    let d = Drawing {
+        data: [
+            "M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01z", "M4 16A12 12 0 0 1 16 4M9 16A7 7 0 0 1 16 9"
+            "M50 50C67 34 67 16 50 3C33 16 33 34 50 50Z", "M0 0H33.4A33.4 33.4 0 0 1 0 33.4Z", "M-20 10C40 -30 -40 -30 20 10", "M3 3L13 13M13 3L3 13"
+        ]
+        pens: [Stroke { width: 2.0 }, Stroke { width: 7.0, cap: .Round, join: .Round }, Stroke { width: 1.0, dashes: [5.0, 3.0], cap: .Square }, Stroke { width: 4.0, dashes: [0.0, 9.0], cap: .Round, dash_offset: 3.0 }]
+    }
+    for t in d.data { d.shapes.push(Path.parse(t)) }
+    let ring = Path {}
+    ring.arc(50.0, 50.0, 40.0, 0.0, std.f32.TAU, false)
+    ring.close()
+    d.shapes.push(ring)
+    let card = Path {}
+    card.round_rect(0.0, 0.0, 90.0, 60.0, [dom.Point { x: 12.0, y: 12.0 }; 4])
+    d.shapes.push(card)
+    d
+}
+
+/// One turn of an animation: everything is parsed, stroked and drawn at 40 angles and sizes.
+priv fn play(d: Drawing, mut mask: Mask, mut path: Path, mut outline: Path) -> u64 {
+    let sum: u64 = 0
+    for k in 0..40u64 {
+        let (s, c) = (k.to_f32() * 0.16).sin_cos()
+        let size = 1.0 + 0.02 * k.to_f32()
+        let m = dom.Affine { a: c * size, b: s * size, c: -s * size, d: c * size, e: 60.0, f: 60.0 }
+        for t in d.data { Path.parse_into(t, mut path) }
+        for p in d.shapes {
+            fill(p, m, .EvenOdd, Clip { x1: 150, y1: 150 }, mut mask)
+            sum += mask.coverage.len()
+            for pen in d.pens {
+                stroke(p, pen, m, Clip { x1: 150, y1: 150 }, mut mask)
+                sum += mask.coverage.len()
+                p.stroke_into(pen, size, mut outline)
+                sum += outline.xs.len()
+            }
+        }
+    }
+    sum
+}
+
+@budget(max_heap_allocs: 0)
+priv fn play_again(d: Drawing, mut mask: Mask, mut path: Path, mut outline: Path) -> u64 { play(d, mut mask, mut path, mut outline) }
+
+test "drawing the same things again doesn't allocate" {
+    let d = everyday_shapes()
+    let mask = Mask.new()
+    let path = Path.new()
+    let outline = Path.new()
+    let first = play(d, mut mask, mut path, mut outline)
+    assert play_again(d, mut mask, mut path, mut outline) == first
+}

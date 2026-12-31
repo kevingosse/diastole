@@ -1,0 +1,1095 @@
+namespace layout
+
+// Line breaking and the placement of everything in a line. Positions are px from the top left corner of the border box of
+// the block that lays out the lines, unless said otherwise.
+
+/// Adds up words along a line the way Chromium does: the part of a text item on a line is rounded up as a whole.
+@derive(Copy) struct Ruler {
+    /// Behind the last word, spaces included; and how much of that vanishes or hangs over the edge if the line ends here.
+    end: f32 = 0.0, gap: f32 = 0.0
+    /// The text item being added (index plus one), where its part begins on the line, and at which point of the item.
+    item: u32 = 0, x: f32 = 0.0, run: f32 = 0.0
+}
+
+@inline fn Ruler.tight(r: Ruler) -> f32 { r.end - r.gap }
+
+/// `skipped`: width of the glyphs at its start that were on the line before. `grown` and `grows`: what justification has
+/// added to this item so far, and what it adds to this word.
+fn Ruler.text(mut r: Ruler, w: Word, skipped: f32, grown: f32, grows: f32) {
+    if r.item != w.item + 1 { r.item = w.item + 1; r.x = r.end; r.run = w.at + skipped }
+    let outer = r.x + max(snap_up(w.at + w.w + w.space - r.run + grown + grows), 0.0)
+    if w.w != 0.0 { r.gap = if w.space == 0.0 { 0.0 } else { outer - r.x - max(snap_up(w.at + w.w - r.run + grown + grows), 0.0) } } else { r.gap += outer - r.end }
+    r.end = outer
+}
+
+/// Goes on to the next place where tabs end, or to the one behind it if that's too close.
+fn Ruler.tab(mut r: Ruler, w: Word) {
+    r.item = 0
+    let from = r.end
+    if w.w > 0.0 {
+        let step = w.w - std.f32.rem_euclid(from, w.w)
+        if step < w.space { step += w.w }
+        r.end = snap_up(from + step)
+    }
+    r.gap = if w.is & HANGS != 0 { r.gap + r.end - from } else { 0.0 }
+}
+
+/// An item that isn't text. Boxes end a run of spaces, tags of inline elements don't.
+fn Ruler.item(mut r: Ruler, w: f32, box: bool) {
+    r.item = 0
+    r.end += w
+    if box { r.gap = 0.0 }
+}
+
+fn step(mut r: Ruler, flow: Flow, w: Word, skipped: f32) {
+    match flow.items[w.item.to_u64()].kind {
+        .Text => { if w.is & TAB != 0 { r.tab(w) } else { r.text(w, skipped, 0.0, 0.0) } }
+        .Open | .Close | .Absolute => { r.item(w.w, false) }
+        .Atomic | .Block => { r.item(w.w, true) }
+        .Break => { r.item(0.0, false) }
+    }
+}
+
+/// Fills `flow.ends`: where each line ends when `avail` px are available. The first line starts `indent` px in.
+/// False if they are still there from the last time.
+fn break_lines(mut flow: Flow, avail: f32, indent: f32) -> bool {
+    if flow.ends_w == avail && flow.is & (HAS_BOXES | HAS_RELATIVE) == 0 { return false }
+    flow.ends.clear()
+    let at = End {}
+    let start = indent
+    while at.word.to_u64() < flow.words.len() {
+        // Chromium allows for one step of rounding.
+        let end = line_end(flow, at, avail + 0.015625, start)
+        // Whatever goes wrong, every line takes something away.
+        if end.word < at.word || end.word == at.word && end.glyph <= at.glyph { end = End { word: at.word + 1 } }
+        flow.ends.push(end)
+        at = end
+        start = 0.0
+    }
+    flow.ends_w = avail
+    true
+}
+
+fn skipped_width(flow: Flow, start: End) -> f32 {
+    let w: f32 = 0.0
+    if start.glyph > 0 {
+        let first = flow.words[start.word.to_u64()].glyph
+        for g in first..first + start.glyph { w += flow.glyphs[g.to_u64()].advance }
+    }
+    w
+}
+
+fn line_end(flow: Flow, start: End, avail: f32, indent: f32) -> End {
+    let r = Ruler { end: indent }
+    // The last opportunity that fits, and the first one that doesn't. `held` fits, but only counts if what follows doesn't.
+    let best = End {}
+    let late = End {}
+    let held = End {}
+    let fits = false
+    let too_long = false
+    let long_text = false
+    let count = flow.words.len()
+    let k = start.word.to_u64()
+    let skipped = skipped_width(flow, start)
+    while k < count {
+        let w = flow.words[k]
+        if vanishes(flow, start, k) { k += 1; continue }
+        let kind = flow.items[w.item.to_u64()].kind
+        // Boxes and text that doesn't wrap are only found too long at the next one: tags with negative margins may follow.
+        let over = if kind is .Text | .Atomic && (k == start.word.to_u64() || flow.words[k - 1].item != w.item) { r.tight() } else { UNKNOWN }
+        step(mut r, flow, w, skipped)
+        skipped = 0.0
+        let tight = r.tight()
+        if kind is .Text && flow.items[w.item.to_u64()].wraps { over = if has_only_spaces(w) { UNKNOWN } else { tight } }
+        if w.is & SPACE_FIRST != 0 && w.is & CAN_END != 0 && tight > avail && (best.word == 0 || held.word > 0) && !long_text {
+            // The space would fit, but not the padding in front of it.
+            let tags = k
+            while tags > start.word.to_u64() && flow.items[flow.words[tags - 1].item.to_u64()].kind is .Open { tags -= 1 }
+            if tags < k && tags > start.word.to_u64() { return End { word: tags.to_u32() } }
+        }
+        if !too_long && over > avail {
+            if best.word > 0 { return best }
+            let split = split_line(flow, start, avail, indent)
+            if split.word > 0 || split.glyph > 0 { return split }
+            if late.word > 0 { return late }
+            too_long = true
+            long_text = kind is .Text
+        }
+        let next = End { word: (k + 1).to_u32() }
+        if w.is & CHECK != 0 {
+            fits = tight + (if w.is & HYPHEN != 0 { flow.items[w.item.to_u64()].hyphen } else { 0.0 }) <= avail
+            if !fits && held.word > 0 { return held }
+            if fits && w.is & ENDS_FULL != 0 { held = next }
+            if !fits && !too_long && best.word == 0 {
+                let split = split_line(flow, start, avail, indent)
+                if split.word > 0 || split.glyph > 0 { return split }
+            }
+        }
+        if w.is & MUST_END != 0 || k + 1 == count {
+            if fits || tight <= avail || too_long { return next }
+            return if best.word > 0 { best } else if late.word > 0 { late } else { next }
+        }
+        if w.is & ENDS_LONG != 0 && !fits {
+            if too_long { return next }
+            if late.word == 0 { late = next }
+            if tight <= avail { held = next }
+        }
+        if w.is & CAN_END != 0 {
+            if too_long { return next }
+            // Spaces that hang over the edge are the end, even if a negative margin would make room again.
+            if fits && r.end > avail && !(flow.items[flow.words[k + 1].item.to_u64()].kind is .Text && has_only_spaces(flow.words[k + 1])) { return next }
+            if fits { best = next } else if late.word == 0 { late = next }
+            fits = false
+            held = End {}
+        }
+        k += 1
+    }
+    End { word: count.to_u32() }
+}
+
+/// Whether word `k` is a collapsible space at the start of a line. It takes no room then.
+fn vanishes(flow: Flow, start: End, k: u64) -> bool {
+    if flow.words[k].is & SPACE_FIRST == 0 { return false }
+    for q in start.word.to_u64()..k { if !(flow.items[flow.words[q].item.to_u64()].kind is .Open | .Close | .Absolute) { return false } }
+    true
+}
+
+/// Where to cut a line without any other opportunity: behind the last character that fits, of words that allow it. At least
+/// one character stays. `End {}` when nothing can be split.
+fn split_line(flow: Flow, start: End, avail: f32, indent: f32) -> End {
+    let r = Ruler { end: indent }
+    let found = End {}
+    let k = start.word.to_u64()
+    let skipped = skipped_width(flow, start)
+    while k < flow.words.len() {
+        let w = flow.words[k]
+        if vanishes(flow, start, k) { k += 1; continue }
+        if flow.items[w.item.to_u64()].kind is .Text && w.is & SPLITS != 0 && w.w > 0.0 {
+            // One character after the other.
+            let g = w.glyph + if k == start.word.to_u64() { start.glyph } else { 0u32 }
+            // Spaces behind the word stay on its line.
+            let last = glyph_before(flow, w, content_end(flow, w))
+            let part = Word { w: 0.0, space: 0.0, ..w }
+            let width = skipped
+            while g < last {
+                let at = flow.glyphs[g.to_u64()].at.to_u64()
+                let to = std.text.cluster_at(flow.text, at).end
+                let h = g
+                while h < last && flow.glyphs[h.to_u64()].at.to_u64() < to { width += flow.glyphs[h.to_u64()].advance; h += 1 }
+                if h == g { break }
+                part.w = width
+                let ahead = r
+                ahead.text(part, skipped, 0.0, 0.0)
+                g = h
+                let next = if g == last { end_of_word(flow, k) } else { End { word: k.to_u32(), glyph: g - w.glyph } }
+                // The ends of elements that follow must fit as well.
+                if g == last && w.space == 0.0 {
+                    for q in k + 1..next.word.to_u64() { if flow.items[flow.words[q].item.to_u64()].kind is .Close { ahead.item(flow.words[q].w, false) } }
+                }
+                if ahead.tight() > avail { return if found.word > 0 || found.glyph > 0 { found } else { next } }
+                found = next
+            }
+        }
+        step(mut r, flow, w, skipped)
+        skipped = 0.0
+        let too_long = r.tight() > avail
+        if too_long && (found.word > 0 || found.glyph > 0) { return found }
+        if w.is & SPLITS_BEHIND != 0 {
+            found = End { word: (k + 1).to_u32() }
+            if too_long { return found }
+        }
+        if w.is & (MUST_END | CAN_END) != 0 { return found }
+        k += 1
+    }
+    found
+}
+
+/// Whether nothing of the word counts for the width of a line that ends behind it.
+fn has_only_spaces(w: Word) -> bool { if w.is & TAB != 0 { w.is & HANGS != 0 } else { w.w == 0.0 && w.space != 0.0 } }
+
+/// The end of a line that takes in all of word `k`: elements that end with it stay on the line, and so do spaces and a forced
+/// break that follow.
+fn end_of_word(flow: Flow, k: u64) -> End {
+    let end = behind(flow, k, false)
+    let at = end
+    while at < flow.words.len() {
+        let w = flow.words[at]
+        match flow.items[w.item.to_u64()].kind {
+            .Open | .Close => { at += 1 }
+            .Text => { if !has_only_spaces(w) { break }; end = behind(flow, at, false); at = end }
+            .Atomic | .Block | .Absolute | .Break => { break }
+        }
+    }
+    if end < flow.words.len() && flow.items[flow.words[end].item.to_u64()].kind is .Break {
+        while flow.words[end].is & MUST_END == 0 && end + 1 < flow.words.len() { end += 1 }
+        end += 1
+    }
+    End { word: end.to_u32() }
+}
+
+/// Narrowest and widest a flow wants to be.
+fn flow_wants(mut l: Layout, d: dom.Doc, k: u32, indent: f32, inner_h: f32) -> Wants needs { dom.Text } {
+    if l.flows[k.to_u64()].wants_valid && l.flows[k.to_u64()].is & HAS_BOXES == 0 { return l.flows[k.to_u64()].wants }
+    let flow = std.mem.take(mut l.flows[k.to_u64()])
+    let out = Wants {}
+    let narrow = Ruler { end: indent }
+    let wide = Ruler { end: indent }
+    // Whether the last text seen keeps the spaces at its end. They count, although they would hang over the edge.
+    let keeps = false
+    // A line can end here because there was text that can be split, unless an element ends first.
+    let loose = false
+    // The widest word so far of the text item at hand, beginning with the first one at the start of a line. Chromium adds what
+    // follows the item to that one instead of the last.
+    let widest: f32 = UNKNOWN
+    // Whether a line of the narrowest kind has nothing but tags so far.
+    let empty = true
+    let count = flow.words.len()
+    for i in 0..count {
+        let w = flow.words[i]
+        let item = flow.items[w.item.to_u64()]
+        if loose && !(item.kind is .Close | .Absolute) { out.min = max(out.min, narrow.tight()); narrow = Ruler {}; loose = false; empty = true }
+        // The word isn't the last one of such an item: `widest` stands for it.
+        let held = false
+        match item.kind {
+            .Atomic | .Block => {
+                let c = contribution(mut l, d, item.node, Space { base_h: inner_h, h: inner_h })
+                let m = margins(d.styles[item.node.to_u64()], UNKNOWN)
+                if c.by_height { out.by_height = true }
+                keeps = false
+                narrow.item(c.min + sum_x(m), true)
+                wide.item(c.max + sum_x(m), true)
+            }
+            .Text => {
+                keeps = w.is & HANGS != 0
+                step(mut wide, flow, w, 0.0)
+                if w.is & SPLITS_MIN != 0 && w.w > 0.0 && w.is & TAB == 0 {
+                    let g = w.glyph
+                    let last = glyph_before(flow, w, content_end(flow, w))
+                    while g < last {
+                        let to = std.text.cluster_at(flow.text, flow.glyphs[g.to_u64()].at.to_u64()).end
+                        if g > w.glyph { out.min = max(out.min, narrow.end); narrow = Ruler {} }
+                        narrow.item(snap_up(flow.glyphs[g.to_u64()].advance), true)
+                        g += 1
+                        while g < last && flow.glyphs[g.to_u64()].at.to_u64() < to { narrow.item(snap_up(flow.glyphs[g.to_u64()].advance), true); g += 1 }
+                    }
+                    loose = true
+                }
+                else {
+                    if i == 0 || flow.words[i - 1].item != w.item { widest = UNKNOWN }
+                    let begins = narrow.end == 0.0
+                    if !(empty && w.is & SPACE_FIRST != 0) { step(mut narrow, flow, w, 0.0) }
+                    if w.is & HANGS_WIDE != 0 { narrow.gap = if std.text.byte(flow.text, w.to.to_u64() - 1) == 32 { snap(flow.glyphs[w.glyph_to.to_u64() - 1].advance) } else { 0.0 } }
+                    if w.is & HYPHEN != 0 && w.is & CAN_END != 0 { narrow.item(item.hyphen, true) }
+                    if begins || known(widest) {
+                        if i + 1 < count && flow.words[i + 1].item == w.item { widest = max(widest, narrow.tight()); held = true }
+                        else {
+                            let end = behind(flow, i, true)
+                            if !(end == count || flow.words[end - 1].is & CAN_END != 0) { out.min = max(out.min, widest) }
+                            else if widest > narrow.tight() { narrow = Ruler { end: widest } }
+                        }
+                    }
+                }
+            }
+            .Open | .Close => {
+                // `fit_items` may have written widths for percentages of the last known width.
+                let edge = if flow.is & HAS_RELATIVE != 0 { tag_width(d, item, UNKNOWN) } else { w.w }
+                wide.item(edge, false)
+                narrow.item(edge, false)
+                if w.is & SPLITS_BEHIND != 0 && w.is & SPLITS_MIN != 0 { loose = true }
+            }
+            .Break | .Absolute => { step(mut wide, flow, w, 0.0); step(mut narrow, flow, w, 0.0) }
+        }
+        let last = i + 1 == count
+        if item.kind is .Text | .Atomic { empty = false }
+        if last || w.is & (CAN_END | MUST_END | ENDS_LONG) != 0 {
+            if !held { out.min = max(out.min, narrow.tight()) }
+            narrow = Ruler {}
+            loose = false
+            empty = true
+        }
+        if last || w.is & MUST_END != 0 {
+            out.max = max(out.max, if keeps { wide.end } else { wide.tight() })
+            wide = Ruler {}
+        }
+    }
+    out.max = max(out.max, out.min)
+    flow.wants = out
+    flow.wants_valid = true
+    l.flows[k.to_u64()] = move flow
+    out
+}
+
+/// What became of a stretch of lines.
+@derive(Copy) struct Stretch {
+    /// Height, and the number of lines. An empty line has no height and doesn't count.
+    h: f32 = 0.0, lines: u32 = 0
+    first: f32 = UNKNOWN, last: f32 = UNKNOWN
+    reach_x: f32 = 0.0, reach_y: f32 = 0.0, from_x: f32 = LIMIT, from_y: f32 = LIMIT, end_x: f32 = UNKNOWN
+    /// Not 0: a block-level box interrupts the lines. They go on at `next`, an index into `Flow.ends`.
+    block: u32 = 0, next: u64 = 0
+    is: u32 = 0
+    /// End of the last line, also when it's below the ones that count.
+    end_y: f32 = UNKNOWN
+    /// Where the line furthest to the left begins, a negative indent included.
+    begin_x: f32 = LIMIT
+}
+
+fn Stretch.reach(mut s: Stretch, x: f32, y: f32, w: f32, h: f32) {
+    if w <= 0.0 || h <= 0.0 { return }
+    s.reach_x = max(s.reach_x, x + w)
+    s.reach_y = max(s.reach_y, y + h)
+    s.from_x = min(s.from_x, x)
+    s.from_y = min(s.from_y, y)
+}
+
+/// A piece of a line being built. Until the line is complete, vertical positions count from its baseline.
+@derive(Copy) struct Part {
+    kind: ItemKind = .Text, node: u32 = 0
+    x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0, baseline: f32 = 0.0
+    /// Shift by `position: relative` of the elements around it.
+    dx: f32 = 0.0, dy: f32 = 0.0
+    from: u32 = 0, to: u32 = 0, glyph: u32 = 0, glyph_to: u32 = 0
+    starts: bool = true, ends: bool = true
+    /// Glyphs come from `Layout.mark_glyphs`.
+    mark: bool = false, mark_index: u32 = 0
+    /// Cut away by an ellipsis.
+    hidden: bool = false
+    /// Width of the spaces at its end that hang over the edge of the box. Nobody can scroll to them.
+    hang: f32 = 0.0
+    /// Inline elements: whether they are more than the rectangle around what's in them, the parts up to `inner_to`.
+    /// An ellipsis: index of the part it stands behind.
+    own_box: bool = false, inner_to: u64 = 0
+    /// What `vertical-align: top` and `bottom` see of a complete element on the line: its box with borders, shrunk or grown
+    /// evenly to the line height.
+    up: f32 = UNKNOWN, down: f32 = UNKNOWN
+    /// Boxes: how far their content reaches, and what leaks out of them.
+    reach_x: f32 = 0.0, reach_y: f32 = 0.0, from_x: f32 = 0.0, from_y: f32 = 0.0, is: u32 = 0
+}
+
+/// An inline element that is open at some point of the line. The first one is the block itself.
+@derive(Copy) struct Level {
+    /// Index of its Open item plus one.
+    item: u32 = 0, node: u32 = 0
+    m: TextMetrics = TextMetrics {}
+    /// What the line needs for everything in it so far, from its baseline.
+    up: f32 = 0.0, down: f32 = 0.0
+    /// Index of the first part that belongs to it: its own.
+    part: u64 = 0
+    dx: f32 = 0.0, dy: f32 = 0.0
+}
+
+/// Parts aligned to the top or bottom of something whose size isn't known yet.
+@derive(Copy) struct Waiting { level: u64 = 0, part: u64 = 0, part_to: u64 = 0, up: f32 = 0.0, down: f32 = 0.0, align: dom.VerticalAlign = .Top }
+
+/// Lays out the lines of flow `k` from `from` (an index into `Flow.ends`) to its end or to a block-level box.
+/// `most`: only this many lines take part in the height, and the last of them gets an ellipsis if more follow. 0 means all.
+fn lay_lines(mut l: Layout, d: dom.Doc, f: Frame, k: u32, from: u64, top: f32, indent: f32, most: u32) -> Stretch needs { dom.Text } {
+    let flow = std.mem.take(mut l.flows[k.to_u64()])
+    let out = Stretch { next: from }
+    if flow.words.len() > 0 {
+        if from == 0 {
+            if flow.is & (HAS_BOXES | HAS_RELATIVE) != 0 { fit_items(mut l, d, f, mut flow) }
+            let t = d.styles[f.node.to_u64()].text
+            if break_lines(mut flow, f.inner_w, indent) {
+                match t.text_wrap { .Balance => { balance(mut flow, f.inner_w, indent) }, .Pretty => { make_pretty(mut flow, f.inner_w, indent) }, _ => {} }
+            }
+        }
+        place_lines(mut l, d, f, flow, from, top, indent, most, mut out)
+    }
+    l.flows[k.to_u64()] = move flow
+    out
+}
+
+fn face_of_style(t: dom.Inherited) -> Face { Face { font: t.font, size: font_size(t), features: t.features } }
+
+/// How an atomic box in a line is asked.
+fn line_space(f: Frame) -> Space { Space { w: f.inner_w, base_w: f.inner_w, base_h: f.base_h, how: FIT_W } }
+
+fn fit_items(mut l: Layout, d: dom.Doc, f: Frame, mut flow: Flow) needs { dom.Text } {
+    for i in 0..flow.words.len() {
+        let item = flow.items[flow.words[i].item.to_u64()]
+        match item.kind {
+            .Atomic => {
+                let a = lay(mut l, d, item.node, line_space(f), f.mode)
+                flow.words[i].w = a.w + sum_x(margins(d.styles[item.node.to_u64()], f.inner_w))
+            }
+            .Open | .Close => { if flow.is & HAS_RELATIVE != 0 { flow.words[i].w = tag_width(d, item, f.inner_w) } }
+            .Text | .Break | .Block | .Absolute => {}
+        }
+    }
+}
+
+fn place_lines(mut l: Layout, d: dom.Doc, f: Frame, flow: Flow, from: u64, top: f32, indent: f32, most: u32, mut out: Stretch) needs { dom.Text } {
+    let place = f.mode is .Place
+    let owner = f.node.to_u64()
+    // Text of earlier runs of the same block stands in front of this one's.
+    let text_base: u32 = 0
+    if place {
+        if from == 0 { l.lines[owner].text.push(flow.text) }
+        text_base = (l.lines[owner].text.len() - flow.text.len()).to_u32()
+    }
+    let i = from
+    let y = top
+    while i < flow.ends.len() {
+        let start = if i == 0 { End {} } else { flow.ends[i - 1] }
+        let end = flow.ends[i]
+        let first = flow.items[flow.words[start.word.to_u64()].item.to_u64()]
+        i += 1
+        out.next = i
+        if first.kind is .Block { out.block = first.node; return }
+        let clamped = most > 0 && out.lines + 1 >= most && i < flow.ends.len()
+        build_line(mut l, d, f, flow, start, end, if i == 1 { indent } else { 0.0 }, i < flow.ends.len(), clamped)
+        let line = finish_line(mut l, d, f, y)
+        let hidden = most > 0 && out.lines >= most
+        for p in 0..l.parts.len() { place_part(mut l, d, f, flow, p, text_base, line, hidden, mut out) }
+        if line.h == 0.0 && !line.exists { continue }
+        out.end_x = max(out.end_x, l.line_right)
+        out.begin_x = min(out.begin_x, l.line_right - l.line_tight + if i == 1 { min(indent, 0.0) } else { 0.0 })
+        out.reach(l.line_right - l.line_tight, y, l.line_tight, line.h)
+        y += line.h
+        out.end_y = max(out.end_y, y)
+        if !hidden {
+            out.h += line.h
+            if !known(out.first) { out.first = line.baseline }
+            out.last = line.baseline
+            if place {
+                l.lines[owner].count += 1
+                if traits(l, f.node) & FIELD != 0 { l.lines[owner].rows.push(dom.Row { y: line.y, h: line.h, baseline: line.baseline }) }
+            }
+        }
+        out.lines += 1
+    }
+}
+
+@derive(Copy) struct Line { y: f32 = 0.0, h: f32 = 0.0, baseline: f32 = 0.0, exists: bool = false }
+
+/// Finds the gaps that grow when a line is justified: at spaces and tabs, and on both sides of ideographs, but only one between
+/// two of them.
+@derive(Copy) struct Gaps {
+    /// Whether there was one right behind the last character. A line can't grow at its start, so it begins like that.
+    behind: bool = true
+    /// How many there were so far, and how many there are to be found.
+    count: u32 = 0, most: u32 = 0xFFFFFFFF
+}
+
+/// Goes on with some text of the line. Returns how many gaps are in front of its first character, and how many behind it and
+/// further on.
+fn Gaps.text(mut g: Gaps, flow: Flow, from: u32, to: u32) -> (u32, u32) {
+    let before: u32 = 0
+    let start = g.count
+    let at = from.to_u64()
+    while at < to.to_u64() {
+        let c = std.text.decode_char(flow.text, at)
+        at += c.len
+        let code: u32 = c.c
+        if code == 32 || code == 9 || code == 0xA0 { g.count += 1; g.behind = true }
+        else if grows_around(code) {
+            if !g.behind { g.count += 1; if at - c.len == from.to_u64() { before = 1 } }
+            g.count += 1
+            g.behind = true
+        }
+        else if !is_invisible(code) { g.behind = false }
+        if g.count > g.most { g.count = g.most }
+    }
+    let all = g.count - start
+    (std.num.min(before, all), all - std.num.min(before, all))
+}
+
+/// Ideographs, kana and full-width symbols, but not the ideographic space.
+fn grows_around(c: u32) -> bool {
+    c >= 0x2E80 && (c < 0xA000 && !(c >= 0x3130 && c < 0x3190) && c != 0x3000 || c >= 0xF900 && c < 0xFB00 || c >= 0xFE30 && c < 0xFE70 || c >= 0xFF00 && c < 0xFFF0 || c >= 0x1F000 && c < 0x30000)
+}
+
+/// Fills `l.parts` with everything between `start` and `end`, positioned horizontally, and `l.levels[0]` with what the line
+/// needs vertically. `more`: other lines follow. `cut`: it's the last visible one of a clamped block.
+fn build_line(mut l: Layout, d: dom.Doc, f: Frame, flow: Flow, start: End, end: End, indent: f32, more: bool, cut: bool) needs { dom.Text } {
+    forget_marks(mut l)
+    l.parts.clear()
+    l.levels.clear()
+    l.waiting.clear()
+    l.line_exists = false
+    let s = d.styles[f.node.to_u64()]
+    let m = text_metrics(mut l, d, f.node)
+    l.levels.push(Level { node: f.node, m, up: m.up, down: m.down })
+    let first = start.word.to_u64()
+    let behind = if end.glyph > 0 { end.word.to_u64() + 1 } else { end.word.to_u64() }
+
+    // The word whose spaces are at the end of the line.
+    let trim = behind
+    while trim > first {
+        trim -= 1
+        let item = flow.items[flow.words[trim].item.to_u64()]
+        if item.kind is .Text | .Atomic | .Block && !item.is_chance { break }
+    }
+    let last = flow.words[behind - 1]
+    let forced = last.is & MUST_END != 0 || !more
+
+    // Where the spaces at the end begin, which keep their width. They may be in several elements.
+    let grow_to = flow.words[trim].to
+    let tail = trim + 1
+    while tail > first {
+        tail -= 1
+        let w = flow.words[tail]
+        let kind = flow.items[w.item.to_u64()].kind
+        if kind is .Text { grow_to = content_end(flow, w); if grow_to > w.from { break } }
+        else if !(kind is .Open | .Close | .Absolute) { break }
+    }
+    // Justified lines need their natural width first.
+    let grow: f32 = 0.0
+    let gaps = Gaps {}
+    if s.text.align is .Justify && !forced {
+        let r = Ruler { end: indent }
+        let skipped = skipped_width(flow, start)
+        for k in first..behind {
+            if vanishes(flow, start, k) { continue }
+            let w = part_of_word(flow, k, start, end)
+            step(mut r, flow, w, skipped)
+            skipped = 0.0
+            match flow.items[w.item.to_u64()].kind { .Text => { let _ = gaps.text(flow, w.from, std.num.min(w.to, grow_to)) }, .Atomic => { gaps.behind = false }, _ => {} }
+        }
+        let room = f.inner_w - r.tight()
+        if flow.words[trim].is & HYPHEN != 0 { room -= flow.items[flow.words[trim].item.to_u64()].hyphen; gaps.behind = false }
+        // Not at the end of the line either.
+        let count = gaps.count - if gaps.behind && gaps.count > 0 { 1 } else { 0 }
+        if count > 0 { grow = max(room, 0.0) / count.to_f32() }
+        gaps = Gaps { most: count }
+    }
+    l.line_grow = grow
+    l.line_grow_to = grow_to
+    // Width of the spaces at the end that hang over the edge.
+    let hangs: f32 = 0.0
+    l.line_gaps = gaps
+
+    let first_item = flow.items[flow.words[first].item.to_u64()]
+    reopen(mut l, d, f, flow, first_item.inside, indent)
+    let r = Ruler { end: indent }
+    let grown: f32 = 0.0
+    // Where things would be without justification. Tabs keep the width that they have there.
+    let plain = r
+    let skipped = skipped_width(flow, start)
+    for k in first..behind {
+        if vanishes(flow, start, k) { continue }
+        let w = part_of_word(flow, k, start, end)
+        let item = flow.items[w.item.to_u64()]
+        let from = plain.end
+        if grow != 0.0 { step(mut plain, flow, w, skipped) }
+        let level = l.levels[l.levels.len() - 1]
+        if w.is & SOLID != 0 { l.line_exists = true }
+        match item.kind {
+            .Text => {
+                if r.item != w.item + 1 { grown = 0.0 }
+                let joins = r.item == w.item + 1 && w.is & TAB == 0 && l.parts.len() > 0
+                if !joins {
+                    let m = level.m
+                    let styled = styler(d, item.node)
+                    if styled != level.node {
+                        // The text of a `display: contents` element: a line needs room for it as for any inline element.
+                        m = text_metrics(mut l, d, styled)
+                        let at = l.levels.len() - 1
+                        l.levels[at].up = max(l.levels[at].up, m.up)
+                        l.levels[at].down = max(l.levels[at].down, m.down)
+                    }
+                    l.parts.push(Part { node: item.node, x: r.end, y: -m.ascent, h: m.ascent + m.descent, dx: level.dx, dy: level.dy
+                        from: w.from, to: w.from, glyph: w.glyph, glyph_to: w.glyph })
+                }
+                let to = if k == trim && w.is & HANGS == 0 { content_end(flow, w) } else { w.to }
+                let grows: f32 = 0.0
+                if grow != 0.0 { let (before, more) = gaps.text(flow, w.from, std.num.min(to, grow_to)); grows = grow * (before + more).to_f32() }
+                if w.is & TAB == 0 { r.text(w, skipped, grown, grows) }
+                else if grow == 0.0 { r.tab(w) }
+                else { r.item(snap_up(plain.end - from + grows), false); r.gap = plain.gap }
+                grown += grows
+                skipped = 0.0
+                let p = l.parts.len() - 1
+                // What hangs has to stand behind something in its item.
+                if k == trim && !forced && w.is & HANGS_WIDE != 0 && w.w == 0.0 && w.from == item.from { r.gap = 0.0 }
+                if k == trim { l.line_tight = r.tight(); if w.is & HANGS == 0 { r.end = max(r.end - r.gap, l.parts[p].x); r.gap = 0.0 } }
+                l.parts[p].w = r.end - l.parts[p].x
+                if k == trim { hangs = r.gap }
+                l.parts[p].to = to
+                l.parts[p].glyph_to = if to == w.to { w.glyph_to } else { glyph_before(flow, w, to) }
+                if w.is & FALLBACK != 0 { add_fallbacks(mut l, d, flow, w, item) }
+                if k == trim && w.is & HYPHEN != 0 && more {
+                    let mark = mark_of(mut l, face_of_style(d.styles[styler(d, item.node).to_u64()].text), .Hyphen)
+                    l.parts.push(Part { x: r.end, w: snap_up(mark.w), from: 0, to: 0, glyph: mark.glyph, glyph_to: mark.glyph_to, mark: true, mark_index: mark_place(l, mark), ..l.parts[p] })
+                    r.item(snap_up(mark.w), true)
+                }
+            }
+            .Open => { open(mut l, d, f, flow, w.item + 1, r.end, true); r.item(w.w, false) }
+            .Close => {
+                r.item(w.w, false)
+                let edge = d.styles[item.node.to_u64()]
+                finish_level(mut l, d, r.end - margin(edge, edge.margin_right, f.inner_w), true)
+            }
+            .Atomic => {
+                let a = lay(mut l, d, item.node, line_space(f), f.mode)
+                let edge = margins(d.styles[item.node.to_u64()], f.inner_w)
+                let shift = shift_of(l, d, item.node, f)
+                // The baseline sits on the bottom margin edge when the box has none of its own.
+                let up = if known(a.last) { a.last + edge.top } else { a.h + sum_y(edge) }
+                let at = l.parts.len()
+                l.parts.push(Part { kind: .Atomic, node: item.node, x: r.end + edge.left, y: edge.top - up, w: a.w, h: a.h, dx: level.dx + shift.x, dy: level.dy + shift.y, reach_x: a.reach_x, reach_y: a.reach_y, from_x: a.from_x, from_y: a.from_y, is: a.is & (LEAKS | UNSURE) })
+                align(mut l, d, item.node, at, up, a.h + sum_y(edge) - up)
+                r.item(w.w, true)
+                gaps.behind = false
+            }
+            .Absolute => { l.parts.push(Part { kind: .Absolute, node: item.node, x: r.end, dx: level.dx, dy: level.dy }) }
+            .Break | .Block => { r.item(0.0, false) }
+        }
+        if k == trim || k > trim { l.line_tight = r.tight() }
+    }
+    // At the end of a paragraph, spaces that are kept take part in the alignment as far as they fit, but others that hang don't.
+    let kept = forced && !(flow.words[trim].is & HANGS_WIDE != 0 && collapses(white_space(d, flow.items[flow.words[trim].item.to_u64()].node)))
+    l.line_aligned = if kept { max(l.line_tight, min(r.end, f.inner_w)) } else { l.line_tight }
+    // Elements that go on in the next line end here without their right edge.
+    while l.levels.len() > 1 { finish_level(mut l, d, r.end, false) }
+    if hangs > 0.0 { hang(mut l, hangs) }
+    let root = l.levels[0]
+    resolve(mut l, 0, mut root)
+    l.levels[0] = root
+
+    if l.line_tight > f.inner_w && s.ellipsis && !f.anonymous && traits(l, f.node) & CLIPS_X != 0 || cut { shorten(mut l, d, f, flow, cut) }
+}
+
+/// Notes in the last parts how much of them are spaces that hang over the edge, `width` px altogether.
+fn hang(mut l: Layout, width: f32) {
+    let left = width
+    let p = l.parts.len()
+    while p > 0 && left > 0.0 {
+        p -= 1
+        match l.parts[p].kind {
+            .Text => { l.parts[p].hang = min(left, l.parts[p].w); left = if l.parts[p].hang < l.parts[p].w { 0.0 } else { left - l.parts[p].hang } }
+            .Atomic => { left = 0.0 }
+            _ => {}
+        }
+    }
+    // Elements end with what's in them.
+    for e in 0..l.parts.len() {
+        if !(l.parts[e].kind is .Open) || l.parts[e].inner_to <= p { continue }
+        let k = l.parts[e].inner_to
+        while k > e + 1 {
+            k -= 1
+            if l.parts[k].kind is .Text { l.parts[e].hang += l.parts[k].hang; if l.parts[k].hang < l.parts[k].w { break } }
+        }
+    }
+}
+
+/// The part of word `k` that is on the line.
+fn part_of_word(flow: Flow, k: u64, start: End, end: End) -> Word {
+    let w = flow.words[k]
+    if k == end.word.to_u64() && end.glyph > 0 {
+        // Cut in the middle: its spaces are on a later line.
+        let to = w.glyph + end.glyph
+        let width: f32 = 0.0
+        for g in w.glyph..to { width += flow.glyphs[g.to_u64()].advance }
+        w.w = width
+        w.space = 0.0
+        w.to = flow.glyphs[to.to_u64()].at
+        w.glyph_to = to
+        w.is &= ~HYPHEN
+    }
+    if k == start.word.to_u64() && start.glyph > 0 {
+        w.glyph += start.glyph
+        w.from = flow.glyphs[w.glyph.to_u64()].at
+    }
+    w
+}
+
+/// Where the text of a word ends and its spaces begin.
+fn content_end(flow: Flow, w: Word) -> u32 {
+    if w.is & TAB != 0 { return if w.is & HANGS != 0 { w.from } else { w.to } }
+    let to = w.to
+    while w.space != 0.0 && to > w.from {
+        let last = std.text.byte(flow.text, to.to_u64() - 1)
+        if last == 32 { to -= 1 } else if w.is & HANGS_WIDE != 0 && last == 0x80 && to >= w.from + 3 { to -= 3 } else { break }
+    }
+    to
+}
+
+fn glyph_before(flow: Flow, w: Word, to: u32) -> u32 {
+    let g = w.glyph_to
+    while g > w.glyph && flow.glyphs[g.to_u64() - 1].at >= to { g -= 1 }
+    g
+}
+
+/// With `line-height: normal`, fallback fonts make the line as tall as they need.
+fn add_fallbacks(mut l: Layout, d: dom.Doc, flow: Flow, w: Word, item: Item) needs { dom.Text } {
+    let n = styler(d, item.node)
+    if !(d.styles[n.to_u64()].text.line_height is .Normal) && !ignores_line_height(d, n) { return }
+    let last: u32 = item.face.font
+    for g in w.glyph..w.glyph_to {
+        let font = flow.glyphs[g.to_u64()].font
+        if font == last { continue }
+        last = font
+        let m = metrics_of_font(mut l, d, n, font)
+        let at = l.levels.len() - 1
+        l.levels[at].up = max(l.levels[at].up, m.up)
+        l.levels[at].down = max(l.levels[at].down, m.down)
+    }
+}
+
+/// Puts the inline elements around the first item of a line on the stack, outermost first.
+fn reopen(mut l: Layout, d: dom.Doc, f: Frame, flow: Flow, inside: u32, x: f32) needs { dom.Text } {
+    if inside == 0 { return }
+    reopen(mut l, d, f, flow, flow.items[inside.to_u64() - 1].inside, x)
+    open(mut l, d, f, flow, inside, x, false)
+}
+
+fn open(mut l: Layout, d: dom.Doc, f: Frame, flow: Flow, item: u32, x: f32, starts: bool) needs { dom.Text } {
+    let base = f.inner_w
+    let node = flow.items[item.to_u64() - 1].node
+    let s = d.styles[node.to_u64()]
+    let m = text_metrics(mut l, d, node)
+    let around = l.levels[l.levels.len() - 1]
+    let dx = around.dx
+    let dy = around.dy
+    if traits(l, node) & SHIFTED != 0 {
+        let shift = relative_shift(s, base, f.base_h)
+        dx += shift.x
+        dy += shift.y
+    }
+    let border = borders(s)
+    let edge = plus(border, paddings(s, base))
+    let part = l.parts.len()
+    let own = flow.items[item.to_u64() - 1]
+    l.parts.push(Part { kind: .Open, node, x: if starts { x + margin(s, s.margin_left, base) } else { x }, y: -m.ascent - edge.top, h: m.ascent + m.descent + sum_y(edge), dx, dy, starts, own_box: own.own_box })
+    l.levels.push(Level { item, node, m, up: m.up, down: m.down, part, dx, dy })
+}
+
+/// Takes the innermost element off the stack. `x` is where its right border edge is.
+fn finish_level(mut l: Layout, d: dom.Doc, x: f32, ends: bool) {
+    if l.levels.len() < 2 { return }
+    let at = l.levels.len() - 1
+    let v = l.levels[at]
+    resolve(mut l, at, mut v)
+    l.levels.truncate(at)
+    l.parts[v.part].w = max(x - l.parts[v.part].x, 0.0)
+    l.parts[v.part].ends = ends
+    l.parts[v.part].inner_to = l.parts.len()
+    if !has_something(l, v.part) {
+        // `vertical-align` only moves what's there, but the line needs room for the element all the same.
+        l.levels[at - 1].up = max(l.levels[at - 1].up, v.up)
+        l.levels[at - 1].down = max(l.levels[at - 1].down, v.down)
+        return
+    }
+    align(mut l, d, v.node, v.part, v.up, v.down)
+    let s = d.styles[v.node.to_u64()]
+    if l.parts[v.part].own_box && l.parts.len() > v.part + 1 && !(s.vertical_align is .Top | .Bottom) {
+        let border = borders(s)
+        let half = floor_device((v.m.up + v.m.down - v.m.ascent - v.m.descent - sum_y(border)) / 2.0, d.scale)
+        l.parts[v.part].up = v.m.ascent + border.top + half
+        l.parts[v.part].down = v.m.up + v.m.down - l.parts[v.part].up
+    }
+}
+
+/// Whether part `p`, an inline element, has a box on this line, or anything in it does.
+fn has_something(l: Layout, p: u64) -> bool {
+    let e = l.parts[p]
+    if e.own_box || e.starts && e.ends && e.inner_to == p + 1 { return true }
+    for k in p + 1..e.inner_to {
+        match l.parts[k].kind {
+            .Text => { if l.parts[k].to > l.parts[k].from || l.parts[k].mark { return true } }
+            .Open => { if has_something(l, k) { return true } }
+            _ => { return true }
+        }
+    }
+    false
+}
+
+/// Places the parts from `part` on, which need `up` and `down` around their baseline, inside the innermost open element.
+fn align(mut l: Layout, d: dom.Doc, node: u32, part: u64, up: f32, down: f32) {
+    let at = l.levels.len() - 1
+    let v = l.levels[at]
+    let how = d.styles[node.to_u64()].vertical_align
+    let shift: f32 = 0.0
+    match how {
+        .Baseline => {}
+        // And one device pixel.
+        .Sub => { shift = snap(snap(v.m.size) / 5.0) + 1.0 / d.scale }
+        .Super => { shift = -(snap(snap(v.m.size) / 3.0) + 1.0 / d.scale) }
+        .Shift(by) => { shift = -px(d.styles[node.to_u64()], dom.Len { px: by }, 0.0) }
+        .Middle => { shift = snap((up - down) / 2.0) - snap_near(v.m.x_height / 2.0) }
+        .TextTop | .TextBottom => { l.waiting.push(Waiting { level: at, part, part_to: l.parts.len(), up, down, align: how }); return }
+        .Top | .Bottom => {
+            // Against the nearest element around it that is aligned like this too, or the whole line.
+            let level = at
+            while level > 0 && !(d.styles[l.levels[level].node.to_u64()].vertical_align is .Top | .Bottom) { level -= 1 }
+            l.waiting.push(Waiting { level, part, part_to: l.parts.len(), up, down, align: how })
+            return
+        }
+    }
+    if shift != 0.0 { move_parts(mut l, part, l.parts.len(), shift) }
+    l.levels[at].up = max(v.up, up - shift)
+    l.levels[at].down = max(v.down, down + shift)
+}
+
+fn move_parts(mut l: Layout, from: u64, to: u64, by: f32) {
+    for p in from..to { l.parts[p].y += by; l.parts[p].baseline += by }
+}
+
+/// Places what waited for the size of the level at index `at`.
+fn resolve(mut l: Layout, at: u64, mut v: Level) {
+    let kept: u64 = 0
+    let up = v.up
+    let down = v.down
+    if l.waiting.len() > 0 {
+        for p in l.parts { up = max(up, p.up - p.baseline); down = max(down, p.down + p.baseline) }
+    }
+    for k in 0..l.waiting.len() {
+        let w = l.waiting[k]
+        if w.level != at { l.waiting[kept] = w; kept += 1; continue }
+        let shift = match w.align {
+            .TextTop => w.up - v.m.ascent
+            .TextBottom => v.m.descent - w.down
+            .Top => w.up - up
+            _ => down - w.down
+        }
+        move_parts(mut l, w.part, w.part_to, shift)
+        v.up = max(v.up, w.up - shift)
+        v.down = max(v.down, w.down + shift)
+        up = max(up, v.up)
+        down = max(down, v.down)
+    }
+    l.waiting.truncate(kept)
+}
+
+/// Gives the parts their final vertical positions, for a line that begins at `y`, and aligns them horizontally.
+fn finish_line(mut l: Layout, d: dom.Doc, f: Frame, y: f32) -> Line {
+    let root = l.levels[0]
+    let line = Line { y, exists: l.line_exists }
+    if line.exists {
+        line.h = max(root.up + root.down, 0.0)
+        line.baseline = y + root.up
+    }
+    let free = f.inner_w - l.line_aligned
+    let offset = f.edge.left
+    if free > 0.0 {
+        match d.styles[f.node.to_u64()].text.align {
+            .Center => { offset += snap(free / 2.0) }
+            .Right | .End => { offset += free }
+            .Start | .Left | .Justify => {}
+        }
+    }
+    l.line_begins = l.parts.len() + 1
+    for p in 0..l.parts.len() {
+        match l.parts[p].kind {
+            .Text | .Atomic => { l.line_begins = std.num.min(l.line_begins, p + 1) }
+            .Open => { l.line_begins = std.num.min(l.line_begins, l.parts[p].inner_to) }
+            .Absolute | .Close | .Break | .Block => {}
+        }
+        l.parts[p].x += offset + l.parts[p].dx
+        if line.exists { l.parts[p].y += line.baseline + l.parts[p].dy; l.parts[p].baseline += line.baseline + l.parts[p].dy }
+        else { l.parts[p].y = y + l.parts[p].dy; l.parts[p].h = 0.0 }
+    }
+    l.line_right = offset + l.line_tight
+    line
+}
+
+/// Hands a finished part over to where it belongs.
+fn place_part(mut l: Layout, d: dom.Doc, f: Frame, flow: Flow, p: u64, text_base: u32, line: Line, hidden: bool, mut out: Stretch) {
+    let part = l.parts[p]
+    let place = f.mode is .Place
+    match part.kind {
+        .Text | .Open => {
+            out.reach(part.x, part.y, part.w - part.hang, part.h)
+            if !place { return }
+            if part.kind is .Open {
+                write_edges(mut l, d, f, part)
+                span_area(mut l, part, line.exists)
+                cover(mut l, f.node, if part.own_box { part } else { around_inner(l, p) })
+            }
+            if hidden || part.hidden { return }
+            let lines = f.node.to_u64()
+            let glyphs = l.lines[lines].glyphs.len().to_u32()
+            let from = text_base + part.from
+            let to = text_base + part.to
+            if part.mark {
+                let mark = l.marks[part.mark_index.to_u64()]
+                from = l.lines[lines].text.len().to_u32()
+                l.lines[lines].text.push(mark_text(mark))
+                to = l.lines[lines].text.len().to_u32()
+                for g in part.glyph..part.glyph_to { l.lines[lines].glyphs.push(dom.Glyph { at: from, ..l.mark_glyphs[g.to_u64()] }) }
+            }
+            else {
+                let at = part.from
+                for g in part.glyph..part.glyph_to {
+                    let glyph = flow.glyphs[g.to_u64()]
+                    if l.line_grow != 0.0 {
+                        let next = std.num.min(if g + 1 < part.glyph_to { flow.glyphs[g.to_u64() + 1].at } else { part.to }, l.line_grow_to)
+                        if next > at {
+                            let (before, more) = l.line_gaps.text(flow, at, next)
+                            glyph.dx += l.line_grow * before.to_f32()
+                            glyph.advance += l.line_grow * (before + more).to_f32()
+                            at = next
+                        }
+                    }
+                    l.lines[lines].glyphs.push(dom.Glyph { at: glyph.at + text_base, ..glyph })
+                }
+                if l.line_grow != 0.0 && at < part.to && at < l.line_grow_to { let _ = l.line_gaps.text(flow, at, std.num.min(part.to, l.line_grow_to)) }
+            }
+            l.lines[lines].pieces.push(dom.Piece {
+                kind: if part.kind is .Open { .Inline } else { .Text }, node: part.node, x: part.x, y: part.y, w: part.w, h: part.h, baseline: part.baseline
+                line: l.lines[lines].count, glyphs, count: l.lines[lines].glyphs.len().to_u32() - glyphs, text_from: from, text_to: to, starts: part.starts, ends: part.ends
+            })
+        }
+        .Atomic => {
+            // Of a box behind an ellipsis, only its own size counts for scrolling, where it was before `position: relative` moved it.
+            if part.hidden { out.reach(part.x - part.dx, part.y - part.dy, part.w, part.h) }
+            else { out.reach(part.x + part.from_x, part.y + part.from_y, part.reach_x - part.from_x, part.reach_y - part.from_y) }
+            out.is |= part.is
+            l.line_gaps.behind = false
+            if place {
+                put(mut l, f.node, part.node, part.x, part.y)
+                if hidden || part.hidden { l.cells[part.node.to_u64()].cut = true; l.has_cuts = true }
+            }
+        }
+        .Absolute => {
+            out.is |= if traits(l, part.node) & FIXED != 0 { LEAKS_FIXED } else { LEAKS_ABSOLUTE }
+            if !place { return }
+            // A block-level box would have started a new line, if there was anything in front of it.
+            let inline_level = traits(l, part.node) & INLINE_OUT != 0
+            let before = l.line_begins <= p
+            let s = d.styles[part.node.to_u64()]
+            let side = if line.exists { side_of(s.align_self) } else { 0.0 }
+            let y = line.y + part.dy + line.h * (side + if !inline_level && before { 1.0 } else { 0.0 })
+            stand(mut l, part.node, if inline_level { part.x } else { f.edge.left + part.dx }, y, side_of(s.justify_self), side)
+        }
+        .Close | .Break | .Block => {}
+    }
+}
+
+/// The rectangle around everything directly in an inline element, which is what Chromium reports for a plain one.
+fn around_inner(l: Layout, p: u64) -> Part {
+    let out = l.parts[p]
+    let k = p + 1
+    let to = l.parts[p].inner_to
+    let last = l.parts.len() - 1
+    let any = false
+    while k <= last {
+        let q = l.parts[k]
+        // An ellipsis at the very end belongs to the text or box in front of it.
+        if k >= to { if k < last { k = last; continue }; if !q.mark || q.inner_to <= p || q.inner_to >= to { break } }
+        if q.kind is .Open {
+            if !q.own_box { q = around_inner(l, k) }
+            k = l.parts[k].inner_to
+        } else { k += 1 }
+        if !(q.kind is .Text | .Open) || q.w <= 0.0 || q.h <= 0.0 { continue }
+        if !any { out.x = q.x; out.y = q.y; out.w = q.w; out.h = q.h; any = true; continue }
+        let x = min(out.x, q.x)
+        let y = min(out.y, q.y)
+        out.w = max(out.x + out.w, q.x + q.w) - x
+        out.h = max(out.y + out.h, q.y + q.h) - y
+        out.x = x
+        out.y = y
+    }
+    out
+}
+
+/// The edges of an inline element, which are drawn on its pieces.
+fn write_edges(mut l: Layout, d: dom.Doc, f: Frame, p: Part) {
+    let i = p.node.to_u64()
+    l.cells[i].border = borders(d.styles[i])
+    l.cells[i].padding = paddings(d.styles[i], f.inner_w)
+    // From when it was another kind of box.
+    l.cells[i].bar_w = 0.0
+    l.cells[i].bar_h = 0.0
+    l.cells[i].scroll_w = 0.0
+    l.cells[i].scroll_h = 0.0
+    l.cells[i].cut = false
+}
+
+/// The room an inline element gives to absolute boxes in it: from the start of its first piece to the end of its last one.
+/// `exists`: the line does. Pieces in others only count as long as there's nothing else.
+fn span_area(mut l: Layout, p: Part, exists: bool) {
+    let i = p.node.to_u64()
+    let c = l.cells[i].area
+    if p.starts || exists && l.cells[i].state & IN_AREA == 0 {
+        l.cells[i].area = dom.Rect { x: p.x, y: p.y, w: p.w, h: p.h }
+        l.cells[i].state = if exists { l.cells[i].state | IN_AREA } else { l.cells[i].state & ~IN_AREA }
+    }
+    else if exists { l.cells[i].area = dom.Rect { x: c.x, y: c.y, w: p.x + p.w - c.x, h: p.y + p.h - c.y } }
+}
+
+/// Makes the box of an inline element cover one more piece. Pieces without area only count as long as there's nothing else.
+fn cover(mut l: Layout, holder: u32, p: Part) {
+    let i = p.node.to_u64()
+    let c = dom.Rect { x: l.cells[i].x, y: l.cells[i].y, w: l.cells[i].w, h: l.cells[i].h }
+    if p.starts || c.w <= 0.0 || c.h <= 0.0 { c = dom.Rect { x: p.x, y: p.y, w: p.w, h: p.h } }
+    else if p.w > 0.0 && p.h > 0.0 {
+        let x = min(p.x, c.x)
+        let y = min(p.y, c.y)
+        c = dom.Rect { x, y, w: max(p.x + p.w, c.x + c.w) - x, h: max(p.y + p.h, c.y + c.h) - y }
+    }
+    l.cells[i].x = c.x
+    l.cells[i].y = c.y
+    l.cells[i].w = c.w
+    l.cells[i].h = c.h
+    l.cells[i].holder = holder
+}
+
+/// Cuts the line so that an ellipsis fits behind it. `always`: even if everything fits, because lines are missing below.
+fn shorten(mut l: Layout, d: dom.Doc, f: Frame, flow: Flow, always: bool) needs { dom.Text } {
+    let t = d.styles[f.node.to_u64()].text
+    let mark = mark_of(mut l, face_of_style(t), .Ellipsis)
+    let room = f.inner_w
+    let w = snap_up(mark.w)
+    // The first part that isn't an inline element is always kept, at least in part.
+    let first: u64 = 0
+    while first < l.parts.len() && !(l.parts[first].kind is .Text | .Atomic) { first += 1 }
+    if first == l.parts.len() { return }
+    let p = l.parts.len()
+    let end: f32 = UNKNOWN
+    while p > first {
+        p -= 1
+        let part = l.parts[p]
+        if !(part.kind is .Text | .Atomic) { continue }
+        // Chromium counts both margins behind a box, although `x` is behind the first one.
+        let whole = part.w + if part.kind is .Atomic { sum_x(margins(d.styles[part.node.to_u64()], f.inner_w)) } else { 0.0 }
+        let space = room - part.x
+        // Chromium goes on drawing a box when absolute ones in it belong to something further out.
+        let cut = part.is & LEAKS == 0
+        if space <= 0.0 { if p != first { l.parts[p].hidden = cut }; continue }
+        space -= w
+        if space >= whole { end = part.x + whole; break }
+        if (space > 0.0 || p == first) && part.kind is .Text && !part.mark {
+            let width: f32 = 0.0
+            let g = part.glyph
+            while g < part.glyph_to {
+                let at = flow.glyphs[g.to_u64()].at.to_u64()
+                let to = std.text.cluster_at(flow.text, at).end
+                let h = g
+                let more = width
+                while h < part.glyph_to && flow.glyphs[h.to_u64()].at.to_u64() < to { more += flow.glyphs[h.to_u64()].advance; h += 1 }
+                if h == g || snap_up(more) > space && g > part.glyph { break }
+                if snap_up(more) > space && p != first { break }
+                width = more
+                g = h
+                if snap_up(more) > space { break }
+            }
+            if g > part.glyph {
+                l.parts[p].glyph_to = g
+                if g < part.glyph_to { l.parts[p].to = flow.glyphs[g.to_u64()].at }
+                l.parts[p].w = snap_up(width)
+                end = part.x + snap_up(width)
+                break
+            }
+        }
+        if p == first { end = part.x + whole; break }
+        l.parts[p].hidden = cut
+    }
+    if !known(end) { return }
+    let around = l.parts[p]
+    // Where a box in the line is moved to is its own business.
+    let own = if around.kind is .Atomic { shift_of(l, d, around.node, f) } else { dom.Point {} }
+    let m = l.levels[0].m
+    l.parts.push(Part { node: f.node, x: end, y: -m.ascent, w, h: m.ascent + m.descent, dx: around.dx - own.x, dy: around.dy - own.y
+        glyph: mark.glyph, glyph_to: mark.glyph_to, mark: true, mark_index: mark_place(l, mark), inner_to: p })
+    // What was cut away still counts for scrolling, but not for the alignment of a line that would have fitted.
+    if always && l.line_tight <= room { l.line_tight = end + w; l.line_aligned = l.line_tight }
+    l.line_tight = max(l.line_tight, end + w)
+}
+
+fn mark_place(l: Layout, mark: Mark) -> u32 {
+    for k in 0..l.marks.len() { if l.marks[k].glyph == mark.glyph && l.marks[k].what == mark.what { return k.to_u32() } }
+    0
+}

@@ -1,0 +1,187 @@
+namespace layout
+
+// Absolute and fixed boxes. The box that lays out their parent notes where they would have been (`static_x`, `side_x`, ...).
+// The box that holds them, further out, places them once its own size is known. When it's only measured, it finds out how
+// far they reach, as far as that's possible without placing anything (see UNSURE).
+
+/// Who places absolute and fixed boxes, seen from some point in the tree below `f.node`.
+@derive(Copy) struct Holders {
+    /// `f.node` itself, one of its inline elements, or one of these.
+    absolute: u32 = OUTSIDE, fixed: u32 = OUTSIDE
+    /// Top left corner of the box that lays out what's here, seen from the one of `f.node`.
+    x: f32 = 0.0, y: f32 = 0.0
+    /// With DONE: the same for the box that has placed the absolute boxes found here.
+    done_x: f32 = 0.0, done_y: f32 = 0.0
+}
+/// A box around `f.node` holds them; a box between `f.node` and here has placed them already.
+const OUTSIDE: u32 = 0
+const DONE: u32 = 4294967295
+
+fn place_absolutes(mut l: Layout, d: dom.Doc, f: Frame, border: dom.Edges, bars: dom.Point, mut out: Content) needs { dom.Text } {
+    let t = traits(l, f.node)
+    let within = dom.Rect { x: border.left, y: border.top, w: max(f.w - sum_x(border) - (f.edge.right - f.pad.right), 0.0), h: max(f.h - sum_y(border) - bars.y, 0.0) }
+    let who = Holders { absolute: if t & HOLDS_ABSOLUTE != 0 { f.node } else { OUTSIDE }, fixed: if t & HOLDS_FIXED != 0 { f.node } else { OUTSIDE } }
+    search_absolutes(mut l, d, f, within, f.node, who, mut out)
+}
+
+/// Bits of `Answer.is` for absolute boxes in `n` that are placed further out.
+fn leaks_of(l: Layout, n: u32, mode: Mode) -> u32 {
+    let c = l.cells[n.to_u64()]
+    if mode is .Place || c.placed.valid { return c.placed.answer.is & LEAKS }
+    for k in 0..3 { if c.asked[k].valid { return c.asked[k].answer.is & LEAKS } }
+    LEAKS
+}
+
+/// Whether insets decide where an absolute child of `holder` stands, and nothing has to be placed before to know that.
+fn stands_by_insets(l: Layout, s: dom.Style, holder: u32) -> bool {
+    (s.left is .Fixed(_) || s.right is .Fixed(_)) && (s.top is .Fixed(_) || s.bottom is .Fixed(_))
+        && (traits(l, holder) & GRID == 0 || s.column_start is .Auto && s.column_end is .Auto && s.row_start is .Auto && s.row_end is .Auto)
+}
+
+/// Goes down to every absolute box below `parent` that `f.node` has to place.
+fn search_absolutes(mut l: Layout, d: dom.Doc, f: Frame, within: dom.Rect, parent: u32, who: Holders, mut out: Content) needs { dom.Text } {
+    let n = d.nodes[parent.to_u64()].first
+    while n != dom.NONE {
+        let i = n.to_u64()
+        let t = l.cells[i].traits
+        if t & OUT != 0 {
+            let holder = if t & FIXED != 0 { who.fixed } else { who.absolute }
+            if holder != OUTSIDE && holder != DONE { place_absolute(mut l, d, f, within, n, holder, who, mut out) }
+            // Fixed boxes inside it may still be ours.
+            if holder != OUTSIDE && leaks_of(l, n, f.mode) & LEAKS_FIXED != 0 {
+                if who.fixed == OUTSIDE { out.is |= LEAKS_FIXED }
+                else if f.mode is .Measure { out.is |= UNSURE }
+                else if who.fixed != DONE {
+                    let x = l.cells[i].x + if holder == DONE { who.done_x } else { 0.0 }
+                    let y = l.cells[i].y + if holder == DONE { who.done_y } else { 0.0 }
+                    search_absolutes(mut l, d, f, within, n, Holders { absolute: DONE, fixed: who.fixed, x, y, done_x: x, done_y: y }, mut out)
+                }
+            }
+        }
+        else if t & INLINE != 0 {
+            let inner = who
+            if t & HOLDS_ABSOLUTE != 0 { inner.absolute = if layer_of(l, d, n) == f.node { n } else { DONE }; inner.done_x = who.x; inner.done_y = who.y }
+            search_absolutes(mut l, d, f, within, n, inner, mut out)
+        }
+        else if t & CONTENTS != 0 { search_absolutes(mut l, d, f, within, n, who, mut out) }
+        else if t & (HIDDEN | INLINE_LEVEL & ~ATOMIC) == 0 && leaks_of(l, n, f.mode) != 0 {
+            let inner = Holders { x: who.x + l.cells[i].x, y: who.y + l.cells[i].y, ..who }
+            if t & HOLDS_ABSOLUTE != 0 { inner.absolute = DONE; inner.done_x = inner.x; inner.done_y = inner.y }
+            if t & HOLDS_FIXED != 0 { inner.fixed = DONE }
+            search_absolutes(mut l, d, f, within, n, inner, mut out)
+        }
+        n = d.nodes[i].next
+    }
+}
+
+/// One axis of the room an absolute box gets.
+@derive(Copy) struct Stay {
+    /// The room between the insets, for the margin box. `to` is its end, and lies before `from` when they overlap.
+    from: f32 = 0.0, to: f32 = 0.0, size: f32 = 0.0
+    /// Whether the author gave the inset at the start and at the end.
+    start: bool = false, end: bool = false
+    /// Without either: which side of the box stands at its static position.
+    side: f32 = 0.0, at: f32 = 0.0
+}
+
+fn stay(s: dom.Style, start: dom.Size, end: dom.Size, from: f32, size: f32, at: f32, side: f32) -> Stay {
+    let a: f32 = 0.0
+    let b: f32 = 0.0
+    let has_a = false
+    let has_b = false
+    if start is .Fixed(v) { a = px(s, v, size); has_a = true }
+    if end is .Fixed(v) { b = px(s, v, size); has_b = true }
+    if has_a || has_b { return Stay { from: from + a, to: from + size - b, size: max(size - a - b, 0.0), start: has_a, end: has_b } }
+    // From the static position to the edge it grows towards.
+    let off = at - from
+    if side == 0.0 { Stay { from: at, size: max(size - off, 0.0), at, side } }
+    else if side == 1.0 { Stay { from, size: max(off, 0.0), at, side } }
+    else { let half = max(min(off, size - off), 0.0); Stay { from: at - half, size: 2.0 * half, at, side } }
+}
+
+/// Where a box of the size `size` begins. `limit`: the whole box it's placed in.
+fn settle_axis(p: Stay, size: f32, before: f32, after: f32, auto_before: bool, auto_after: bool, horizontal: bool, align: dom.Align, limit_from: f32, limit_size: f32) -> f32 {
+    if !p.start && !p.end { return p.at + if p.side == 0.0 { before } else if p.side == 1.0 { -size - after } else { snap((before - after - size) / 2.0) } }
+    if !p.end { return p.from + before }
+    if !p.start { return p.to - size - after }
+    let free = p.size - size - before - after
+    if auto_before && auto_after { return p.from + before + if free < 0.0 && horizontal { 0.0 } else { snap(free / 2.0) } }
+    if auto_before { return p.from + before + free }
+    if auto_after || align is .Auto | .Normal | .Stretch { return p.from + before }
+    let at = p.from + offset_of(align, free)
+    if free >= 0.0 { return at + before }
+    // It doesn't leave the containing block, or the room between the insets where that reaches further out.
+    let first = min(limit_from, p.from)
+    let last = max(limit_from + limit_size, p.from + p.size)
+    max(min(at, last - size - before - after), first) + before
+}
+
+fn place_absolute(mut l: Layout, d: dom.Doc, f: Frame, padding_box: dom.Rect, n: u32, holder: u32, who: Holders, mut out: Content) needs { dom.Text } {
+    let i = n.to_u64()
+    let t = l.cells[i].traits
+    let s = d.styles[i]
+    if f.mode is .Measure && (holder != f.node || !stands_by_insets(l, s, holder)) { out.is |= UNSURE; return }
+    let within = padding_box
+    if holder != f.node {
+        // An inline element: the area inside its borders.
+        let c = l.cells[holder.to_u64()].area
+        let b = borders(d.styles[holder.to_u64()])
+        within = dom.Rect { x: c.x + b.left, y: c.y + b.top, w: max(c.w - sum_x(b), 0.0), h: max(c.h - sum_y(b), 0.0) }
+    }
+    else if f.mode is .Place && l.cells[i].state & IN_AREA != 0 { within = l.cells[i].area }
+
+    let x = stay(s, s.left, s.right, within.x, within.w, who.x + l.cells[i].static_x, l.cells[i].side_x)
+    let y = stay(s, s.top, s.bottom, within.y, within.h, who.y + l.cells[i].static_y, l.cells[i].side_y)
+    let space = Space { w: x.size, h: y.size, base_w: within.w, base_h: within.h, how: FIT_W }
+    // What the parent says about its items only counts for the static position.
+    let justify = s.justify_self
+    let align = s.align_self
+    // Between two insets, boxes fill the room, unless they have a size of their own.
+    let fills_x = x.start && x.end && justify is .Auto | .Normal | .Stretch
+    let fills_y = y.start && y.end && align is .Auto | .Normal | .Stretch
+    if t & REPLACED == 0 {
+        if fills_y { space.how |= FILL_H }
+        if fills_x { space.how = (space.how & ~FIT_W) | FILL_W }
+        if t & RATIO != 0 && s.height is .Auto {
+            let pad = plus(borders(s), paddings(s, within.w))
+            // The ratio decides about one axis: the width when only the height fills the room, else the height.
+            if fills_x && !(align is .Stretch) { space.how &= ~FILL_H }
+            let w = used_width(mut l, d, n, space, pad, widening(d, n, resting_bars(s, t, d.scale).x))
+            if space.how & FILL_H != 0 { w = max(w, automatic_width(mut l, d, n, space, pad)) }
+            space = Space { w, how: EXACT_W | if align is .Stretch { space.how & FILL_H } else { 0 }, ..space }
+        }
+        else if t & RATIO != 0 && known(border_box(s, s.height, within.h, 0.0)) {
+            if fills_x { space.how = (space.how & ~FILL_W) | FIT_W }
+            if s.width is .Fixed(_) {
+                let pad = plus(borders(s), paddings(s, within.w))
+                let w = max(used_width(mut l, d, n, space, pad, widening(d, n, resting_bars(s, t, d.scale).x)), automatic_width(mut l, d, n, space, pad))
+                space = Space { w, how: EXACT_W, ..space }
+            }
+        }
+    }
+    let a = lay(mut l, d, n, space, f.mode)
+    let m = margins(s, within.w)
+    let at_x = settle_axis(x, a.w, m.left, m.right, is_auto(s.margin_left), is_auto(s.margin_right), true, justify, within.x, within.w)
+    let at_y = settle_axis(y, a.h, m.top, m.bottom, is_auto(s.margin_top), is_auto(s.margin_bottom), false, align, within.y, within.h)
+    if f.mode is .Place { put(mut l, f.node, n, at_x, at_y); l.moved.push(n) }
+    out.is |= a.is & UNSURE
+    // What is fixed to the window doesn't scroll.
+    if t & FIXED != 0 && f.node == dom.ROOT { return }
+    out.reach(at_x, at_y, a)
+}
+
+/// The smallest width of an absolute box with an aspect ratio and a height that is known, even if it has a `width`.
+fn automatic_width(mut l: Layout, d: dom.Doc, n: u32, space: Space, pad: dom.Edges) -> f32 needs { dom.Text } {
+    let s = d.styles[n.to_u64()]
+    let t = traits(l, n)
+    if !(s.min_width is .Auto) || !keeps_content(t) { return 0.0 }
+    let high = border_box(s, s.max_width, space.base_w, sum_x(pad))
+    let w = wants(mut l, d, n, space, pad, widening(d, n, resting_bars(s, t, d.scale).x), false).min
+    if known(high) { min(w, high) } else { w }
+}
+
+/// How a flex or grid child is aligned vertically (flex: across the main axis).
+fn align_of(d: dom.Doc, parent: u32, n: u32) -> dom.Align {
+    let own = d.styles[n.to_u64()].align_self
+    if own is .Auto { d.styles[parent.to_u64()].align_items } else { own }
+}

@@ -1,0 +1,1 @@
+globalThis.customElements??={get(){},define(){}};globalThis.URLSearchParams??=class{};globalThis.URL??=class{};globalThis.structuredClone??=x=>JSON.parse(JSON.stringify(x));globalThis.AbortController??=class{constructor(){this.signal={addEventListener(){}}}abort(){}};

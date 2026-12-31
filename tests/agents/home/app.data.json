@@ -1,0 +1,32 @@
+{
+  "family": "Moreau", "time": "21:40", "activeSceneId": "evening",
+  "rooms": [
+    { "id": "living", "name": "Living room", "temperature": 21.4, "humidity": 0.44 }, { "id": "kitchen", "name": "Kitchen", "temperature": 22.1, "humidity": 0.51 },
+    { "id": "bedroom", "name": "Bedroom", "temperature": 18.2, "humidity": 0.47 }, { "id": "study", "name": "Study under the roof", "temperature": 19.6, "humidity": 0.39 },
+    { "id": "outside", "name": "Entrance and garage", "temperature": 3.5, "humidity": 0.82 }
+  ],
+  "devices": [
+    { "id": "l1", "roomId": "living", "name": "Ceiling", "kind": "light", "on": false, "level": 0.8, "coldness": 0.4 },
+    { "id": "l2", "roomId": "living", "name": "Reading lamp", "kind": "light", "on": true, "level": 0.35, "coldness": 0.1 },
+    { "id": "l3", "roomId": "living", "name": "Shelves", "kind": "light", "on": true, "level": 0.2, "coldness": 0.2 },
+    { "id": "t1", "roomId": "living", "name": "Heating", "kind": "thermostat", "mode": "heat", "target": 21.5 },
+    { "id": "b1", "roomId": "living", "name": "Garden window", "kind": "blind", "open": 0, "target": 0 },
+    { "id": "l4", "roomId": "kitchen", "name": "Worktop", "kind": "light", "on": true, "level": 0.6, "coldness": 0.7 },
+    { "id": "l5", "roomId": "kitchen", "name": "Table", "kind": "light", "on": true, "level": 0.35, "coldness": 0.15 },
+    { "id": "t2", "roomId": "kitchen", "name": "Heating", "kind": "thermostat", "mode": "off", "target": 19 },
+    { "id": "l6", "roomId": "bedroom", "name": "Bedside, left", "kind": "light", "on": false, "level": 0.25, "coldness": 0 },
+    { "id": "l7", "roomId": "bedroom", "name": "Bedside, right", "kind": "light", "on": false, "level": 0.25, "coldness": 0 },
+    { "id": "t3", "roomId": "bedroom", "name": "Heating", "kind": "thermostat", "mode": "heat", "target": 17 },
+    { "id": "b2", "roomId": "bedroom", "name": "Street window", "kind": "blind", "open": 0.3, "target": 0.3 },
+    { "id": "l8", "roomId": "study", "name": "Desk", "kind": "light", "on": true, "level": 0.9, "coldness": 0.85 },
+    { "id": "t4", "roomId": "study", "name": "Air conditioning", "kind": "thermostat", "mode": "cool", "target": 23 },
+    { "id": "b3", "roomId": "study", "name": "Roof window", "kind": "blind", "open": 1, "target": 1 },
+    { "id": "front-door", "roomId": "outside", "name": "Front door", "kind": "lock", "locked": true, "battery": 0.78 },
+    { "id": "garage-door", "roomId": "outside", "name": "Garage door", "kind": "lock", "locked": false, "battery": 0.09 },
+    { "id": "l9", "roomId": "outside", "name": "Porch", "kind": "light", "on": true, "level": 1, "coldness": 0.3 }
+  ],
+  "scenes": [
+    { "id": "morning", "name": "Good morning", "hue": 45 }, { "id": "evening", "name": "Evening", "hue": 25 },
+    { "id": "movie", "name": "Movie night", "hue": 265 }, { "id": "away", "name": "Nobody home", "hue": 200 }
+  ]
+}

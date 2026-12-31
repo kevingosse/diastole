@@ -1,0 +1,170 @@
+/// What the agent's tools can ask a running app: the control pipe's requests, without the pipe.
+namespace core
+
+/// What only the host knows, for the answers.
+pub struct Window { pub width: f64, pub height: f64, pub scale: f64, pub backend: str }
+
+/// A measurement that waits for the end of its quiet part.
+struct Perf { number: u64, asker: Asker, ms: f64, began: f64 = 0.0, cpu_ms: Option<f64> = .None }
+
+/// The value that a share of all values doesn't exceed. The list must be sorted.
+fn percentile(sorted: [f64], share: f64) -> f64 {
+    if sorted.len == 0 { return 0.0 }
+    sorted[((sorted.len - 1).to_f64() * share).ceil().to_u64()]
+}
+
+/// Relative paths would depend on where the app was started.
+fn is_absolute(path: str) -> bool {
+    if std.path.host_flavor() is .Windows { std.path.is_fully_qualified_win(path) } else { std.path.is_abs_in(.Posix, path) }
+}
+
+/// `fields`: JSON members after "id" and "ok", without the braces around them.
+fn Session.answer_fields(mut s: Session, asker: Asker, ok: bool, fields: [u8]) {
+    if asker.client == 0 { return }
+    let line = std.bytes.of_str("{\"id\":")
+    line.push_bytes(asker.id)
+    line.push_str(",\"ok\":$ok")
+    if fields.len != 0 { line.push(',') }
+    line.push_bytes(fields)
+    line.push('}')
+    s.effects.push(Effect { what: .Answer, number: asker.client, text: line })
+}
+fn Session.answer_ok(mut s: Session, asker: Asker, move members: Vec<Member>) {
+    let text = object(members).to_bytes()
+    s.answer_fields(asker, true, text.view_of()[1..text.len() - 1])
+}
+fn Session.answer_error(mut s: Session, asker: Asker, why: str) {
+    let text = object([member("error", Json.of(why))]).to_bytes()
+    s.answer_fields(asker, false, text.view_of()[1..text.len() - 1])
+}
+
+/// A request to change the UI has ended.
+fn Session.finish(mut s: Session, kind: JobKind, asker: Asker, move o: Outcome) {
+    if asker.client == 0 { return }
+    if kind != .Push && !o.swapped { s.answer_error(asker, o.reason); return }
+    let swapped = o.swapped
+    let fields: Vec<Member> = [
+        member("package", Json.of(o.package)), member("reason", Json.of(o.reason)), member("ms", Json.number(o.ms))
+        member("stateReset", Json.truth(o.state_reset)), member("log", Json.List { items: o.log })
+    ]
+    if kind == .Push { fields.push(member("result", Json.of(if swapped { "swapped" } else { "rejected" }))) }
+    s.answer_ok(asker, fields)
+}
+
+/// One request, one JSON object. `streams`: the current values of all streams, in the contract's order.
+pub fn Session.control(mut s: Session, client: u64, line: [u8], window: Window, streams: [f32]) {
+    let asker = Asker { client, id: no_state() }
+    let request = parse_json(line) catch { e => { s.answer_error(asker, "the request isn't a JSON object: ${e.text()}"); return } }
+    if request.find("id") is .Some(id) { asker.id = id.to_bytes() }
+    if !request.is_object() { s.answer_error(asker, "the request isn't a JSON object"); return }
+    let op = request.text("op")
+    let path = request.text("path")
+    match op {
+        "info" => s.answer_info(asker, window)
+        "push" => if is_absolute(path) { s.push(path, asker) } else { s.answer_error(asker, "'path' must be the full path of a package") }
+        "reset" => s.reset("asked for through the control pipe", asker)
+        "rollback" => if !s.rollback("asked for through the control pipe", asker.clone()) { s.answer_error(asker, "there is no earlier UI") }
+        "pull" => {
+            if s.live == 0 { s.answer_error(asker, "no UI is running"); return }
+            let i = s.at(s.live)
+            let id = s.uis[i].package.id.clone()
+            let file = if s.uis[i].builtin { s.builtin_ui.clone() } else { s.library.file(id) }
+            s.answer_ok(asker, [member("path", Json.of(file)), member("package", Json.of(id))])
+        }
+        "data" => s.answer_data(asker, streams)
+        "state" => s.ask_state(asker)
+        "log" => s.answer_log(asker, request.num("since"))
+        "capture" => if is_absolute(path) { s.capture(path, asker) } else { s.answer_error(asker, "'path' must be the full path of the picture to write") }
+        "perf" => {
+            // Counting frames makes the UI draw all the time, even if it has nothing to do. So look at the processor first.
+            s.request_number += 1
+            s.perfs.push(Perf { number: s.request_number, asker, ms: request.num("ms", 1000.0).clamp(100.0, 60000.0) })
+            s.effects.push(Effect { what: .AskUsage, number: s.request_number })
+        }
+        _ => s.answer_error(asker, "unknown op '$op'")
+    }
+}
+
+/// "current" and "history" for the tools.
+fn Session.answer_info(mut s: Session, asker: Asker, window: Window) {
+    let current = Json.Null
+    if s.live != 0 {
+        let u: view Ui = s.uis[s.at(s.live)]
+        let status = "builtin"
+        if !u.builtin { status = if s.library.find(u.package.id) is .Some(i) { s.library.entries[i].status.text() } else { "new" } }
+        current = entry_json(u.package.id, u.package.name, u.package.created, status, s.live_failure)
+    }
+    let history = [entry_json(e.id, e.name, e.created, e.status.text(), e.reason) for e in s.library.entries]
+    s.answer_ok(asker, [
+        member("current", current), member("history", Json.List { items: history }), member("app", Json.of(s.app_id))
+        member("contract", s.contract.json.clone())
+        member("size", Json.List { items: [Json.number(rounded(window.width, 100.0)), Json.number(rounded(window.height, 100.0))] })
+        member("scale", Json.number(window.scale)), member("backend", Json.of(window.backend))
+    ])
+}
+
+fn Session.answer_data(mut s: Session, asker: Asker, streams: [f32]) {
+    let fields = std.bytes.of_str("\"data\":")
+    fields.push_bytes(all_data(s.desk))
+    fields.push_str(",\"streams\":")
+    let all: Vec<Member> = []
+    for stream in s.contract.streams {
+        let items: Vec<Json> = []
+        for i in stream.offset..stream.offset + stream.length { if i < streams.len { items.push(Json.number(rounded(streams[i].to_f64(), 1e6))) } }
+        all.push(member(stream.name, Json.List { items }))
+    }
+    object(all).write(mut fields)
+    s.answer_fields(asker, true, fields)
+}
+
+fn Session.answer_log(mut s: Session, asker: Asker, since: f64) {
+    let lines: Vec<Json> = []
+    let last = since
+    let oldest = if s.log_number > MOST_LOG_LINES { s.log_number - MOST_LOG_LINES } else { 0 }
+    for l in s.log {
+        if l.number <= oldest { continue }
+        last = l.number.to_f64()
+        if last <= since { continue }
+        lines.push(object([
+            member("n", Json.number(last)), member("l", Json.of(l.level)), member("m", Json.of(l.text))
+            member("ui", if l.package.is_empty() { Json.Null } else { Json.of(l.package) })
+            member("ago", Json.number((s.now - l.at).round()))
+        ]))
+    }
+    s.answer_ok(asker, [member("log", Json.List { items: lines }), member("last", Json.number(last))])
+}
+
+/// Processor time since the start and private memory, of the app and everything that draws its UI. `asleep`: the screens are off
+/// or the computer is locked, so the system takes hardly any frames from anybody.
+pub fn Session.usage(mut s: Session, number: u64, cpu_ms: f64, memory_mb: f64, asleep: bool) {
+    let .Some(i) = s.perfs.find_index({ p => p.number == number }) else { return }
+    let quiet = s.perfs[i].ms * 0.6
+    let .Some(before) = s.perfs[i].cpu_ms else {
+        s.perfs[i].cpu_ms = .Some(cpu_ms)
+        s.perfs[i].began = s.now
+        s.effects.push(Effect { what: .AskUsage, number, value: quiet })
+        return
+    }
+    let .Some(p) = s.perfs.try_remove(i) else { return }
+    let cpu = rounded((cpu_ms - before).max(0.0) / (s.now - p.began).max(1.0) * 100.0, 10.0)
+    s.measure(p.ms - quiet, cpu, rounded(memory_mb, 10.0), asleep, p.asker)
+}
+
+/// The time between frames, in ms.
+pub fn Session.measured(mut s: Session, number: u64, frames: [f64], error: str) {
+    let .Some(i) = s.requests.find_index({ r => r.number == number }) else { return }
+    let .Some(r) = s.requests.try_remove(i) else { return }
+    if !error.is_empty() { s.answer_error(r.asker, error); return }
+    let .Frames { cpu, memory, asleep } = r.want else { return }
+    let sorted = frames.to_vec()
+    let sum = 0.0
+    for f in sorted { sum += f }
+    sorted.sort_by { (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let answer: Vec<Member> = [
+        member("fps", Json.number(if sum > 0.0 { rounded(1000.0 * frames.len.to_f64() / sum, 10.0) } else { 0.0 }))
+        member("frameMsMedian", Json.number(rounded(percentile(sorted, 0.5), 100.0))), member("frameMsP95", Json.number(rounded(percentile(sorted, 0.95), 100.0)))
+        member("cpuPercent", Json.number(cpu)), member("memoryMB", Json.number(memory))
+    ]
+    if asleep { answer.push(member("screensAsleep", Json.truth(true))) }
+    s.answer_ok(r.asker, answer)
+}

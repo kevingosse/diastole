@@ -1,0 +1,2 @@
+// Swap the whole UI repeatedly inside one VM: unmount, mount again; shows whether memory grows and how long one swap takes.
+const P=globalThis.print||console.log,now=__real;const T=[];for(let i=0;i<60;i++){const a=now();if(globalThis.__cur)__un(__cur);globalThis.__cur=__go();__flush();T.push(now()-a);__frame(16.67);__flush()}T.sort((a,b)=>a-b);P('swap in one VM: median '+T[30].toFixed(1)+' ms, max '+T[59].toFixed(1)+' ms');

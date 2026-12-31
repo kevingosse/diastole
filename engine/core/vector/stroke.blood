@@ -1,0 +1,414 @@
+/// Strokes: the outline of what a pen of some width leaves behind along a path.
+///
+/// The outline goes down one side of the way and back up the other. Where both sides overlap, or where the inner side
+/// of a tight turn runs backwards, it is arranged so that every part still goes round in the same direction. So the
+/// non-zero rule fills exactly what the pen has touched, without holes.
+namespace vector
+
+/// How a path is stroked. All lengths are in the path's own units.
+@derive(Eq, Show) pub struct Stroke {
+    pub width: f32 = 1.0
+    pub cap: dom.Cap = .Butt
+    pub join: dom.Join = .Miter
+    /// Miters longer than this many widths become bevels.
+    pub miter_limit: f32 = 4.0
+    /// Lengths of dashes and gaps in turn. An odd number of them counts twice.
+    pub dashes: Vec<f32> = []
+    pub dash_offset: f32 = 0.0
+    /// Whether a subpath without length gets its caps, as in SVG. A canvas draws nothing there.
+    pub dots: bool = true
+}
+
+/// What strokes are made with. It keeps its memory.
+priv struct StrokeWork {
+    priv skeleton: Skeleton = Skeleton {}
+    priv pattern: Pattern = Pattern {}
+    priv dash: Skeleton = Skeleton {}
+    priv pen: Pen = Pen {}
+}
+
+/// The outline of `p` stroked with `s`, to be filled with the non-zero rule. It is fine enough to be drawn with up to
+/// `scale` pixels per unit.
+pub fn Path.stroke(p: Path, s: Stroke, scale: f32) -> Path {
+    let out = Path {}
+    p.stroke_into(s, scale, mut out)
+    out
+}
+
+/// Like `stroke`, but replaces what is in `out` and keeps its memory.
+pub fn Path.stroke_into(p: Path, s: Stroke, scale: f32, mut out: Path) {
+    let spare = std.mem.replace(mut out.spare, .None) ?? std.Box.new(StrokeWork {})
+    let work = spare.take()
+    stroke_with(mut work, p, s, Precision { scale, chord: CHORD / scale }, mut out)
+    spare.set(move work)
+    out.spare = .Some(spare)
+}
+
+/// Like `fill`, for what a pen leaves behind along `p`. The pen is transformed too: a wide scale makes wide strokes.
+pub fn stroke(p: Path, s: Stroke, m: dom.Affine, within: Clip, mut out: Mask) {
+    let outline = std.mem.replace(mut out.outline, Path {})
+    let work = std.mem.replace(mut out.stroke, StrokeWork {})
+    outline.clear()
+    if visible_area(s, m, within) is .Some(area) {
+        // Chromium uses the longer one of both axes for its dashes.
+        let axis = most(hypot(m.a, m.b), hypot(m.c, m.d))
+        stroke_with(mut work, p, s, Precision { scale: largest_scale(m), chord: CHORD / axis, visible: .Some(area) }, mut outline)
+    }
+    fill(outline, m, .NonZero, within, mut out)
+    out.outline = outline
+    out.stroke = work
+}
+
+/// How much longer `m` makes a line in the direction where it does so the most.
+pub fn largest_scale(m: dom.Affine) -> f32 {
+    let x = m.a * m.a + m.b * m.b
+    let y = m.c * m.c + m.d * m.d
+    let across = m.a * m.c + m.b * m.d
+    (0.5 * (x + y + ((x - y) * (x - y) + 4.0 * across * across).sqrt())).sqrt()
+}
+
+/// Where in the units of the path something has to be to leave a visible stroke. None if nothing can.
+priv fn visible_area(s: Stroke, m: dom.Affine, c: Clip) -> Option<Area> {
+    let .Some(back) = m.inverse() else { return .None }
+    let box = transform_box(Bounds { x0: c.x0.to_f32(), y0: c.y0.to_f32(), x1: c.x1.to_f32(), y1: c.y1.to_f32() }, back)
+    // Square caps reach out by 1.5 half widths, miters by up to their limit.
+    let reach = s.width.to_f64() * 0.5 * (if s.join is .Miter { s.miter_limit.to_f64().max(1.5) } else { 1.5 })
+    if !both_finite(box.x1 - box.x0, box.y1 - box.y0) || !reach.is_finite() { return .None }
+    .Some(Area { x0: box.x0.to_f64() - reach, y0: box.y0.to_f64() - reach, x1: box.x1.to_f64() + reach, y1: box.y1.to_f64() + reach })
+}
+
+@derive(Copy) priv struct Precision {
+    /// Pixels per unit.
+    priv scale: f32
+    /// See `Detail.chord`. 0 gives exact dashes.
+    priv chord: f32
+    /// What is outside may be coarse or missing.
+    priv visible: Option<Area> = .None
+    /// How far a curve may bulge out over a step, in pixels.
+    priv bulge: f32 = BULGE
+}
+
+/// How far, in pixels, the chords may be from a curve that Chromium measures dashes with.
+priv const CHORD: f32 = 0.5
+
+/// In outlines with more points than this, round joins and caps get as few as possible.
+priv const MANY_POINTS: u64 = 2_000_000
+
+/// Coordinates beyond this could overflow on the way. It's far more than any screen can show.
+priv const FARTHEST: f32 = 1000000000000000.0
+
+/// Replaces `out` with the outline of a stroke.
+priv fn stroke_with(mut work: StrokeWork, p: Path, s: Stroke, how: Precision, mut out: Path) {
+    out.clear()
+    let scale = how.scale
+    let far = most(most(p.hull.x1, -p.hull.x0), most(p.hull.y1, -p.hull.y0))
+    if !(s.width > 0.0 && s.width < FARTHEST && scale > 0.0 && scale.is_finite() && far < FARTHEST) { return }
+    let half = s.width.to_f64() * 0.5
+    let bulge = how.bulge.to_f64() / scale.to_f64()
+    let limit = s.miter_limit.to_f64()
+    work.pen.half = half
+    work.pen.fan = (8.0 * bulge / half).sqrt().clamp(0.002, 1.05)
+    work.pen.gentle = (2.0 * bulge / half).sqrt().min(0.2)
+    work.pen.cap = s.cap
+    work.pen.join = s.join
+    // A miter is 1 / cos(turn / 2) widths long.
+    work.pen.miter_cos = if limit >= 1.0 { 2.0 / (limit * limit) - 1.0 } else { 2.0 }
+    read_pattern(mut work.pattern, s.dashes, s.dash_offset)
+    let dashed = work.pattern.lengths.len() > 0
+    let detail = Detail { bulge, half, tiny: 1.0 / 4096.0 / scale.to_f64(), visible: how.visible, chord: if dashed { how.chord.to_f64() } else { 0.0 } }
+    if !draw_subpaths(mut work, p, s.dots, detail, mut out) {
+        // Too many dashes make a solid line, like in Chromium.
+        work.pattern.lengths.clear()
+        work.pen.split.pieces.clear()
+        out.clear()
+        draw_subpaths(mut work, p, s.dots, detail, mut out)
+    }
+    if !both_finite(out.hull.x1 - out.hull.x0, out.hull.y1 - out.hull.y0) { out.clear() }
+}
+
+/// Strokes one subpath after the other. Gives up and returns false when there are more dashes than `MAX_DASHES`.
+priv fn draw_subpaths(mut work: StrokeWork, p: Path, dots: bool, d: Detail, mut out: Path) -> bool {
+    work.pen.from = 0
+    work.skeleton.stepped = 0
+    let dashes = 0.0
+    let at: u64 = 0
+    let n = p.ops.len()
+    for k in 0..n {
+        let op = p.ops[k]
+        if op is .Move { start_way(mut work.skeleton, p.xs[at], p.ys[at]) }
+        at += add_segment(mut work.skeleton, p, op, at, d)
+        if !work.skeleton.drawn || !(op is .Close || k + 1 == n || p.ops[k + 1] is .Move) { continue }
+        if work.pattern.lengths.len() > 0 {
+            dashes += work.skeleton.length / work.pattern.total * (work.pattern.lengths.len() / 2).to_f64()
+            if !(dashes < MAX_DASHES) { return false }
+        }
+        draw(mut work, dots, d.visible, mut out)
+    }
+    true
+}
+
+/// Strokes the subpath in `work.skeleton`.
+priv fn draw(mut work: StrokeWork, dots: bool, visible: Option<Area>, mut out: Path) {
+    if work.skeleton.nodes.len() < 2 {
+        if dots { work.pen.dot(work.skeleton.nodes[0].x, work.skeleton.nodes[0].y, mut out) }
+        return
+    }
+    let closed = work.skeleton.closed
+    // A dash that is long enough for a whole closed subpath leaves it closed.
+    let whole = closed && work.pattern.first % 2 == 0 && work.pattern.left >= work.skeleton.length
+    if work.pattern.lengths.len() > 0 && !whole {
+        draw_dashes(mut work, visible, mut out)
+    } else if closed {
+        work.pen.ring(work.skeleton, mut out)
+    } else {
+        work.pen.line(work.skeleton, mut out)
+    }
+}
+
+priv fn draw_dash(mut pen: Pen, dash: Skeleton, mut out: Path) {
+    if dash.nodes.len() < 2 { pen.dot(dash.nodes[0].x, dash.nodes[0].y, mut out) } else { pen.line(dash, mut out) }
+}
+
+/// Makes the outline of one way after the other.
+priv struct Pen {
+    /// Where the current outline starts in the path it is added to.
+    priv from: u64 = 0
+    /// The right side of the current outline. It is added backwards at the end.
+    priv right_x: Vec<f32> = [], priv right_y: Vec<f32> = []
+    priv half: f64 = 0.5
+    /// The largest angle between two points on a round join or cap.
+    priv fan: f64 = 0.5
+    /// Up to this angle, joins of every kind look the same.
+    priv gentle: f64 = 0.0
+    priv cap: dom.Cap = .Butt
+    priv join: dom.Join = .Miter
+    /// The cosine of the sharpest turn that still gets a miter.
+    priv miter_cos: f64 = 0.0
+    /// Makes pieces instead of outlines when it is on.
+    priv split: Splitter = Splitter {}
+}
+
+/// A point without direction. Its caps aren't turned then.
+priv fn Pen.dot(mut pen: Pen, x: f64, y: f64, mut out: Path) {
+    if pen.split.on {
+        split_dot(mut pen, x, y)
+        return
+    }
+    let r = pen.half
+    match pen.cap {
+        .Butt => return
+        .Square => {
+            pen.put(mut out, true, x - r, y - r)
+            pen.put(mut out, true, x + r, y - r)
+            pen.put(mut out, true, x + r, y + r)
+            pen.put(mut out, true, x - r, y + r)
+        }
+        .Round => {
+            pen.put(mut out, true, x + r, y)
+            pen.fan(mut out, true, x, y, 1.0, 0.0, std.f64.TAU)
+        }
+    }
+    pen.end(mut out)
+}
+
+/// The outline of an open way: along the left side, round the end, back on the right side, round the start.
+priv fn Pen.line(mut pen: Pen, way: Skeleton, mut out: Path) {
+    if pen.split.on {
+        split_way(mut pen, way)
+        return
+    }
+    let n = way.nodes.len()
+    let a = way.nodes[0]
+    let b = way.nodes[n - 1]
+    pen.sides(mut out, a.x, a.y, a.out_x, a.out_y, pen.half, pen.half)
+    pen.step(way, 0, 1, mut out)
+    for k in 1..n - 1 {
+        pen.pass(way, k - 1, k, k + 1, mut out)
+        pen.step(way, k, k + 1, mut out)
+    }
+    pen.sides(mut out, b.x, b.y, b.in_x, b.in_y, pen.half, pen.half)
+    pen.end_cap(mut out, b.x, b.y, b.in_x, b.in_y)
+    pen.back(mut out)
+    pen.end_cap(mut out, a.x, a.y, -a.out_x, -a.out_y)
+    pen.end(mut out)
+}
+
+/// The two outlines of a closed way, one for each side.
+priv fn Pen.ring(mut pen: Pen, way: Skeleton, mut out: Path) {
+    if pen.split.on {
+        split_way(mut pen, way)
+        return
+    }
+    let n = way.nodes.len()
+    for k in 0..n {
+        let after = if k + 1 == n { 0u64 } else { k + 1 }
+        pen.pass(way, if k == 0 { n - 1 } else { k - 1 }, k, after, mut out)
+        pen.step(way, k, after, mut out)
+    }
+    pen.end(mut out)
+    pen.back(mut out)
+    pen.end(mut out)
+}
+
+/// Adds a point to one of the two sides.
+@inline priv fn Pen.put(mut pen: Pen, mut out: Path, left: bool, x: f64, y: f64) {
+    if left {
+        out.xs.push(x.to_f32())
+        out.ys.push(y.to_f32())
+    } else {
+        pen.right_x.push(x.to_f32())
+        pen.right_y.push(y.to_f32())
+    }
+}
+
+/// A point on each side of (`x`, `y`), for a way in the direction (`ux`, `uy`).
+@inline priv fn Pen.sides(mut pen: Pen, mut out: Path, x: f64, y: f64, ux: f64, uy: f64, left: f64, right: f64) {
+    pen.put(mut out, true, x + uy * left, y - ux * left)
+    pen.put(mut out, false, x - uy * right, y + ux * right)
+}
+
+/// Adds the right side from its end to its start.
+priv fn Pen.back(mut pen: Pen, mut out: Path) {
+    let n = pen.right_x.len()
+    for k in 1..=n {
+        out.xs.push(pen.right_x[n - k])
+        out.ys.push(pen.right_y[n - k])
+    }
+    pen.right_x.clear()
+    pen.right_y.clear()
+}
+
+/// Closes the current outline.
+priv fn Pen.end(mut pen: Pen, mut out: Path) {
+    end_contour(mut out, pen.from)
+    pen.from = out.xs.len()
+}
+
+/// The points between the left and the right side at the end of a way that arrives in the direction (`ux`, `uy`).
+priv fn Pen.end_cap(mut pen: Pen, mut out: Path, x: f64, y: f64, ux: f64, uy: f64) {
+    let r = pen.half
+    match pen.cap {
+        .Butt => {}
+        .Square => {
+            pen.put(mut out, true, x + (ux + uy) * r, y + (uy - ux) * r)
+            pen.put(mut out, true, x + (ux - uy) * r, y + (uy + ux) * r)
+        }
+        .Round => pen.fan(mut out, true, x, y, uy, -ux, std.f64.PI)
+    }
+}
+
+/// Points on a circle around (`x`, `y`), between the direction (`nx`, `ny`) and the one that is `angle` further.
+priv fn Pen.fan(mut pen: Pen, mut out: Path, left: bool, x: f64, y: f64, nx: f64, ny: f64, angle: f64) {
+    let fine = if out.xs.len() > MANY_POINTS { 1.05 } else { pen.fan }
+    let n = (angle.abs() / fine).ceil().max(1.0)
+    let step = angle / n
+    let (sin, cos) = step.sin_cos()
+    // Straight lines between points on the circle cut off a bit. A slightly larger radius makes up for it.
+    let r = pen.half * (1.0 + step * step / 12.0)
+    let ux = nx
+    let uy = ny
+    for _ in 1..n.to_u64() {
+        let next = ux * cos - uy * sin
+        uy = uy * cos + ux * sin
+        ux = next
+        pen.put(mut out, left, x + ux * r, y + uy * r)
+    }
+}
+
+/// Adds what the way needs at the node `k`.
+priv fn Pen.pass(mut pen: Pen, way: Skeleton, before: u64, k: u64, after: u64, mut out: Path) {
+    let a = way.nodes[before]
+    let b = way.nodes[k]
+    let c = way.nodes[after]
+    if !(b.turn is .Smooth) {
+        // How much of a straight line there is on either side: 0 next to a curve.
+        let line_before = if a.out_x == b.in_x && a.out_y == b.in_y { way_between(way, before, k) } else { 0.0 }
+        let line_after = if b.out_x == c.in_x && b.out_y == c.in_y { way_between(way, k, after) } else { 0.0 }
+        pen.join(b, line_before, line_after, mut out)
+        return
+    }
+    // Like in `Outline.cubic`: moving the points away from the centre of the curve by 1/12 of radius * turn^2 keeps the
+    // area right.
+    let turn = 0.5 * (a.out_x * b.in_y - a.out_y * b.in_x + b.out_x * c.in_y - b.out_y * c.in_x)
+    let length = 0.5 * (way_between(way, before, k) + way_between(way, k, after))
+    let left = pen.half + turn * (length + pen.half * turn) / 12.0
+    let right = pen.half - turn * (length - pen.half * turn) / 12.0
+    pen.sides(mut out, b.x, b.y, b.in_x, b.in_y, left, right)
+}
+
+/// Adds both sides of a corner. `line_before` and `line_after` are the lengths of the straight lines that meet there, or
+/// 0 for curves.
+priv fn Pen.join(mut pen: Pen, b: Node, line_before: f64, line_after: f64, mut out: Path) {
+    let r = pen.half
+    let cos = b.in_x * b.out_x + b.in_y * b.out_y
+    let sin = b.in_x * b.out_y - b.in_y * b.out_x
+    // To the left of the way before and after, and where the lines on that side would meet.
+    let ax = b.in_y * r
+    let ay = -b.in_x * r
+    let bx = b.out_y * r
+    let by = -b.out_x * r
+    let meets = cos > -0.999999
+    let mx = if meets { (ax + bx) / (1.0 + cos) } else { 0.0 }
+    let my = if meets { (ay + by) / (1.0 + cos) } else { 0.0 }
+    if cos > 0.0 && sin.abs() <= pen.gentle {
+        pen.put(mut out, true, b.x + mx, b.y + my)
+        pen.put(mut out, false, b.x - mx, b.y - my)
+        return
+    }
+    // The left side is the outer one in a right turn.
+    let left = sin >= 0.0
+    let side = if left { 1.0 } else { -1.0 }
+    if pen.join is .Round || b.turn is .Tip {
+        pen.put(mut out, left, b.x + ax * side, b.y + ay * side)
+        pen.fan(mut out, left, b.x, b.y, b.in_y * side, -b.in_x * side, sin.abs().atan2(cos) * side)
+        pen.put(mut out, left, b.x + bx * side, b.y + by * side)
+    } else if pen.join is .Miter && meets && cos >= pen.miter_cos {
+        // The tip is in line with straight neighbours, but not with the last step of a curve.
+        if line_before == 0.0 { pen.put(mut out, left, b.x + ax * side, b.y + ay * side) }
+        pen.put(mut out, left, b.x + mx * side, b.y + my * side)
+        if line_after == 0.0 { pen.put(mut out, left, b.x + bx * side, b.y + by * side) }
+    } else {
+        pen.put(mut out, left, b.x + ax * side, b.y + ay * side)
+        pen.put(mut out, left, b.x + bx * side, b.y + by * side)
+    }
+    if meets && r * sin.abs() <= 0.5 * line_before.min(line_after) * (1.0 + cos) {
+        // The inner sides meet before they reach the ends of their lines.
+        pen.put(mut out, !left, b.x - mx * side, b.y - my * side)
+    } else {
+        // Both overlap. Going through the corner itself keeps the direction of each.
+        pen.put(mut out, !left, b.x - ax * side, b.y - ay * side)
+        pen.put(mut out, !left, b.x, b.y)
+        pen.put(mut out, !left, b.x - bx * side, b.y - by * side)
+    }
+}
+
+/// Adds what is needed between two nodes. That is nothing, unless the way turns so tightly that its inner side runs
+/// backwards.
+///
+/// Then the lines across the way at both nodes cross each other, on the inner side at a point c. Seen from there, the
+/// outer triangle goes round in the right direction, but the inner one, from a to b, in the wrong one. The detour
+/// a, c, b, a, c, b adds it twice in the right direction, so that once is left.
+priv fn Pen.step(mut pen: Pen, way: Skeleton, from: u64, to: u64, mut out: Path) {
+    let a = way.nodes[from]
+    let b = way.nodes[to]
+    let turn = a.out_x * b.in_y - a.out_y * b.in_x
+    if turn == 0.0 { return }
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let ahead = 0.5 * (dx * (a.out_x + b.in_x) + dy * (a.out_y + b.in_y))
+    if ahead >= pen.half * turn.abs() { return }
+    let left = turn < 0.0
+    let side = if left { 1.0 } else { -1.0 }
+    let bx = b.in_y * side
+    let by = -b.in_x * side
+    let reach = ((dx * by - dy * bx) / turn).clamp(0.0, pen.half)
+    let cx = a.x + a.out_y * side * reach
+    let cy = a.y - a.out_x * side * reach
+    let last = if left { out.xs.len() - 1 } else { pen.right_x.len() - 1 }
+    let ax = if left { out.xs[last] } else { pen.right_x[last] }
+    let ay = if left { out.ys[last] } else { pen.right_y[last] }
+    pen.put(mut out, left, cx, cy)
+    pen.put(mut out, left, b.x + bx * pen.half, b.y + by * pen.half)
+    pen.put(mut out, left, ax.to_f64(), ay.to_f64())
+    pen.put(mut out, left, cx, cy)
+}

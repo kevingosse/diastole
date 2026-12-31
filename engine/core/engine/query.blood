@@ -1,0 +1,70 @@
+/// Questions the script asks, and the fonts and colours of canvases.
+namespace engine
+
+/// What an element's box looks like now, in the order of `Measured` in engine/script/script.h.
+pub fn Engine.measure(mut e: Engine, name: u32) -> Option<[f32; 14]> needs { dom.Text } {
+    let n = e.node(name)
+    if n == dom.NONE { return .None }
+    e.settle()
+    let r = paint.rect_in_window(e.doc, n)
+    let b = e.doc.boxes[n.to_u64()]
+    let node = e.doc.nodes[n.to_u64()]
+    let (w, h) = e.port(n)
+    .Some([r.x, r.y, r.w, r.h, whole(w), whole(h), whole(b.w), whole(b.h), whole(std.f32.max(b.scroll_w, w)), whole(std.f32.max(b.scroll_h, h)), node.scroll_x, node.scroll_y, node.natural_w, node.natural_h])
+}
+
+/// Browsers round `clientWidth`, `offsetWidth` and `scrollWidth`.
+fn whole(v: f32) -> f32 { (v + 0.5).floor() }
+
+/// getComputedStyle(node)[property]
+pub fn Engine.style(mut e: Engine, name: u32, property: str) -> str needs { dom.Text } {
+    let n = e.node(name)
+    if n == dom.NONE { return "" }
+    e.settle()
+    e.styles.computed(e.doc, n, property)
+}
+
+pub fn Engine.path_length(e: Engine, name: u32) -> f32 needs { dom.Text } {
+    let n = e.node(name)
+    if n == dom.NONE { 0.0 } else { paint.shape_length(e.doc, n) }
+}
+
+/// How many things a user could see now. 0: the window is blank.
+pub fn Engine.marks(mut e: Engine) -> u32 needs { dom.Text } {
+    e.settle()
+    paint.count_marks(e.doc, 200)
+}
+
+/// JSON: {"scrolled": [[node, top, left]], "focused": node}
+pub fn Engine.state(e: Engine) -> str {
+    let list = ""
+    for n in e.scrolled {
+        let node = e.doc.nodes[n.to_u64()]
+        if list.len() != 0 { list.push(",") }
+        list.push("[${e.name(n)},${node.scroll_y},${node.scroll_x}]")
+    }
+    let focused = if e.focus.node == dom.NONE { 0 } else { e.name(e.focus.node) }
+    let out = r"{"
+    out.push("\"scrolled\":[${list}],\"focused\":${focused}")
+    out.push(r"}")
+    out
+}
+
+/// Reads the colours and fonts that a script gives to a canvas.
+layer CanvasWords: paint.Words needs { dom.Text } {
+    fn color(text: str) -> dom.Color { css.color_from(text) ?? dom.Color { a: 1.0 } }
+    fn font(text: str, spacing: str) -> paint.CanvasFont { read_font(text, spacing) }
+}
+
+fn read_font(text: str, spacing: str) -> paint.CanvasFont needs { dom.Text } {
+    let f = css.font_from(text, spacing)
+    paint.CanvasFont { font: dom.Text.font(f.families, f.weight, 100.0, f.italic), size: f.size, spacing: f.spacing }
+}
+
+/// measureText: width, ink above and below the baseline, the font's ascent and descent.
+fn text_size(font: str, spacing: str, text: str) -> [f32; 5] needs { dom.Text, paint.Atlas } {
+    let f = read_font(font, spacing)
+    let m = dom.Text.metrics(f.font)
+    let (width, up, down) = paint.text_extent(f, text)
+    [width, up, down, m.ascent * f.size, m.descent * f.size]
+}
