@@ -1,0 +1,43 @@
+/// Blurring a coverage mask on the CPU, for shadows of text: they are drawn once and then stay in the texture.
+namespace paint
+
+/// Blurs `m` in place. It grows by the reach of the blur on every side.
+fn blur(mut m: vector.Mask, sigma: f32) {
+    if sigma <= 0.05 || m.w == 0 || m.h == 0 { return }
+    let reach = (sigma * 3.0).ceil().to_u32()
+    let w = (m.w + 2 * reach).to_u64()
+    let h = (m.h + 2 * reach).to_u64()
+    let wide: Vec<f32> = Vec.filled<f32>(w * h, 0.0)
+    for y in 0..m.h.to_u64() {
+        for x in 0..m.w.to_u64() { wide[(y + reach.to_u64()) * w + x + reach.to_u64()] = m.coverage[y * m.w.to_u64() + x].to_f32() }
+    }
+    let weights: Vec<f32> = []
+    let sum: f32 = 0.0
+    for i in 0..reach + 1 {
+        let g = (-(i * i).to_f32() / (2.0 * sigma * sigma)).exp()
+        weights.push(g)
+        sum += if i == 0 { g } else { 2.0 * g }
+    }
+    for i in 0..weights.len() { weights[i] = weights[i] / sum }
+    let across: Vec<f32> = Vec.filled<f32>(w * h, 0.0)
+    for y in 0..h { smear(wide, mut across, y * w, 1, w, weights) }
+    for x in 0..w { smear(across, mut wide, x, w, h, weights) }
+    m.coverage.clear()
+    for v in wide { m.coverage.push((v + 0.5).to_u8()) }
+    m.x -= reach.to_i32()
+    m.y -= reach.to_i32()
+    m.w = w.to_u32()
+    m.h = h.to_u32()
+}
+
+/// One row or column of `n` values, `step` apart.
+fn smear(from: [f32], mut to: Vec<f32>, start: u64, step: u64, n: u64, weights: [f32]) {
+    for i in 0..n {
+        let sum = from[start + i * step] * weights[0]
+        for j in 1..weights.len() {
+            if i >= j { sum += from[start + (i - j) * step] * weights[j] }
+            if i + j < n { sum += from[start + (i + j) * step] * weights[j] }
+        }
+        to[start + i * step] = sum
+    }
+}

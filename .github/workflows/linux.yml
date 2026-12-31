@@ -1,0 +1,41 @@
+# Builds Diastole on Linux and runs all tests there. They need no screen: a library gives the app one that nobody sees.
+name: Linux
+on:
+  push:
+    branches: [lab/workflow-linux]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Get the sources  # by hand, because the repository uses SHA-256
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 25
+      - name: Get the libraries
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -q -y --no-install-recommends clang cmake ninja-build pkg-config libwebkitgtk-6.0-dev libgtk-4-dev \
+            libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev xkb-data dbus libgl1-mesa-dri libegl1 libgles2 libgbm1 \
+            mesa-vulkan-drivers bubblewrap xdg-dbus-proxy fonts-dejavu-core fonts-noto-core fonts-noto-color-emoji fonts-liberation \
+            adwaita-icon-theme
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0  # WebKit's sandbox needs what Ubuntu forbids unknown programs
+      - name: Build
+        run: ./build.sh
+      - name: Test the runtime
+        run: LD_PRELOAD="$PWD/build/bin/libdia-poke.so" node tests/runtime/run.mjs
+      - name: Test the kit
+        if: always()
+        working-directory: kit
+        run: npm test

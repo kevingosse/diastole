@@ -1,0 +1,778 @@
+/// Values of properties that only painting reads: images, positions, shapes, filters.
+namespace css
+
+/// 100% - l
+priv fn from_far_side(mut p: Parse, l: dom.Len) -> Option<dom.Len> {
+    if l.expr == 0 { return .Some(dom.Len { px: -l.px, pct: 1.0 - l.pct }) }
+    if p.exprs.len() + 3 > MOST_EXPRS { return .None }
+    p.exprs.push(.Leaf(dom.Len { pct: 1.0 }))
+    p.exprs.push(.Scale(l.expr, -1.0))
+    let n = p.exprs.len().to_u32()
+    p.exprs.push(.Add(n - 1, n))
+    p.used |= USED_EXPR
+    .Some(dom.Len { expr: n + 1 })
+}
+
+@derive(Copy, Eq) priv enum Spot { Length, Left, Right, Top, Bottom, Center }
+
+priv fn spot_word(w: str) -> Option<Spot> {
+    match w { "left" => .Some(.Left), "right" => .Some(.Right), "top" => .Some(.Top), "bottom" => .Some(.Bottom), "center" => .Some(.Center), _ => .None }
+}
+
+const MIDDLE: dom.Len = dom.Len { pct: 0.5 }
+
+priv fn along(mut p: Parse, k: Spot, l: dom.Len) -> dom.Len {
+    match k { .Length => l, .Left | .Top => dom.Len {}, .Right | .Bottom => dom.Len { pct: 1.0 }, .Center => MIDDLE }
+}
+
+/// <position>: one to four parts.
+pub fn Parse.position(mut p: Parse) -> Option<(dom.Len, dom.Len)> { p.position_of(4) }
+
+/// A position of at most `most` parts.
+fn Parse.position_of(mut p: Parse, most: u64) -> Option<(dom.Len, dom.Len)> {
+    let kinds: [Spot; 4] = [.Length, .Length, .Length, .Length]
+    let lens = [dom.Len {}, dom.Len {}, dom.Len {}, dom.Len {}]
+    let n: u64 = 0
+    while n < most {
+        if p.take(spot_word(p.word())) is .Some(k) { kinds[n] = k } else if p.len() is .Some(l) { lens[n] = l } else { break }
+        n += 1
+    }
+    if n == 0 { return .None }
+    if n == 1 {
+        let only = along(mut p, kinds[0], lens[0])
+        return .Some(if kinds[0] is .Top | .Bottom { (MIDDLE, only) } else { (only, MIDDLE) })
+    }
+    if n == 2 {
+        let swapped = kinds[0] is .Top | .Bottom || kinds[1] is .Left | .Right
+        let (i, j): (u64, u64) = if swapped { (1, 0) } else { (0, 1) }
+        if kinds[i] is .Top | .Bottom || kinds[j] is .Left | .Right { return .None }
+        if swapped && (kinds[0] is .Length || kinds[1] is .Length) { return .None }
+        return .Some((along(mut p, kinds[i], lens[i]), along(mut p, kinds[j], lens[j])))
+    }
+    let x: Option<dom.Len> = .None
+    let y: Option<dom.Len> = .None
+    let centered = false
+    let i: u64 = 0
+    while i < n {
+        let k = kinds[i]
+        if k is .Length { return .None }
+        if k is .Center { centered = true; i += 1; continue }
+        let at = along(mut p, k, dom.Len {})
+        if i + 1 < n && kinds[i + 1] is .Length {
+            at = if k is .Right | .Bottom { from_far_side(mut p, lens[i + 1])? } else { lens[i + 1] }
+            i += 1
+        }
+        if k is .Left | .Right { x = .Some(at) } else { y = .Some(at) }
+        i += 1
+    }
+    if (x.is_none() || y.is_none()) && !centered { return .None }
+    .Some((x ?? MIDDLE, y ?? MIDDLE))
+}
+
+/// One axis of a background position: a side, a distance or both.
+priv fn axis_position(mut p: Parse) -> Option<dom.Len> {
+    let side = p.take(match p.word() { "left" | "top" => Option.Some(Spot.Left), "right" | "bottom" => .Some(.Right), "center" => .Some(.Center), _ => .None })
+    let .Some(k) = side else { return p.len() }
+    if k is .Center { return .Some(MIDDLE) }
+    if p.len() is .Some(l) { return if k is .Right { from_far_side(mut p, l) } else { .Some(l) } }
+    .Some(along(mut p, k, dom.Len {}))
+}
+
+// Gradients
+
+/// The space of `in oklch longer hue`, if dom knows it.
+priv fn known_space(space: Space, way: HueWay) -> Option<dom.MixSpace> {
+    match (space, way) {
+        (.Srgb, _) => .Some(.Srgb), (.SrgbLinear, _) => .Some(.SrgbLinear), (.Oklab, _) => .Some(.Oklab), (.Oklch, .Shorter) => .Some(.Oklch)
+        (.Oklch, .Longer) => .Some(.OklchLonger), (.Hsl, .Shorter) => .Some(.Hsl), (.Hsl, .Longer) => .Some(.HslLonger), _ => .None
+    }
+}
+
+/// Where a colour stop is. On a conic gradient that's an angle, kept as a fraction of a turn.
+priv fn stop_place(mut p: Parse, conic: bool) -> Option<dom.Len> {
+    if !conic { return p.len() }
+    if p.percent() is .Some(x) { return .Some(dom.Len { pct: to_f32(x) }) }
+    .Some(dom.Len { pct: to_f32(p.angle()? / 360.0) })
+}
+
+/// How many parts the way between two colours has when `dom.MixSpace` has no name for it.
+const PARTS_BETWEEN: u64 = 16
+
+/// The way from one colour to the next through any space, for the end behind the last stop of `out`. The new stops have no
+/// places, so they spread evenly. `half` is where the colour in the middle is, as a part of the way.
+priv fn stops_between(a: Shade, b: Shade, space: Space, way: HueWay, half: f64, mut out: Vec<dom.Stop>) {
+    let (x, y) = (a.to(space), b.to(space))
+    for k in 1..PARTS_BETWEEN {
+        let t = k.to_f64() / PARTS_BETWEEN.to_f64()
+        if half <= 0.0 { t = 1.0 } else if half >= 1.0 { t = 0.0 } else if half != 0.5 { t = std.f64.pow(t, std.f64.ln(0.5) / std.f64.ln(half)) }
+        out.push(dom.Stop { color: mix_shades(x, y, t, way).color() })
+    }
+}
+
+/// Where a hint is between two stops, as a part of the way. .None when only layout can tell.
+priv fn part_of_way(from: dom.Len, hint: dom.Len, to: dom.Len) -> Option<f64> {
+    if from.expr != 0 || hint.expr != 0 || to.expr != 0 { return .None }
+    let whole = dom.Len { px: to.px - from.px, pct: to.pct - from.pct }
+    let part = dom.Len { px: hint.px - from.px, pct: hint.pct - from.pct }
+    if whole.px == 0.0 && part.px == 0.0 && whole.pct > 0.0 { return .Some((part.pct / whole.pct).to_f64()) }
+    if whole.pct == 0.0 && part.pct == 0.0 && whole.px > 0.0 { return .Some((part.px / whole.px).to_f64()) }
+    .None
+}
+
+/// What the colours of a gradient are like: any written in a new notation, any with a component that is `none`.
+@derive(Copy) priv struct StopKinds { modern: bool = false, missing: bool = false }
+
+/// The colour stops up to the closing parenthesis. With `through`, stops are added so that the colours take that way.
+priv fn color_stops(mut p: Parse, conic: bool, through: Option<(Space, HueWay)>, mut out: Vec<dom.Stop>) -> Option<StopKinds> {
+    let kinds = StopKinds {}
+    let before: Option<Shade> = .None
+    let hint: Option<dom.Len> = .None
+    while true {
+        if p.shade() is .Some(shade) {
+            let color = shade.color()
+            if color.modern { kinds.modern = true }
+            if shade.missing != 0 { kinds.missing = true }
+            let at = stop_place(mut p, conic)
+            if through is .Some(w) {
+                if before is .Some(b) {
+                    let half: f64 = 0.5
+                    if hint is .Some(h) {
+                        // The first and the last stop are at the ends unless they say something else.
+                        let from: Option<dom.Len> = if out.len() == 1 { .Some(out[0].at ?? dom.Len {}) } else { out[out.len() - 1].at }
+                        let to: Option<dom.Len> = if at.is_none() && p.peek().kind is .CloseParen { .Some(dom.Len { pct: 1.0 }) } else { at }
+                        let part: Option<f64> = match (from, to) { (.Some(f), .Some(t)) => part_of_way(f, h, t), _ => .None }
+                        if part is .Some(x) { half = x } else { p.lost = true }
+                    }
+                    stops_between(b, shade, w.0, w.1, half, mut out)
+                }
+            }
+            before = .Some(shade)
+            hint = .None
+            out.push(dom.Stop { color, at })
+            if at.is_some() {
+                let end = stop_place(mut p, conic)
+                if end.is_some() { out.push(dom.Stop { color, at: end }) }
+            }
+        } else {
+            if before.is_none() || hint.is_some() { return .None }
+            hint = .Some(stop_place(mut p, conic)?)
+            if through.is_none() { out.push(dom.Stop { at: hint, hint: true }) }
+        }
+        if !p.eat(.Comma) { break }
+    }
+    if before.is_none() || hint.is_some() || !p.close() { return .None }
+    .Some(kinds)
+}
+
+priv fn linear_shape(mut p: Parse) -> Option<dom.GradientShape> {
+    if p.eat_word("to") {
+        let x: f32 = 0.0
+        let y: f32 = 0.0
+        while p.peek().kind is .Word {
+            match p.word() { "left" => { x = -1.0 }, "right" => { x = 1.0 }, "top" => { y = -1.0 }, "bottom" => { y = 1.0 }, _ => break }
+            p.at += 1
+        }
+        if x == 0.0 && y == 0.0 { return .None }
+        if x == 0.0 { return .Some(.Linear(if y < 0.0 { 0.0 } else { 180.0 })) }
+        if y == 0.0 { return .Some(.Linear(if x > 0.0 { 90.0 } else { 270.0 })) }
+        return .Some(.Corner(x, y))
+    }
+    .Some(.Linear(to_f32(p.angle()?)))
+}
+
+priv fn radial_shape(mut p: Parse) -> Option<dom.GradientShape> {
+    let circle = false
+    let ellipse = false
+    let extent: Option<dom.Extent> = .None
+    let rx: Option<dom.Len> = .None
+    let ry: Option<dom.Len> = .None
+    let any = false
+    while true {
+        if p.eat_word("circle") { circle = true } else if p.eat_word("ellipse") { ellipse = true } else if rx.is_none() && extent.is_none() {
+            extent = p.take(match p.word() {
+                "closest-side" => Option.Some(dom.Extent.ClosestSide), "closest-corner" => .Some(.ClosestCorner)
+                "farthest-side" => .Some(.FarthestSide), "farthest-corner" => .Some(.FarthestCorner), _ => .None
+            })
+            if extent.is_none() {
+                rx = p.len_from_zero()
+                if rx.is_none() { break }
+                ry = p.len_from_zero()
+            }
+        } else { break }
+        any = true
+    }
+    if !any { return .None }
+    if rx is .Some(r) {
+        if ry is .Some(r2) { return if circle { .None } else { .Some(.EllipseOf(r, r2)) } }
+        return if ellipse { .None } else { .Some(.CircleOf(r)) }
+    }
+    let e = extent ?? dom.Extent.FarthestCorner
+    .Some(if circle { .Circle(e) } else { .Ellipse(e) })
+}
+
+/// A gradient, behind its parenthesis. `stops` is a list to reuse.
+@derive(Copy, Eq) priv enum ImageKind { Url, Linear, Radial, Conic, Choice }
+
+priv fn gradient(mut p: Parse, kind: ImageKind, repeating: bool, move stops: Vec<dom.Stop>) -> Option<dom.Gradient> {
+    let g = dom.Gradient { stops: move stops, repeating }
+    g.stops.clear()
+    let conic = kind is .Conic
+    let radial = kind is .Radial
+    let through: Option<(Space, HueWay)> = .None
+    if p.eat_word("in") { through = .Some(mix_space(mut p)?) }
+    let head = through.is_some()
+    if conic {
+        g.shape = .Conic(0.0)
+        if p.eat_word("from") { g.shape = .Conic(to_f32(p.angle()?)); head = true }
+    } else if radial {
+        g.shape = .Ellipse(.FarthestCorner)
+        if radial_shape(mut p) is .Some(s) { g.shape = s; head = true }
+    } else if linear_shape(mut p) is .Some(s) {
+        g.shape = s
+        head = true
+    }
+    if (conic || radial) && p.eat_word("at") {
+        let (x, y) = p.position()?
+        g.x = x
+        g.y = y
+        head = true
+    }
+    if through.is_none() && p.eat_word("in") {
+        through = .Some(mix_space(mut p)?)
+        head = true
+    }
+    if head && !p.eat(.Comma) { return .None }
+    let known: Option<dom.MixSpace> = if through is .Some(w) { known_space(w.0, w.1) } else { .None }
+    let start = p.at
+    let kinds = color_stops(mut p, conic, if known.is_some() { .None } else { through }, mut g.stops)?
+    if known.is_some() && kinds.missing {
+        // A stop can't say that it has no hue.
+        g.stops.clear()
+        p.at = start
+        color_stops(mut p, conic, through, mut g.stops)?
+    }
+    g.space = known ?? if kinds.modern || through.is_some() { dom.MixSpace.Oklab } else { dom.MixSpace.Srgb }
+    .Some(move g)
+}
+
+/// `stops` is a list to reuse, so that a gradient that changes every frame doesn't allocate.
+pub fn Parse.image(mut p: Parse, move stops: Vec<dom.Stop>) -> Option<dom.Image> {
+    if p.eat_word("none") { return .Some(.None) }
+    let t = p.peek()
+    if t.kind is .Url {
+        let url = p.tokens.said(t).to_owned()
+        p.at += 1
+        return .Some(.Url(url))
+    }
+    if !(t.kind is .Function) { return .None }
+    // The names are too long for a `str` without memory from the heap.
+    let repeating = p.function().starts_with("repeating-")
+    let kind: ImageKind = match p.function() {
+        "url" => .Url
+        "linear-gradient" | "repeating-linear-gradient" => .Linear
+        "radial-gradient" | "repeating-radial-gradient" => .Radial
+        "conic-gradient" | "repeating-conic-gradient" => .Conic
+        "image-set" | "-webkit-image-set" => .Choice
+        _ => return .None
+    }
+    p.at += 1
+    match kind {
+        .Url => {
+            let q = p.peek()
+            if !(q.kind is .Quoted) { return .None }
+            let url = p.tokens.said(q).to_owned()
+            p.at += 1
+            if p.close() { .Some(.Url(url)) } else { .None }
+        }
+        .Linear | .Radial | .Conic => .Some(.Gradient(gradient(mut p, kind, repeating, move stops)?))
+        .Choice => {
+            let place = best_choice(mut p)?
+            let end = p.at
+            p.at = place
+            let image: dom.Image = if p.peek().kind is .Quoted { .Url(p.tokens.said(p.peek()).to_owned()) } else { p.image(move stops)? }
+            p.at = end
+            .Some(move image)
+        }
+    }
+}
+
+/// Where the image of an image-set() is that fits the screen: the first one that's sharp enough in order of resolution, or
+/// else the sharpest. Reads up to the closing parenthesis.
+priv fn best_choice(mut p: Parse) -> Option<u64> {
+    let needed = 1.0 / p.env.pixel
+    let best: Option<(u64, f64)> = .None
+    while true {
+        let start = p.at
+        if p.function().ends_with("image-set") || !(p.peek().kind is .Quoted | .Url | .Function) || !p.skip_component() { return .None }
+        let sharp: f64 = 1.0
+        let usable = true
+        while !p.done() && !(p.peek().kind is .Comma | .CloseParen) {
+            if p.function() == "type" {
+                p.at += 1
+                if !(p.peek().kind is .Quoted) { return .None }
+                usable = p.tokens.said(p.peek()).starts_with("image/")
+                p.at += 1
+                if !p.close() { return .None }
+            } else { sharp = p.resolution()? }
+        }
+        if sharp < 0.0 { return .None }
+        if usable {
+            let better = if best is .Some(b) { if b.1 < needed { sharp > b.1 } else { sharp >= needed && sharp < b.1 } } else { true }
+            if better { best = .Some((start, sharp)) }
+        }
+        if !p.eat(.Comma) { break }
+    }
+    if !p.close() { return .None }
+    .Some(best?.0)
+}
+
+// Layers of backgrounds and masks. The image list decides how many there are, the other lists repeat or are cut off.
+
+const MOST_LAYERS: u64 = 64
+
+pub fn Parse.layer_images(mut p: Parse, mut out: Vec<dom.Backdrop>, mask: bool) -> Option<()> {
+    let n: u64 = 0
+    while true {
+        if n >= MOST_LAYERS { return .None }
+        if n == out.len() { out.push(bare_layer(mask)) }
+        let stops: Vec<dom.Stop> = match move std.mem.replace(mut out[n].image, .None) { .Gradient(g) => move g.stops, _ => [] }
+        out[n] = bare_layer(mask)
+        out[n].image = p.image(move stops)?
+        n += 1
+        if !p.eat(.Comma) { break }
+    }
+    out.truncate(n)
+    if n == 1 && out[0].image is .None { out.clear() }
+    .Some(())
+}
+
+@derive(Copy, Eq) priv enum LayerPart { X, Y, Size, Repeat, Origin, Clip, Blend, Mix }
+
+priv fn read_layer(mut p: Parse, part: LayerPart, mut b: dom.Backdrop) -> Option<()> {
+    match part {
+        .X => { b.x = axis_position(mut p)? }
+        .Y => { b.y = axis_position(mut p)? }
+        .Size => {
+            if p.eat_word("cover") { b.size = .Cover } else if p.eat_word("contain") { b.size = .Contain } else {
+                let w: dom.Size = if p.eat_word("auto") { .Auto } else { .Fixed(p.len_from_zero()?) }
+                let h: dom.Size = .Auto
+                if !p.eat_word("auto") { if p.len_from_zero() is .Some(l) { h = .Fixed(l) } }
+                b.size = if w is .Auto && h is .Auto { .Auto } else { .Of(w, h) }
+            }
+        }
+        .Repeat => {
+            if p.eat_word("repeat-x") { b.repeat_x = .Repeat; b.repeat_y = .NoRepeat } else if p.eat_word("repeat-y") { b.repeat_x = .NoRepeat; b.repeat_y = .Repeat } else {
+                b.repeat_x = p.take(repeat_of(p.word()))?
+                b.repeat_y = p.take(repeat_of(p.word())) ?? b.repeat_x
+            }
+        }
+        .Origin => {
+            if p.word() == "text" { return .None }
+            b.origin = layer_box(mut p)?
+        }
+        .Clip => { b.clip = layer_box(mut p)? }
+        .Blend => { b.blend = p.blend_mode()? }
+        .Mix => { b.mix = p.mask_mix()? }
+    }
+    .Some(())
+}
+
+priv fn repeat_of(w: str) -> Option<dom.Repeat> {
+    match w { "repeat" => .Some(.Repeat), "no-repeat" => .Some(.NoRepeat), "space" => .Some(.Space), "round" => .Some(.Round), _ => .None }
+}
+
+/// A box of a background or mask layer.
+priv fn layer_box(mut p: Parse) -> Option<dom.BoxRef> {
+    if p.word() is "no-clip" | "border-area" | "stroke-box" | "view-box" | "fill-box" { p.lost = true }
+    let old: Option<dom.BoxRef> = if !p.old_boxes { .None } else { match p.word() { "border" => .Some(.BorderBox), "padding" => .Some(.PaddingBox), "content" => .Some(.ContentBox), _ => .None } }
+    p.take(if old.is_some() { old } else { box_of(p.word()) })
+}
+
+priv fn box_of(w: str) -> Option<dom.BoxRef> {
+    match w {
+        "border-box" | "no-clip" | "border-area" | "stroke-box" | "view-box" => .Some(.BorderBox), "padding-box" => .Some(.PaddingBox)
+        "content-box" | "fill-box" => .Some(.ContentBox), "text" => .Some(.Text), _ => .None
+    }
+}
+
+/// The result is the value for the first layer, which counts when there are no images.
+priv fn layer_list(mut p: Parse, part: LayerPart, mut out: Vec<dom.Backdrop>) -> Option<dom.Backdrop> {
+    let first = dom.Backdrop {}
+    let n: u64 = 0
+    while true {
+        if n == 0 {
+            let start = p.at
+            read_layer(mut p, part, mut first)?
+            if out.len() > 0 {
+                p.at = start
+                read_layer(mut p, part, mut out[0])?
+            }
+        } else if n < out.len() { read_layer(mut p, part, mut out[n])? } else {
+            let spare = dom.Backdrop {}
+            read_layer(mut p, part, mut spare)?
+        }
+        n += 1
+        if !p.eat(.Comma) { break }
+    }
+    for i in n..std.num.max(n, out.len()) {
+        let k = i % n
+        match part {
+            .X => { out[i].x = out[k].x }
+            .Y => { out[i].y = out[k].y }
+            .Size => { out[i].size = out[k].size }
+            .Repeat => { out[i].repeat_x = out[k].repeat_x; out[i].repeat_y = out[k].repeat_y }
+            .Origin => { out[i].origin = out[k].origin }
+            .Clip => { out[i].clip = out[k].clip }
+            .Blend => { out[i].blend = out[k].blend }
+            .Mix => { out[i].mix = out[k].mix }
+        }
+    }
+    .Some(move first)
+}
+
+pub fn Parse.blend_mode(mut p: Parse) -> Option<dom.BlendMode> {
+    p.take(match p.word() {
+        "normal" => Option.Some(dom.BlendMode.Normal), "multiply" => .Some(.Multiply), "screen" => .Some(.Screen), "overlay" => .Some(.Overlay)
+        "darken" => .Some(.Darken), "lighten" => .Some(.Lighten), "color-dodge" => .Some(.ColorDodge), "color-burn" => .Some(.ColorBurn)
+        "hard-light" => .Some(.HardLight), "soft-light" => .Some(.SoftLight), "difference" => .Some(.Difference), "exclusion" => .Some(.Exclusion)
+        "hue" => .Some(.Hue), "saturation" => .Some(.Saturation), "color" => .Some(.Color), "luminosity" => .Some(.Luminosity), "plus-lighter" => .Some(.PlusLighter)
+        _ => .None
+    })
+}
+
+/// One value of mask-composite. The old names speak of a source, the layer itself, and a destination, those below it. As masks
+/// only have an alpha, some of them come to the same. The ones that show the layers below without this one can't be drawn.
+priv fn Parse.mask_mix(mut p: Parse) -> Option<dom.MaskMix> {
+    p.take(match p.word() {
+        "add" | "source-over" | "destination-over" => Option.Some(dom.MaskMix.Add), "subtract" | "source-out" => .Some(.Subtract)
+        "intersect" | "source-in" | "destination-in" => .Some(.Intersect), "exclude" | "xor" => .Some(.Exclude), _ => .None
+    })
+}
+
+// Filters and shapes
+
+pub fn Parse.filters(mut p: Parse, mut out: Vec<dom.Filter>) -> Option<()> {
+    out.clear()
+    if p.eat_word("none") { return .Some(()) }
+    while !p.done() {
+        if p.peek().kind is .Url { p.at += 1; continue }
+        let name = p.function().to_owned()
+        if name == "" { return .None }
+        p.at += 1
+        if name == "url" {
+            p.at += 1
+            if !p.close() { return .None }
+            continue
+        }
+        let empty = p.peek().kind is .CloseParen || p.done()
+        let f: dom.Filter = match name {
+            "blur" => .Blur(if empty { 0.0 } else { p.length_from_zero()? })
+            "hue-rotate" => .HueRotate(if empty { 0.0 } else { to_f32(p.angle()?) })
+            "drop-shadow" => { let current = false; .DropShadow(p.shadow(false, mut current)?) }
+            _ => {
+                let k = if empty { 1.0f32 } else { to_f32(p.number_from_zero(1.0)?) }
+                let held = std.f32.min(k, 1.0)
+                match name {
+                    "brightness" => .Brightness(k), "contrast" => .Contrast(k), "saturate" => .Saturate(k)
+                    "grayscale" => .Grayscale(held), "invert" => .Invert(held), "opacity" => .Opacity(held), "sepia" => .Sepia(held)
+                    _ => return .None
+                }
+            }
+        }
+        if !p.close() { return .None }
+        out.push(f)
+    }
+    if out.len() == 0 { .None } else { .Some(()) }
+}
+
+/// One to four lengths, for top, right, bottom and left.
+priv fn four_lens(mut p: Parse) -> Option<[dom.Len; 4]> {
+    let a = p.len()?
+    let b = p.len() ?? a
+    let c = p.len() ?? a
+    let d = p.len() ?? b
+    .Some([a, b, c, d])
+}
+
+/// One to four radii, for the corners from top left on.
+priv fn four_radii(mut p: Parse) -> Option<[dom.Len; 4]> {
+    let a = p.len_from_zero()?
+    let b = p.len_from_zero() ?? a
+    let c = p.len_from_zero() ?? a
+    let d = p.len_from_zero() ?? b
+    .Some([a, b, c, d])
+}
+
+/// `round 4px 8px / 2px`, or square corners when it isn't there.
+priv fn rounding(mut p: Parse) -> Option<dom.Corners> {
+    if !p.eat_word("round") { return .Some(dom.Corners {}) }
+    let x = four_radii(mut p)?
+    let y = if p.eat_slash() { four_radii(mut p)? } else { x }
+    .Some(dom.Corners {
+        top_left: dom.Corner { x: x[0], y: y[0] }, top_right: dom.Corner { x: x[1], y: y[1] }
+        bottom_right: dom.Corner { x: x[2], y: y[2] }, bottom_left: dom.Corner { x: x[3], y: y[3] }
+    })
+}
+
+/// A radius of circle() or ellipse(). The inner .None is closest-side.
+priv fn shape_radius(mut p: Parse) -> Option<Option<dom.Len>> {
+    if p.eat_word("closest-side") { return .Some(.None) }
+    // farthest-side has no notation in dom.ClipPath. Half the box is right for a centred shape.
+    if p.eat_word("farthest-side") { return .Some(.Some(MIDDLE)) }
+    if p.len_from_zero() is .Some(l) { return .Some(.Some(l)) }
+    .None
+}
+
+/// How many numbers a command of path data takes. .None if it isn't one.
+priv fn numbers_after(command: u8) -> Option<u32> {
+    match command | 0x20 { 'z' => .Some(0), 'h' | 'v' => .Some(1), 'm' | 'l' | 't' => .Some(2), 's' | 'q' => .Some(4), 'c' => .Some(6), 'a' => .Some(7), _ => .None }
+}
+
+/// Steps over white space, and over one comma where a comma can be.
+priv fn skip_blanks(b: [u8], mut at: u64, comma: bool) {
+    let left = comma
+    while at < b.len() && (b[at] is ' ' | '\t' | '\n' | '\r' | 12 || b[at] == ',' && left) {
+        if b[at] == ',' { left = false }
+        at += 1
+    }
+}
+
+priv fn digit_at(b: [u8], i: u64) -> bool { i < b.len() && b[i] >= '0' && b[i] <= '9' }
+
+/// Whether text is path data from start to end. Unlike in an attribute, one mistake spoils all of it in CSS.
+priv fn is_path(text: str) -> bool {
+    let b: [u8] = text
+    let at: u64 = 0
+    let command: u8 = 0
+    skip_blanks(b, mut at, false)
+    while at < b.len() {
+        let named = numbers_after(b[at]).is_some() && b[at] != ','
+        if named {
+            if command == 0 && b[at] | 0x20 != 'm' { return false }
+            command = b[at]
+            at += 1
+            skip_blanks(b, mut at, false)
+        }
+        let wanted = numbers_after(command) ?? return false
+        if wanted == 0 && !named { return false }
+        for k in 0..wanted {
+            if command | 0x20 == 'a' && k is 3 | 4 {
+                if at >= b.len() || !(b[at] is '0' | '1') { return false }
+                at += 1
+            } else {
+                if at < b.len() && b[at] is '+' | '-' { at += 1 }
+                let start = at
+                while digit_at(b, at) { at += 1 }
+                if at < b.len() && b[at] == '.' && digit_at(b, at + 1) { at += 1; while digit_at(b, at) { at += 1 } }
+                if at == start { return false }
+                if at < b.len() && b[at] | 0x20 == 'e' {
+                    let sign: u64 = if at + 1 < b.len() && b[at + 1] is '+' | '-' { 1 } else { 0 }
+                    if !digit_at(b, at + 1 + sign) { return false }
+                    at += 1 + sign
+                    while digit_at(b, at) { at += 1 }
+                }
+            }
+            skip_blanks(b, mut at, true)
+        }
+    }
+    command != 0
+}
+
+/// `points` is a list to reuse.
+pub fn Parse.clip_path(mut p: Parse, move points: Vec<dom.Corner>) -> Option<dom.ClipPath> {
+    if p.eat_word("none") { return .Some(.None) }
+    // Reference boxes other than the border box are not supported.
+    if box_of(p.word()).is_some() { p.at += 1 }
+    if p.done() { return .Some(.None) }
+    let name = p.function().to_owned()
+    p.at += 1
+    let shape: dom.ClipPath = match name {
+        "inset" => {
+            let e = four_lens(mut p)?
+            .Inset { top: e[0], right: e[1], bottom: e[2], left: e[3], round: rounding(mut p)? }
+        }
+        "rect" => {
+            // Distances from the top left corner. `auto` is the box's own edge.
+            let e = [dom.Len {}, dom.Len {}, dom.Len {}, dom.Len {}]
+            for i in 0..4 {
+                if p.eat_word("auto") { continue }
+                let l = p.len()?
+                e[i] = if i == 1 || i == 2 { from_far_side(mut p, l)? } else { l }
+            }
+            .Inset { top: e[0], right: e[1], bottom: e[2], left: e[3], round: rounding(mut p)? }
+        }
+        "xywh" => {
+            let x = p.len()?
+            let y = p.len()?
+            let w = p.len_from_zero()?
+            let h = p.len_from_zero()?
+            let right = p.plus(x, w)?
+            let bottom = p.plus(y, h)?
+            right = from_far_side(mut p, right)?
+            bottom = from_far_side(mut p, bottom)?
+            .Inset { top: y, right, bottom, left: x, round: rounding(mut p)? }
+        }
+        "circle" => {
+            let r: Option<dom.Len> = .None
+            if !(p.word() == "at") && !(p.peek().kind is .CloseParen) { r = shape_radius(mut p)? }
+            let (x, y) = if p.eat_word("at") { p.position()? } else { (MIDDLE, MIDDLE) }
+            .Circle { r, x, y }
+        }
+        "ellipse" => {
+            let rx: Option<dom.Len> = .None
+            let ry: Option<dom.Len> = .None
+            if !(p.word() == "at") && !(p.peek().kind is .CloseParen) {
+                rx = shape_radius(mut p)?
+                ry = shape_radius(mut p)?
+            }
+            let (x, y) = if p.eat_word("at") { p.position()? } else { (MIDDLE, MIDDLE) }
+            .Ellipse { rx, ry, x, y }
+        }
+        "polygon" => {
+            let rule: dom.FillRule = .NonZero
+            if p.fill_rule() is .Some(r) { rule = r; if !p.eat(.Comma) { return .None } }
+            points.clear()
+            while true {
+                let x = p.len()?
+                points.push(dom.Corner { x, y: p.len()? })
+                if !p.eat(.Comma) { break }
+            }
+            .Polygon { rule, points: move points }
+        }
+        "path" => {
+            let rule: dom.FillRule = .NonZero
+            if p.fill_rule() is .Some(r) { rule = r; if !p.eat(.Comma) { return .None } }
+            if !(p.peek().kind is .Quoted) { return .None }
+            let d = p.tokens.said(p.peek()).to_owned()
+            if !is_path(d) { return .None }
+            p.at += 1
+            .Path { rule, d }
+        }
+        _ => return .None
+    }
+    if !p.close() { return .None }
+    if box_of(p.word()).is_some() { p.at += 1 }
+    .Some(move shape)
+}
+
+priv fn corner(mut p: Parse) -> Option<dom.Corner> {
+    let x = p.len_from_zero()?
+    .Some(dom.Corner { x, y: p.len_from_zero() ?? x })
+}
+
+/// Reads a property of `dom.Style` that only painting uses.
+pub fn Parse.read_paint(mut p: Parse, prop: Prop, mut s: dom.Style) -> Option<()> {
+    match prop {
+        .ZIndex => { s.z_index = if p.eat_word("auto") { .None } else { .Some(p.integer()?) } }
+        .ObjectFit => {
+            s.object_fit = p.take(match p.word() {
+                "fill" => Option.Some(dom.ObjectFit.Fill), "contain" => .Some(.Contain), "cover" => .Some(.Cover), "none" => .Some(.None), "scale-down" => .Some(.ScaleDown), _ => .None
+            })?
+        }
+        .ObjectPosition => { let (x, y) = p.position()?; s.object_x = x; s.object_y = y }
+        .BorderTopColor => { s.border_top.color = p.color()? }
+        .BorderRightColor => { s.border_right.color = p.color()? }
+        .BorderBottomColor => { s.border_bottom.color = p.color()? }
+        .BorderLeftColor => { s.border_left.color = p.color()? }
+        .BorderTopLeftRadius => { s.radii.top_left = corner(mut p)? }
+        .BorderTopRightRadius => { s.radii.top_right = corner(mut p)? }
+        .BorderBottomRightRadius => { s.radii.bottom_right = corner(mut p)? }
+        .BorderBottomLeftRadius => { s.radii.bottom_left = corner(mut p)? }
+        .BackgroundColor => { s.background = p.color()? }
+        .BackgroundImage => p.layer_images(mut s.backgrounds, false)?
+        .BackgroundPositionX => { layer_list(mut p, .X, mut s.backgrounds)? }
+        .BackgroundPositionY => { layer_list(mut p, .Y, mut s.backgrounds)? }
+        .BackgroundSize => { layer_list(mut p, .Size, mut s.backgrounds)? }
+        .BackgroundRepeat => { layer_list(mut p, .Repeat, mut s.backgrounds)? }
+        .BackgroundOrigin => { layer_list(mut p, .Origin, mut s.backgrounds)? }
+        .BackgroundClip => {
+            let first = layer_list(mut p, .Clip, mut s.backgrounds)?
+            let n = s.backgrounds.len()
+            // The colour lies under the last layer and is clipped with it.
+            s.background_clip = if n > 0 { s.backgrounds[n - 1].clip } else { first.clip }
+        }
+        .BackgroundBlendMode => { layer_list(mut p, .Blend, mut s.backgrounds)? }
+        .MaskImage => p.layer_images(mut s.masks, true)?
+        .MaskPositionX => { layer_list(mut p, .X, mut s.masks)? }
+        .MaskPositionY => { layer_list(mut p, .Y, mut s.masks)? }
+        .MaskSize => { layer_list(mut p, .Size, mut s.masks)? }
+        .MaskRepeat => { layer_list(mut p, .Repeat, mut s.masks)? }
+        .MaskOrigin => { layer_list(mut p, .Origin, mut s.masks)? }
+        .MaskClip => { layer_list(mut p, .Clip, mut s.masks)? }
+        .MaskComposite => { layer_list(mut p, .Mix, mut s.masks)? }
+        .BoxShadow => { let current = false; p.shadows(mut s.shadows, true, mut current)? }
+        .OutlineStyle => {
+            if p.word() == "hidden" { return .None }
+            s.outline.style = if p.eat_word("auto") { .Solid } else { p.border_style()? }
+        }
+        .OutlineWidth => { s.outline.width = p.border_width()? }
+        .OutlineColor => {
+            s.outline.color = match p.word() {
+                "auto" | "invert" => { p.at += 1; p.used |= USED_COLOR; p.env.color }
+                "-webkit-focus-ring-color" => { p.at += 1; dom.Color { r: 229.0 / 255.0, g: 151.0 / 255.0, b: 0.0, a: 1.0 } }
+                _ => p.color()?
+            }
+        }
+        .OutlineOffset => { s.outline_offset = cut_to_pixels(p.length()?, p.env.pixel) }
+        .TextDecorationLine => {
+            let bits: u32 = 0
+            if p.done() { return .None }
+            while !p.done() {
+                match p.word() { "none" | "blink" => {}, "underline" => { bits |= 1 }, "overline" => { bits |= 2 }, "line-through" => { bits |= 4 }, _ => return .None }
+                p.at += 1
+            }
+            s.decoration = bits
+        }
+        .TextDecorationColor => {
+            if p.eat_word("currentcolor") { s.decoration_color = .None } else { s.decoration_color = .Some(p.color()?) }
+        }
+        .TextDecorationStyle => {
+            s.wavy = p.eat_word("wavy")
+            if !s.wavy && !(p.word() is "solid" | "double" | "dotted" | "dashed") { return .None }
+            s.decoration_style = if s.wavy { .Solid } else { p.border_style()? }
+        }
+        .TextDecorationThickness => {
+            if p.word() is "auto" | "from-font" { p.at += 1; s.decoration_thickness = .None } else {
+                if p.peek().kind is .Percent | .Function { p.used |= USED_FONT }
+                p.basis = .Some(p.env.em)
+                let x = p.length()
+                p.basis = .None
+                s.decoration_thickness = .Some(x?)
+            }
+        }
+        .MixBlendMode => { s.blend = p.blend_mode()? }
+        .Isolation => { s.isolate = p.take(match p.word() { "auto" => Option.Some(false), "isolate" => .Some(true), _ => .None })? }
+        .Filter => p.filters(mut s.filters)?
+        .BackdropFilter => p.filters(mut s.backdrop_filters)?
+        .ClipPath => {
+            let points: Vec<dom.Corner> = match move std.mem.replace(mut s.clip_path, .None) { .Polygon { points, .. } => move points, _ => [] }
+            s.clip_path = p.clip_path(move points)?
+        }
+        .StopColor => { s.stop_color = p.color()? }
+        .OverscrollBehaviorY => { s.keeps_scroll = p.take(match p.word() { "auto" => Option.Some(false), "contain" | "none" => .Some(true), _ => .None })? }
+        .ScrollBehavior => { s.smooth_scroll = p.take(match p.word() { "auto" => Option.Some(false), "smooth" => .Some(true), _ => .None })? }
+        .VectorEffect => { s.vector_effect_fixed = p.take(match p.word() { "none" => Option.Some(false), "non-scaling-stroke" => .Some(true), _ => .None })? }
+        .TouchAction => {
+            s.touch_none = p.word() == "none"
+            if p.word() is "none" | "auto" | "manipulation" { p.at += 1; return .Some(()) }
+            if !(p.peek().kind is .Word) { return .None }
+            while p.peek().kind is .Word {
+                if !(p.word() is "pan-x" | "pan-left" | "pan-right" | "pan-y" | "pan-up" | "pan-down" | "pinch-zoom") { return .None }
+                p.at += 1
+            }
+        }
+        .Appearance => {
+            s.bare = p.take(match p.word() {
+                "none" => Option.Some(true)
+                "auto" | "button" | "checkbox" | "listbox" | "menulist" | "menulist-button" | "meter" | "progress-bar" | "push-button" | "radio" | "searchfield" | "slider-horizontal"
+                    | "square-button" | "textarea" | "textfield" | "base-select" => .Some(false)
+                _ => .None
+            })?
+            s.native_look = !s.bare
+        }
+        .AppRegion => { s.drag_window = p.take(match p.word() { "drag" => Option.Some(true), "no-drag" | "none" => .Some(false), _ => .None })? }
+        .Opacity => { s.opacity = p.fraction_of_one()? }
+        _ => return p.read_transform(prop, mut s)
+    }
+    .Some(())
+}

@@ -1,0 +1,94 @@
+/// <use> shows a copy of another element. Browsers keep these copies in a part of the document that scripts don't see,
+/// and so do we: then their styles, animations and shapes need nothing special.
+namespace engine
+
+/// A <use> element, what it shows, and the state in which that was copied.
+@derive(Copy) struct Use { node: u32 = 0, from: u32 = 0, state: u64 = 0 }
+
+/// How often a copy can contain another one.
+const MOST_NESTED: u32 = 8
+
+/// Something changed in this node, or it's new or about to go.
+fn Engine.note_copies(mut e: Engine, n: u32) {
+    if e.uses.len() == 0 { return }
+    let node = e.doc.nodes[n.to_u64()]
+    if !(node.role is .Svg | .SvgChild) || node.copy_of != dom.NONE { return }
+    e.copies_due = true
+    e.unsettled = true
+}
+
+/// Brings the copies up to date with their originals.
+fn Engine.refresh_copies(mut e: Engine) {
+    if !e.copies_due { return }
+    e.copies_due = false
+    for i in 0..e.uses.len() {
+        let u = e.uses[i]
+        let from = e.doc.linked(link_of(e.doc.nodes[u.node.to_u64()]))
+        // Not something it is inside of itself.
+        let up = u.node
+        while up != dom.NONE && up != from { up = e.doc.nodes[up.to_u64()].parent }
+        if up == from { from = dom.NONE }
+        let state = if from == dom.NONE { 0 } else { fingerprint(e.doc, from, 0) }
+        if from == u.from && state == u.state { continue }
+        e.uses[i] = Use { node: u.node, from, state }
+        let old = e.doc.nodes[u.node.to_u64()].first
+        while old != dom.NONE {
+            let next = e.doc.nodes[old.to_u64()].next
+            e.remove(old)
+            old = next
+        }
+        if from != dom.NONE { e.copy_node(from, u.node, 0) }
+    }
+}
+
+fn link_of(n: dom.Node) -> view str { n.attr("href") ?? n.attr("xlink:href") ?? "" }
+
+fn Engine.copy_node(mut e: Engine, from: u32, parent: u32, nested: u32) {
+    if nested > MOST_NESTED || !(e.doc.nodes[from.to_u64()].kind is .Element | .Text) { return }
+    let made = e.doc.add(copy_of(e.doc.nodes[from.to_u64()], from))
+    while e.names.len() < e.doc.nodes.len() { e.names.push(0) }
+    e.doc.insert(parent, made, dom.NONE)
+    if e.doc.nodes[from.to_u64()].tag == "use" {
+        let target = e.doc.linked(link_of(e.doc.nodes[from.to_u64()]))
+        if target != dom.NONE { e.copy_node(target, made, nested + 1) }
+        return
+    }
+    let c = e.doc.nodes[from.to_u64()].first
+    while c != dom.NONE {
+        e.copy_node(c, made, nested)
+        c = e.doc.nodes[c.to_u64()].next
+    }
+}
+
+fn copy_of(n: dom.Node, from: u32) -> dom.Node {
+    let attrs: Vec<dom.Attr> = []
+    for a in n.attrs { attrs.push(dom.Attr { name: a.name.clone(), value: a.value.clone() }) }
+    dom.Node { kind: n.kind, role: .SvgChild, tag: n.tag.clone(), text: n.text.clone(), classes: n.classes.clone(), attrs: move attrs, inline: n.inline.clone(), copy_of: from }
+}
+
+/// Everything about an element that a copy would have, as one number.
+fn fingerprint(d: dom.Doc, n: u32, nested: u32) -> u64 {
+    let node = d.nodes[n.to_u64()]
+    let h = mix(mix(mix(17, node.tag), node.text), node.inline)
+    for c in node.classes { h = mix(h, c) }
+    for a in node.attrs { h = mix(mix(h, a.name), a.value) }
+    if node.tag == "use" {
+        let target = d.linked(link_of(node))
+        return if target != dom.NONE && nested < MOST_NESTED { join(h, fingerprint(d, target, nested + 1)) } else { h }
+    }
+    let c = node.first
+    while c != dom.NONE {
+        h = join(h, fingerprint(d, c, nested))
+        c = d.nodes[c.to_u64()].next
+    }
+    // Where the children end matters, too.
+    join(h, 1)
+}
+
+fn mix(h: u64, text: str) -> u64 {
+    let out = join(h, text.len())
+    for i in 0..text.len() { out = join(out, std.text.byte(text, i).to_u64()) }
+    out
+}
+
+@overflow(wrap) fn join(h: u64, x: u64) -> u64 { (h ^ x) * 0x100_0000_01b3 ^ h >> 47 }

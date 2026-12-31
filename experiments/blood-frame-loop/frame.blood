@@ -1,0 +1,53 @@
+namespace frame
+
+/// Floats per animated track: from, to, seconds, phase, kind (0 width, 1 glow), instance index.
+const TRACK: u64 = 6
+/// Floats per drawn primitive, matching the shader's 96-byte instance.
+const INST: u64 = 24
+
+/// CSS cubic-bezier(.4, 0, .2, 1), solved with five Newton steps.
+fn ease(x: f32) -> f32 {
+    let t = x
+    for _ in 0..5 {
+        let u = 1.0 - t
+        let f = 3.0 * u * u * t * 0.4 + 3.0 * u * t * t * 0.2 + t * t * t - x
+        let d = 3.0 * u * u * 0.4 + 6.0 * u * t * (0.2 - 0.4) + 3.0 * t * t * (1.0 - 0.2)
+        t -= f / d
+    }
+    3.0 * (1.0 - t) * t * t + t * t * t
+}
+
+/// Position 0..1 of an alternating track at time `t`.
+fn along(t: f64, dur: f32, phase: f32) -> f32 {
+    let d = dur.to_f64()
+    let p = (t + phase.to_f64()) % (2.0 * d) / d
+    (if p > 1.0 { 2.0 - p } else { p }).to_f32()
+}
+
+/// Advance every animation to time `t` and write the changed fields into the retained scene.
+@export("scene_frame")
+@budget(max_heap_allocs: 0)
+pub fn advance(t: f64, scale: f32, tracks: [f32], mut scene: [f32]) -> u32 {
+    let n = tracks.len() / TRACK
+    for i in 0..n {
+        let k = i * TRACK
+        let from = tracks[k]
+        let span = tracks[k + 1] - from
+        let x = along(t, tracks[k + 2], tracks[k + 3])
+        let at = tracks[k + 5].to_u64() * INST
+        if tracks[k + 4] == 0.0 {
+            let w = from + span * ease(x)
+            scene[at + 2] = w
+            scene[at + 20] = w
+        } else {
+            let s = from + span * (x * x * (3.0 - 2.0 * x))
+            let a = 0.19 + (s - 4.0) / 14.0 * 0.5
+            scene[at + 7] = s * 0.5 * scale
+            scene[at + 8] = 0.3568627 * a
+            scene[at + 9] = 0.5490196 * a
+            scene[at + 10] = a
+            scene[at + 11] = a
+        }
+    }
+    n.to_u32()
+}

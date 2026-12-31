@@ -1,0 +1,614 @@
+namespace layout
+
+// CSS Flexbox, section 9. "Main" is the axis the items follow each other on, "cross" the other one. All sizes are border
+// box sizes.
+
+@derive(Copy) struct FlexItem {
+    /// 0 for text directly in the container: then it's the run `flow`.
+    node: u32 = 0, flow: u32 = 0, order: i32 = 0
+    margin: dom.Edges = dom.Edges {}
+    /// Main sizes: the flex base size, the same within the limits (the hypothetical size), the limits, and the result.
+    base: f32 = 0.0, wanted: f32 = 0.0, low: f32 = 0.0, high: f32 = LIMIT, main: f32 = 0.0
+    /// Border and padding on the main axis.
+    edges: f32 = 0.0
+    grow: f32 = 0.0, shrink: f32 = 1.0, frozen: bool = false
+    /// By how much its limits changed what it was given.
+    corrected: f32 = 0.0
+    /// The base size doesn't come from the content.
+    definite: bool = false
+    align: dom.Align = .Stretch
+    /// Takes the cross size of its line.
+    stretches: bool = false
+    a: Answer = Answer {}
+}
+
+/// Items `from` to `to` of `Layout.items`.
+@derive(Copy) struct FlexLine {
+    from: u64 = 0, to: u64 = 0
+    /// Space left over on the main axis, the size on the cross axis, and the baseline from the line's top.
+    free: f32 = 0.0, cross: f32 = 0.0, baseline: f32 = 0.0
+    /// Cross size of the items that are aligned to each other's baselines.
+    aligned: f32 = 0.0
+}
+
+/// A flex container, as far as its items need to know it.
+@derive(Copy) struct FlexBox {
+    column: bool = false, reverse: bool = false, wraps: bool = false, wraps_reverse: bool = false
+    main_gap: f32 = 0.0, cross_gap: f32 = 0.0
+}
+
+fn flex_box(s: dom.Style, inner_w: f32, base_h: f32) -> FlexBox {
+    let column = s.direction is .Column | .ColumnReverse
+    let x = max(px(s, s.column_gap, inner_w), 0.0)
+    let y = max(px(s, s.row_gap, base_h), 0.0)
+    FlexBox { column, reverse: s.direction is .RowReverse | .ColumnReverse, wraps: !(s.wrap is .NoWrap), wraps_reverse: s.wrap is .WrapReverse, main_gap: if column { y } else { x }, cross_gap: if column { x } else { y } }
+}
+
+@inline fn main_of(b: FlexBox, w: f32, h: f32) -> f32 { if b.column { h } else { w } }
+@inline fn main_margins(b: FlexBox, m: dom.Edges) -> f32 { if b.column { m.top + m.bottom } else { m.left + m.right } }
+@inline fn cross_margins(b: FlexBox, m: dom.Edges) -> f32 { if b.column { m.left + m.right } else { m.top + m.bottom } }
+
+/// Whether text consists of nothing but white space. It makes no item then, even where spaces are kept.
+fn is_spaces(text: str) -> bool {
+    for i in 0..text.len() { let c = std.text.byte(text, i); if !(c == 32 || c == 9 || c == 10 || c == 13 || c == 12) { return false } }
+    true
+}
+
+/// Appends the items of `f.node` to `Layout.items`. Returns bits of `Answer.is` for the absolute children.
+fn collect_items(mut l: Layout, d: dom.Doc, f: Frame, b: FlexBox) -> u32 needs { dom.Text } {
+    let from = l.items.len()
+    let leaks: u32 = 0
+    let ordered = true
+    let last_flow: u32 = 0
+    let own = own_text(d, f.node)
+    let n = if own { f.node } else { first_child(l, d, f.node) }
+    while n != dom.NONE {
+        let t = traits(l, n)
+        if own && n == f.node || t & (TEXT | BREAK | WORD_BREAK) != 0 {
+            if t & TEXT != 0 && is_spaces(d.nodes[n.to_u64()].text) { n = next_child(l, d, f.node, n); continue }
+            let k = next_flow(mut l, d, f.node, last_flow, n, true)
+            last_flow = k
+            let item = text_item(mut l, d, f, b, k)
+            l.items.push(item)
+            n = if own && n == f.node { first_child(l, d, f.node) } else { l.flows[k.to_u64()].after }
+            continue
+        }
+        if t & OUT != 0 { leaks |= if t & FIXED != 0 { LEAKS_FIXED } else { LEAKS_ABSOLUTE } }
+        else {
+            let item = flex_item(mut l, d, f, b, n)
+            if item.order != 0 { ordered = false }
+            l.items.push(item)
+        }
+        n = next_child(l, d, f.node, n)
+    }
+    drop_flows(mut l, f.node, last_flow)
+    if !ordered {
+        // Few and mostly sorted: insertion sort, which keeps equal ones in place.
+        for i in from + 1..l.items.len() {
+            let item = l.items[i]
+            let k = i
+            while k > from && l.items[k - 1].order > item.order { l.items[k] = l.items[k - 1]; k -= 1 }
+            l.items[k] = item
+        }
+    }
+    leaks
+}
+
+/// `text-indent` as long as the width isn't known.
+fn indent_of(d: dom.Doc, n: u32) -> f32 { let s = d.styles[n.to_u64()]; px(s, s.text.indent, UNKNOWN) }
+
+/// Text directly in the container behaves like a box around it that has no style of its own.
+fn text_item(mut l: Layout, d: dom.Doc, f: Frame, b: FlexBox, k: u32) -> FlexItem needs { dom.Text } {
+    let align = d.styles[f.node.to_u64()].align_items
+    if align is .Normal | .Auto { align = .Stretch }
+    let item = FlexItem { flow: k, align, stretches: align is .Stretch }
+    let w = flow_wants(mut l, d, k, indent_of(d, f.node), UNKNOWN)
+    if b.column {
+        let a = lay_text(mut l, d, f, k, if item.stretches && !b.wraps && known(f.inner_w) { f.inner_w } else { fit(w, f.inner_w) }, 0.0, 0.0, .Measure)
+        item.base = a.h
+        item.low = a.h
+    } else { item.base = w.max; item.low = w.min }
+    item.wanted = item.base
+    item
+}
+
+/// Lays out a run of text as if it were in a box of its own, whose top left corner is at `x`, `y`.
+fn lay_text(mut l: Layout, d: dom.Doc, f: Frame, k: u32, w: f32, x: f32, y: f32, mode: Mode) -> Answer needs { dom.Text } {
+    let inner = Frame { mode, inner_w: w, anonymous: true, edge: dom.Edges { left: x, ..f.edge }, ..f }
+    let a = lay_lines(mut l, d, inner, k, 0, y, px(d.styles[f.node.to_u64()], d.styles[f.node.to_u64()].text.indent, w), 0)
+    Answer { w, h: a.h, first: if known(a.first) { a.first - y } else { UNKNOWN }, last: if known(a.last) { a.last - y } else { UNKNOWN }, content_h: a.h, reach_x: max(a.reach_x - x, w), reach_y: max(a.reach_y - y, a.h), from_x: min(a.from_x - x, 0.0), from_y: min(a.from_y - y, 0.0), is: a.is }
+}
+
+/// How the cross axis of an item is aligned. `normal` means stretch.
+fn flex_align(d: dom.Doc, parent: u32, n: u32) -> dom.Align {
+    let how = align_of(d, parent, n)
+    if how is .Normal | .Auto { .Stretch } else { how }
+}
+
+/// Finds the flex base size and the limits of an item. The container's inner width is UNKNOWN when its own width is asked for.
+fn flex_item(mut l: Layout, d: dom.Doc, f: Frame, b: FlexBox, n: u32) -> FlexItem needs { dom.Text } {
+    let s = d.styles[n.to_u64()]
+    let t = traits(l, n)
+    let pad = plus(borders(s), paddings(s, f.inner_w))
+    let m = margins(s, f.inner_w)
+    let align = flex_align(d, f.node, n)
+    let item = FlexItem { node: n, order: s.order, margin: m, align, grow: if s.grow > 0.0 { min(s.grow, 1000000.0) } else { 0.0 }, shrink: if s.shrink > 0.0 { min(s.shrink, 1000000.0) } else { 0.0 } }
+    let cross_auto = if b.column { is_auto(s.width) && !is_auto(s.margin_left) && !is_auto(s.margin_right) } else { is_auto(s.height) && !is_auto(s.margin_top) && !is_auto(s.margin_bottom) }
+    item.stretches = align is .Stretch && cross_auto
+    // In a single line, stretching means taking the container's cross size, which may be known already.
+    let fills = item.stretches && !b.wraps && known(if b.column { f.inner_w } else { f.base_h })
+
+    if !b.column {
+        let edges = sum_x(pad)
+        item.edges = edges
+        let space = Space { w: f.inner_w, h: f.base_h, base_w: f.inner_w, base_h: f.base_h, how: if fills { FILL_H } else { 0 } }
+        let room = if known(f.inner_w) { max(f.inner_w - sum_x(m), edges) } else { UNKNOWN }
+        let own = border_box(s, s.width, f.inner_w, edges)
+        let want = if s.basis is .Auto { s.width } else { s.basis }
+        let through = if t & RATIO != 0 && !fills { limits_by_ratio(s, space, pad) } else { Wants { min: 0.0, max: LIMIT } }
+        let base = border_box(s, want, f.inner_w, edges)
+        item.definite = known(base)
+        if !known(base) {
+            let c = if want is .Stretch && known(room) { same(room) } else { item_wants(mut l, d, n, space, pad, true) }
+            base = match want {
+                .MinContent => c.min
+                .FitContent => fit(c, room)
+                .Stretch => c.max
+                _ => clamp(c.max, through.min, through.max)
+            }
+        }
+        item.base = max(base, edges)
+        item.high = match s.max_width {
+            .Fixed(_) => { let v = border_box(s, s.max_width, f.inner_w, edges); if known(v) { v } else { LIMIT } }
+            .MinContent | .MaxContent | .FitContent => clamp(content_size(s.max_width, item_wants(mut l, d, n, space, pad, true), room), through.min, through.max)
+            .Stretch => if known(room) { room } else { LIMIT }
+            .Auto | .None => LIMIT
+        }
+        item.low = match s.min_width {
+            .Fixed(_) => least_box(s, s.min_width, f.inner_w, edges)
+            .MinContent | .MaxContent | .FitContent => clamp(content_size(s.min_width, item_wants(mut l, d, n, space, pad, true), room), through.min, through.max)
+            .Stretch => if known(room) { room } else { edges }
+            .Auto | .None => {
+                // The automatic minimum: no smaller than the content, unless that can be scrolled.
+                if t & SCROLLS_X != 0 { edges }
+                else {
+                    let content = item_wants(mut l, d, n, space, pad, false).min
+                    if t & RATIO != 0 { content = max(clamp(content, through.min, through.max), min(wants(mut l, d, n, space, pad, 0.0, true).min, through.max)) }
+                    if known(own) { content = min(content, own) }
+                    max(min(content, item.high), edges)
+                }
+            }
+        }
+    } else {
+        let edges = sum_y(pad)
+        item.edges = edges
+        let space = Space { w: f.inner_w, base_w: f.inner_w, how: if fills { FILL_W } else { FIT_W } }
+        let room = if known(f.base_h) { max(f.base_h - sum_y(m), edges) } else { UNKNOWN }
+        let own = border_box(s, s.height, f.base_h, edges)
+        let want = if s.basis is .Auto { s.height } else { s.basis }
+        let base = if want is .Stretch { room } else { border_box(s, want, f.base_h, edges) }
+        item.definite = known(base) || t & RATIO != 0
+        // Height of the content, found out only when it matters.
+        let content = UNKNOWN
+        let by_ratio = t & RATIO != 0 && (fills || known(border_box(s, s.width, f.inner_w, 0.0)))
+        if !known(base) || is_content(s.min_height) || is_content(s.max_height) || !(s.min_height is .Fixed(_)) && t & SCROLLS_Y == 0 {
+            // Neither its own height nor its aspect ratio play a part.
+            let alone = if s.height is .Auto && t & (RATIO | REPLACED) == 0 { space } else { Space { how: space.how | IGNORE_H, ..space } }
+            content = if t & REPLACED != 0 { replaced_size(l, d, n, alone, pad).h } else { lay(mut l, d, n, alone, .Measure).content_h }
+        }
+        // What the keywords for the content mean, and how high the content makes it at least.
+        let natural = content
+        if t & RATIO != 0 && (by_ratio || t & REPLACED == 0) {
+            natural = height_by_ratio(style_ratio(s), ratio_on_border(s), used_width(mut l, d, n, space, pad, widening(d, n, resting_bars(s, t, d.scale).x)), pad)
+            let high = border_box(s, s.max_width, f.inner_w, sum_x(pad))
+            if known(high) { content = min(content, height_by_ratio(style_ratio(s), ratio_on_border(s), high, pad)) }
+            if !known(own) && is_content(s.height) { own = natural }
+        }
+        if !known(base) { base = natural }
+        item.base = max(base, edges)
+        item.high = match s.max_height {
+            .Fixed(_) => { let v = border_box(s, s.max_height, f.base_h, edges); if known(v) { v } else { LIMIT } }
+            .MinContent | .MaxContent | .FitContent => if known(natural) { natural } else { LIMIT }
+            .Stretch => if known(room) { room } else { LIMIT }
+            .Auto | .None => LIMIT
+        }
+        item.low = match s.min_height {
+            .Fixed(_) => least_box(s, s.min_height, f.base_h, edges)
+            .Auto | .None => if t & SCROLLS_Y != 0 { edges } else { max(min(if known(own) { min(content, own) } else { content }, item.high), edges) }
+            .MinContent | .MaxContent | .FitContent => if known(natural) { natural } else { edges }
+            .Stretch => if known(room) { room } else { edges }
+        }
+    }
+    item.wanted = clamp(item.base, item.low, item.high)
+    item
+}
+
+/// Content widths of an item, replaced or not.
+fn item_wants(mut l: Layout, d: dom.Doc, n: u32, space: Space, pad: dom.Edges, ratio: bool) -> Wants needs { dom.Text } {
+    if traits(l, n) & REPLACED != 0 { same(replaced_size(l, d, n, Space { how: space.how | IGNORE_W, ..space }, pad).w) } else { wants_with_bar(mut l, d, n, space, pad, ratio) }
+}
+
+/// Appends the lines of the items from `from` on to `Layout.flex_lines`. `room`: main size at which a line is full.
+fn break_flex_lines(mut l: Layout, b: FlexBox, from: u64, room: f32) {
+    let line = FlexLine { from, to: from }
+    let used: f32 = 0.0
+    for i in from..l.items.len() {
+        let size = l.items[i].wanted + main_margins(b, l.items[i].margin)
+        if b.wraps && i > line.from && used + b.main_gap + size > room {
+            l.flex_lines.push(line)
+            line = FlexLine { from: i, to: i }
+            used = 0.0
+        }
+        used += size + if i > line.from { b.main_gap } else { 0.0 }
+        line.to = i + 1
+    }
+    if line.to > line.from { l.flex_lines.push(line) }
+}
+
+/// Section 9.7: grows or shrinks the items of a line to fill `room`. Returns what is left over.
+fn flex_line(mut l: Layout, b: FlexBox, line: FlexLine, room: f32) -> f32 {
+    let gaps = b.main_gap * (line.to - line.from - 1).to_f32()
+    let sum = gaps
+    for i in line.from..line.to { sum += l.items[i].wanted + main_margins(b, l.items[i].margin) }
+    let grows = sum < room
+    // What the items would leave over if none of them flexed.
+    let initial = room - gaps
+    let left: u64 = 0
+    for i in line.from..line.to {
+        let item = l.items[i]
+        item.main = item.wanted
+        let factor = if grows { item.grow } else { item.shrink }
+        item.frozen = factor == 0.0 || (if grows { item.base > item.wanted } else { item.base < item.wanted })
+        if !item.frozen { left += 1 }
+        initial -= main_margins(b, item.margin) + if item.frozen { item.wanted } else { item.base }
+        l.items[i] = item
+    }
+    let free = initial
+    while left > 0 {
+        free = room - gaps
+        let factors: f32 = 0.0
+        let weights: f32 = 0.0
+        for i in line.from..line.to {
+            let item = l.items[i]
+            free -= main_margins(b, item.margin) + if item.frozen { item.main } else { item.base }
+            if !item.frozen {
+                factors += if grows { item.grow } else { item.shrink }
+                weights += if grows { item.grow } else { item.shrink * (item.base - item.edges) }
+            }
+        }
+        if factors < 1.0 && (initial * factors).abs() < free.abs() { free = snap(initial * factors) }
+        let violation: f32 = 0.0
+        for i in line.from..line.to {
+            if l.items[i].frozen { continue }
+            let item = l.items[i]
+            let weight = if grows { item.grow } else { item.shrink * (item.base - item.edges) }
+            let size = item.base + if weights > 0.0 && (if grows { free > 0.0 } else { free < 0.0 }) { snap_near(free * (weight / weights)) } else { 0.0 }
+            item.main = clamp(size, item.low, item.high)
+            item.corrected = item.main - size
+            violation += item.corrected
+            l.items[i] = item
+        }
+        // Items that hit a limit keep it, and the rest is shared out again.
+        for i in line.from..line.to {
+            if l.items[i].frozen { continue }
+            let item = l.items[i]
+            let stops = violation == 0.0 || violation > 0.0 && item.corrected > 0.0 || violation < 0.0 && item.corrected < 0.0
+            if stops { l.items[i].frozen = true; left -= 1 }
+        }
+    }
+    free = room - gaps
+    for i in line.from..line.to { free -= l.items[i].main + main_margins(b, l.items[i].margin) }
+    free
+}
+
+/// Where the first of `count` things goes and how much is added between them, when `free` is left over.
+@derive(Copy) struct Spread { start: f32 = 0.0, between: f32 = 0.0 }
+fn spread(how: dom.Align, free: f32, count: u64, reverse: bool) -> Spread {
+    let n = count.to_f32()
+    match how {
+        .Center => Spread { start: snap(free / 2.0) }
+        .End => Spread { start: if reverse { 0.0 } else { free } }
+        .Start => Spread { start: if reverse { free } else { 0.0 } }
+        .FlexEnd => Spread { start: free }
+        .SpaceBetween => Spread { between: if free > 0.0 && count > 1 { free / (n - 1.0) } else { 0.0 } }
+        // Without room for spaces, these two never let anything stick out at the start.
+        .SpaceAround => if free > 0.0 { Spread { start: free / (2.0 * n), between: free / n } } else { Spread { start: if reverse { free } else { 0.0 } } }
+        .SpaceEvenly => if free > 0.0 { Spread { start: free / (n + 1.0), between: free / (n + 1.0) } } else { Spread { start: if reverse { free } else { 0.0 } } }
+        _ => Spread {}
+    }
+}
+
+/// The question an item is asked once its main size is known. `cross`: the size of its line, or UNKNOWN.
+fn flexed_space(f: Frame, b: FlexBox, item: FlexItem, cross: f32) -> Space {
+    if b.column {
+        // Percentages inside refer to the item's height if it was more than a guess from the content.
+        let how = EXACT_H | if known(f.base_h) || item.definite { 0 } else { LOOSE_H }
+        if item.stretches && known(cross) { Space { w: cross, h: item.main, base_w: f.inner_w, base_h: f.base_h, how: how | FILL_W } }
+        // With several lines, an item may be as wide as its line, even if that's wider than the container.
+        else { Space { w: if b.wraps && known(cross) { max(cross, f.inner_w) } else { f.inner_w }, h: item.main, base_w: f.inner_w, base_h: f.base_h, how: how | FIT_W } }
+    }
+    else if item.stretches && known(cross) { Space { w: item.main, h: cross, base_w: f.inner_w, base_h: f.base_h, how: EXACT_W | FILL_H } }
+    else { Space { w: item.main, base_w: f.inner_w, base_h: f.base_h, h: f.base_h, how: EXACT_W } }
+}
+
+fn lay_flex(mut l: Layout, d: dom.Doc, f: Frame) -> Content needs { dom.Text } {
+    let s = d.styles[f.node.to_u64()]
+    let b = flex_box(s, f.inner_w, f.base_h)
+    let place = f.mode is .Place
+    let first_item = l.items.len()
+    let first_line = l.flex_lines.len()
+    let out = Content { held: true, is: collect_items(mut l, d, f, b) }
+
+    // A column without a height of its own is as high as its items want, within its limits.
+    let room = if !b.column { f.inner_w } else if known(f.inner_h) { f.inner_h } else { inner_height(l, d, f, LIMIT) }
+    break_flex_lines(mut l, b, first_item, room)
+    let last_line = l.flex_lines.len()
+    // Main size of the longest line, if nothing grew or shrank.
+    let longest: f32 = 0.0
+    let sum_cross: f32 = 0.0
+    let single = !b.wraps
+    let known_cross = if !single { UNKNOWN } else if b.column { f.inner_w } else { f.inner_h }
+    if b.column {
+        for k in first_line..last_line {
+            let line = l.flex_lines[k]
+            let sum = b.main_gap * (line.to - line.from - 1).to_f32()
+            for i in line.from..line.to { sum += l.items[i].wanted + main_margins(b, l.items[i].margin) }
+            longest = max(longest, sum)
+        }
+        // Even a height that is known can change, by limits like `min-height: min-content`.
+        room = inner_height(l, d, f, longest + sum_y(f.edge))
+    }
+    for k in first_line..last_line {
+        let line = l.flex_lines[k]
+        line.free = flex_line(mut l, b, line, room)
+
+        // Cross sizes, and from them the size of the line.
+        let above: f32 = UNKNOWN
+        let below: f32 = UNKNOWN
+        let tallest: f32 = 0.0
+        for i in line.from..line.to {
+            let item = l.items[i]
+            if item.node != 0 {
+                let space = flexed_space(f, b, item, known_cross)
+                // Asked for good where nothing about the question can change any more.
+                item.a = lay(mut l, d, item.node, space, if item.stretches && !known(known_cross) { .Measure } else { f.mode })
+            }
+            else if b.column { item.a = Answer { w: if item.stretches && known(known_cross) { known_cross } else { fit(flow_wants(mut l, d, item.flow, indent_of(d, f.node), UNKNOWN), f.inner_w) }, h: item.main } }
+            else {
+                item.a = lay_text(mut l, d, f, item.flow, item.main, 0.0, 0.0, .Measure)
+                if item.stretches && known(known_cross) { item.a.h = known_cross }
+            }
+            l.items[i] = item
+            let outer = (if b.column { item.a.w } else { item.a.h }) + cross_margins(b, item.margin)
+            if item.align is .Baseline && !has_auto_margin(d, item.node, b.column) {
+                let up = baseline_of(b, item)
+                above = max(above, up)
+                below = max(below, outer - up)
+            } else { tallest = max(tallest, outer) }
+        }
+        line.cross = max(tallest, above + below)
+        line.baseline = above
+        line.aligned = above + below
+        sum_cross += line.cross
+        l.flex_lines[k] = line
+    }
+    let count = last_line - first_line
+    if count > 1 { sum_cross += b.cross_gap * (count - 1).to_f32() }
+
+    out.h = sum_y(f.edge) + if b.column { longest } else { sum_cross }
+    let inner_h = inner_height(l, d, f, out.h)
+    let cross_size = if b.column { f.inner_w } else { inner_h }
+    let main_size = if b.column { inner_h } else { f.inner_w }
+
+    // Distribute the lines over the container.
+    let lines = Spread {}
+    if count > 0 {
+        if single { l.flex_lines[first_line].cross = cross_size }
+        else {
+            let free = cross_size - sum_cross
+            if s.align_content is .Normal | .Stretch | .Auto { if free > 0.0 { for k in first_line..last_line { l.flex_lines[k].cross += free / count.to_f32() } } }
+            else { lines = spread(s.align_content, free, count, b.wraps_reverse) }
+        }
+    }
+    let across = lines.start
+    for k in first_line..last_line {
+        let line = l.flex_lines[k]
+        let top = if b.wraps_reverse { cross_size - across - line.cross } else { across }
+        place_flex_line(mut l, d, f, b, line, main_size, top, known_cross, k == if b.wraps_reverse { last_line - 1 } else { first_line }, mut out)
+        across += line.cross + b.cross_gap + lines.between
+    }
+    l.items.truncate(first_item)
+    l.flex_lines.truncate(first_line)
+
+    if place && out.is & LEAKS != 0 { stand_in_flex(mut l, d, Frame { inner_h, ..f }, b) }
+    out
+}
+
+/// The final height of the content box when the content asks for the border box height `content`.
+fn inner_height(l: Layout, d: dom.Doc, f: Frame, content: f32) -> f32 {
+    max(used_height(l, d, f.node, f.space, f.pad, content, f.w) - sum_y(f.edge), 0.0)
+}
+
+/// Whether the item has an automatic margin, on the cross axis of a column if `column`, else of a row.
+fn has_auto_margin(d: dom.Doc, n: u32, column: bool) -> bool {
+    if n == 0 { return false }
+    let s = d.styles[n.to_u64()]
+    if column { is_auto(s.margin_left) || is_auto(s.margin_right) } else { is_auto(s.margin_top) || is_auto(s.margin_bottom) }
+}
+
+/// From the edge of the margin box to where the item is aligned with others. In a column that's its left edge.
+fn baseline_of(b: FlexBox, item: FlexItem) -> f32 {
+    if b.column { item.margin.left } else { item.margin.top + if known(item.a.first) { item.a.first } else { item.a.h } }
+}
+
+fn place_flex_line(mut l: Layout, d: dom.Doc, f: Frame, b: FlexBox, line: FlexLine, main_size: f32, top: f32, known_cross: f32, is_first: bool, mut out: Content) needs { dom.Text } {
+    let s = d.styles[f.node.to_u64()]
+    // In a column of automatic height with several lines, only the longest one has no space left over.
+    let free = main_size - b.main_gap * (line.to - line.from - 1).to_f32()
+    let autos: f32 = 0.0
+    for i in line.from..line.to {
+        let item = l.items[i]
+        free -= item.main + main_margins(b, item.margin)
+        if item.node != 0 {
+            let c = d.styles[item.node.to_u64()]
+            if is_auto(if b.column { c.margin_top } else { c.margin_left }) { autos += 1.0 }
+            if is_auto(if b.column { c.margin_bottom } else { c.margin_right }) { autos += 1.0 }
+        }
+    }
+    let each = if autos > 0.0 && free > 0.0 { free / autos } else { 0.0 }
+    let main = if each > 0.0 { Spread {} } else { spread(s.justify_content, free, line.to - line.from, b.reverse) }
+    let at = main.start
+    for i in line.from..line.to {
+        let item = l.items[i]
+        let m = item.margin
+        let before = if b.column { m.top } else { m.left }
+        let after = if b.column { m.bottom } else { m.right }
+        let auto_start = false
+        let auto_end = false
+        if item.node != 0 {
+            let c = d.styles[item.node.to_u64()]
+            if is_auto(if b.column { c.margin_top } else { c.margin_left }) { before += each }
+            if is_auto(if b.column { c.margin_bottom } else { c.margin_right }) { after += each }
+            auto_start = is_auto(if b.column { c.margin_left } else { c.margin_top })
+            auto_end = is_auto(if b.column { c.margin_right } else { c.margin_bottom })
+            // Stretched to a line whose size wasn't known before. A box with an aspect ratio that is as high already keeps the
+            // height that percentages in it refer to.
+            if item.stretches && line.cross != known_cross {
+                let same = !b.column && traits(l, item.node) & RATIO != 0 && item.a.h + cross_margins(b, m) == line.cross
+                item.a = lay(mut l, d, item.node, flexed_space(f, b, item, if same { known_cross } else { line.cross }), f.mode)
+            }
+            else if b.column && b.wraps && line.cross > f.inner_w { item.a = lay(mut l, d, item.node, flexed_space(f, b, item, line.cross), f.mode) }
+        }
+        else if b.column && item.stretches { item.a.w = line.cross }
+        else if b.column && b.wraps && line.cross > f.inner_w { item.a.w = fit(flow_wants(mut l, d, item.flow, indent_of(d, f.node), UNKNOWN), line.cross) }
+        let size = if b.column { item.a.w } else { item.a.h }
+        let start = if b.column { m.left } else { m.top }
+        let room = if item.node == 0 && item.stretches { 0.0 } else { line.cross - size - cross_margins(b, m) }
+        let offset: f32 = 0.0
+        if auto_start || auto_end { if room > 0.0 && auto_start { offset = if auto_end { snap(room / 2.0) } else { room } } }
+        else {
+            offset = match item.align {
+                .Center => snap(room / 2.0)
+                .End => room
+                .FlexEnd => if b.wraps_reverse { 0.0 } else { room }
+                .Start => 0.0
+                .Baseline => line.baseline - baseline_of(b, item) + if b.wraps_reverse { line.cross - line.aligned } else { 0.0 }
+                _ => if b.wraps_reverse { room } else { 0.0 }
+            }
+        }
+        let main_at = if b.reverse { main_size - at - after - item.main } else { at + before }
+        at += before + item.main + after + b.main_gap + main.between
+
+        let x = f.edge.left + if b.column { top + start + offset } else { main_at }
+        let y = f.edge.top + if b.column { main_at } else { top + start + offset }
+        x = snap_near(x)
+        y = snap_near(y)
+        let shift = dom.Point {}
+        // Text can be higher than its item.
+        let h = item.a.h
+        if item.node != 0 {
+            shift = shift_of(l, d, item.node, f)
+            if f.mode is .Place { put(mut l, f.node, item.node, x + shift.x, y + shift.y) }
+        } else {
+            if !b.column && item.stretches { h = line.cross }
+            item.a = lay_text(mut l, d, f, item.flow, if b.column { item.a.w } else { item.main }, x, y, f.mode)
+        }
+        out.is |= item.a.is & (LEAKS | UNSURE)
+        out.reach(x + shift.x, y + shift.y, item.a)
+        out.end_x = max(out.end_x, x + max(item.a.w + m.right, 0.0))
+        out.end_y = max(out.end_y, y + max(h + m.bottom, 0.0))
+        out.begin_x = min(out.begin_x, x - m.left)
+        out.begin_y = min(out.begin_y, y - m.top)
+        // The first item one sees gives the baseline, unless one of that line is aligned to it.
+        if is_first && (!known(out.last) && (i == line.from || b.reverse) || item.align is .Baseline && !b.column && !known(out.last)) {
+            out.first = y + if known(item.a.first) { item.a.first } else { item.a.h }
+            if item.align is .Baseline && !b.column { out.last = out.first }
+        }
+    }
+}
+
+/// Absolute children stand where they would be as the only item.
+fn stand_in_flex(mut l: Layout, d: dom.Doc, f: Frame, b: FlexBox) {
+    let s = d.styles[f.node.to_u64()]
+    let side_main: f32 = match s.justify_content {
+        .Center | .SpaceAround | .SpaceEvenly => 0.5
+        .End => 1.0
+        .FlexEnd => if b.reverse { 0.0 } else { 1.0 }
+        .Start => 0.0
+        _ => if b.reverse { 1.0 } else { 0.0 }
+    }
+    let n = first_child(l, d, f.node)
+    while n != dom.NONE {
+        if traits(l, n) & OUT != 0 {
+            let side_cross: f32 = match flex_align(d, f.node, n) {
+                .Center => 0.5
+                .End => 1.0
+                .FlexEnd => if b.wraps_reverse { 0.0 } else { 1.0 }
+                .Start | .Baseline => 0.0
+                _ => if b.wraps_reverse { 1.0 } else { 0.0 }
+            }
+            let side_x = if b.column { side_cross } else { side_main }
+            let side_y = if b.column { side_main } else { side_cross }
+            stand(mut l, n, f.edge.left + f.inner_w * side_x, f.edge.top + f.inner_h * side_y, side_x, side_y)
+        }
+        n = next_child(l, d, f.node, n)
+    }
+}
+
+/// Content widths a flex container wants.
+fn flex_wants(mut l: Layout, d: dom.Doc, n: u32, inner_h: f32) -> Wants needs { dom.Text } {
+    let s = d.styles[n.to_u64()]
+    let b = flex_box(s, UNKNOWN, inner_h)
+    let f = Frame { node: n, inner_w: UNKNOWN, inner_h, base_h: inner_h }
+    let from = l.items.len()
+    let _ = collect_items(mut l, d, f, b)
+    let out = Wants {}
+    let count = l.items.len() - from
+    for i in from..l.items.len() {
+        let item = l.items[i]
+        let w = if item.node == 0 { flow_wants(mut l, d, item.flow, indent_of(d, f.node), UNKNOWN) }
+            else { contribution(mut l, d, item.node, Space { base_h: inner_h, h: inner_h, how: if !b.column && item.stretches && !b.wraps { FILL_H } else { 0 } }) }
+        let m = sum_x(item.margin)
+        if b.column { out.cover(w, m); continue }
+        if w.by_height { out.by_height = true }
+        // An item that can't flex as far as its content would like keeps its hypothetical size.
+        if item.definite {
+            if !b.wraps && (w.min > item.base && item.grow == 0.0 || w.min < item.base && item.shrink == 0.0) { w.min = item.wanted }
+            if w.max > item.base && item.grow == 0.0 || w.max < item.base && item.shrink == 0.0 { w.max = item.wanted }
+        }
+        out.min = if b.wraps { max(out.min, w.min + m) } else { out.min + w.min + m }
+        out.max += w.max + m
+    }
+    if !b.column && count > 1 {
+        let gaps = b.main_gap * (count - 1).to_f32()
+        out.max += gaps
+        if !b.wraps { out.min += gaps }
+    }
+    if b.column && b.wraps { out.by_height = true }
+    // Lines are full at the height of the container, or at its limit.
+    let full = inner_h
+    if !known(full) && b.column && b.wraps {
+        let edges = sum_y(borders(s)) + sum_y(paddings(s, UNKNOWN))
+        let high = border_box(s, s.max_height, UNKNOWN, edges)
+        if known(high) { full = high - edges }
+    }
+    if b.column && b.wraps && count > 1 && known(full) {
+        // As wide as the lines are when every item has its widest size.
+        let first_line = l.flex_lines.len()
+        break_flex_lines(mut l, b, from, full)
+        let sum: f32 = 0.0
+        for k in first_line..l.flex_lines.len() {
+            let widest: f32 = 0.0
+            for i in l.flex_lines[k].from..l.flex_lines[k].to {
+                let item = l.items[i]
+                let w = if item.node == 0 { flow_wants(mut l, d, item.flow, indent_of(d, f.node), UNKNOWN) } else { contribution(mut l, d, item.node, Space { base_h: inner_h, h: inner_h }) }
+                widest = max(widest, w.max + sum_x(item.margin))
+            }
+            sum += widest + if k > first_line { b.cross_gap } else { 0.0 }
+        }
+        l.flex_lines.truncate(first_line)
+        out.max = max(sum, out.min)
+    }
+    l.items.truncate(from)
+    out
+}

@@ -1,0 +1,269 @@
+/// Shadows, backgrounds and borders.
+namespace paint
+
+/// The border box of an element, or of one line's part of an inline element.
+@derive(Copy) struct Area {
+    /// In device pixels, not rounded.
+    x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0
+    /// In CSS px.
+    border: dom.Edges = dom.Edges {}, padding: dom.Edges = dom.Edges {}
+    /// An inline element that is split over lines has no left or right edge where it was cut.
+    starts: bool = true, ends: bool = true
+    /// Where there is no border, on screen: behind the legend of a fieldset.
+    gap: Bounds = Bounds {}
+}
+
+fn draw_box(d: dom.Doc, n: u32, x: f32, y: f32, mut out: Drawing) needs { Atlas } {
+    let box = box_of(d, n)
+    out.on_screen = false
+    let s = style_of(d, n)
+    if is_native(d, n) {
+        let b = Bounds { x0: snap(x), y0: snap(y), x1: snap(x + box.w * d.scale), y1: snap(y + box.h * d.scale) }
+        draw_shadows(s, b, Radii.of(s, box.w * d.scale, box.h * d.scale, d.scale), false, d.scale, false, mut out)
+    } else {
+        let k = d.scale
+        let area = Area { x, y, w: box.w * k, h: box.h * k, border: box.border, padding: box.padding }
+        let legend = legend_in(d, n)
+        if legend != dom.NONE {
+            // The border runs through the middle of the legend, if that is higher.
+            let b = box_of(d, legend)
+            let above = most(b.h - box.border.top, 0.0) * 0.5
+            area.gap = Bounds { x0: snap(x + b.x * k), y0: snap(y), x1: snap(x + (b.x + b.w) * k), y1: snap(y + most(b.h, box.border.top) * k) }
+            area.y += above * k
+            area.h -= above * k
+            area.padding.top -= above
+        }
+        decorate(s, area, k, 0, mut out)
+    }
+    draw_control(d, n, x, y, mut out)
+    if has_arrow(d, n) { draw_select_arrow(d, n, x, y, mut out) }
+}
+
+/// The legend that stands in the border of box `n`, or NONE.
+priv fn legend_in(d: dom.Doc, n: u32) -> u32 {
+    if node_of(d, n).tag != "fieldset" { return dom.NONE }
+    let at = node_of(d, n).first
+    while at != dom.NONE && !(node_of(d, at).tag == "legend" && box_of(d, at).shown && !(style_of(d, at).position is .Absolute | .Fixed)) { at = node_of(d, at).next }
+    at
+}
+
+/// Draws everything a box has besides its content. `xform` is a number in `out.xforms`.
+fn decorate(s: dom.Style, area: Area, k: f32, xform: u32, mut out: Drawing) needs { Atlas } {
+    let outer = Bounds { x0: snap(area.x), y0: snap(area.y), x1: snap(area.x + area.w), y1: snap(area.y + area.h) }
+    let edges = borders_px(area.border, k)
+    let radii = Radii.of(s, area.w, area.h, k)
+    if !area.starts {
+        edges.left = 0.0
+        radii = Radii { x: radii.x * f4(0.0, 1.0, 1.0, 0.0), y: radii.y * f4(0.0, 1.0, 1.0, 0.0) }
+    }
+    if !area.ends {
+        edges.right = 0.0
+        radii = Radii { x: radii.x * f4(1.0, 0.0, 0.0, 1.0), y: radii.y * f4(1.0, 0.0, 0.0, 1.0) }
+    }
+    let first = out.insts.len()
+    let solid = s.background.a >= 1.0 && s.background_clip is .BorderBox
+    draw_shadows(s, outer, radii, solid, k, false, mut out)
+
+    let padding_box = Bounds { x0: outer.x0 + edges.left, y0: outer.y0 + edges.top, x1: outer.x1 - edges.right, y1: outer.y1 - edges.bottom }
+    let content_box = Bounds { x0: padding_box.x0 + area.padding.left * k, y0: padding_box.y0 + area.padding.top * k, x1: padding_box.x1 - area.padding.right * k, y1: padding_box.y1 - area.padding.bottom * k }
+    let boxes = Boxes { outer, padding: padding_box, content: content_box, radii, edges, inset: dom.Edges { top: edges.top + area.padding.top * k, right: edges.right + area.padding.right * k, bottom: edges.bottom + area.padding.bottom * k, left: edges.left + area.padding.left * k } }
+    // The last fill that covers the whole border box. The border goes into the same instance if it can: that saves
+    // one, and no background shines through at the edge.
+    let fill: Option<u64> = .None
+    if s.background.a > 0.0 && !(s.background_clip is .Text) {
+        let (to, corners) = boxes.pick(s.background_clip)
+        if !to.empty() {
+            if s.background_clip is .BorderBox { fill = .Some(out.insts.len()) }
+            out.add(filled(to, corners, s.background), to)
+        }
+    }
+    for i in 0..s.backgrounds.len() {
+        let layer = s.backgrounds[s.backgrounds.len() - 1 - i]
+        if layer.clip is .Text { continue }
+        if draw_backdrop(layer, s, boxes, k, mut out) { fill = .Some(out.insts.len() - 1) }
+    }
+    draw_borders(s, area, outer, radii, edges, fill, mut out)
+    draw_shadows(s, padding_box, radii.shrunk(edges), false, k, true, mut out)
+    if xform != 0 { for i in first..out.insts.len() { out.insts[i].xform = xform } }
+}
+
+@derive(Copy) struct Boxes { outer: Bounds, padding: Bounds, content: Bounds, radii: Radii, edges: dom.Edges, inset: dom.Edges }
+
+fn Boxes.pick(b: Boxes, which: dom.BoxRef) -> (Bounds, Radii) {
+    match which {
+        .BorderBox | .Text => (b.outer, b.radii)
+        .PaddingBox => (b.padding, b.radii.shrunk(b.edges))
+        .ContentBox => (b.content, b.radii.shrunk(b.inset))
+    }
+}
+
+fn filled(b: Bounds, radii: Radii, color: dom.Color) -> Inst {
+    let sharp = if radii.none() { NO_AA } else { 0 }
+    Inst { rect: f4(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0), rx: radii.halves_x(), ry: radii.halves_y(), color: half_color(color), kind: BOX | sharp }
+}
+
+fn draw_shadows(s: dom.Style, b: Bounds, radii: Radii, solid: bool, k: f32, inset: bool, mut out: Drawing) {
+    // The first one in the list is on top.
+    for i in 0..s.shadows.len() {
+        let shadow = s.shadows[s.shadows.len() - 1 - i]
+        if shadow.inset != inset || shadow.color.a <= 0.0 { continue }
+        let sigma = shadow.blur * k * 0.5
+        let inst = Inst {
+            rect: f4(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0), rx: radii.halves_x(), ry: radii.halves_y(), color: half_color(shadow.color)
+            a: f4(shadow.x * k, shadow.y * k, sigma, shadow.spread * k), b: f4(if solid { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0), kind: if inset { INSET } else { SHADOW }
+        }
+        let far = if inset { 0.0 } else { shadow.spread * k + sigma * 3.0 }
+        out.add(inst, Bounds { x0: b.x0 + shadow.x * k - far, y0: b.y0 + shadow.y * k - far, x1: b.x1 + shadow.x * k + far, y1: b.y1 + shadow.y * k + far }.around(b))
+    }
+}
+
+fn draw_borders(s: dom.Style, area: Area, outer: Bounds, radii: Radii, edges: dom.Edges, fill: Option<u64>, mut out: Drawing) {
+    let sides = [s.border_top, s.border_right, s.border_bottom, s.border_left]
+    let flags = [SIDE_TOP, SIDE_RIGHT, SIDE_BOTTOM, SIDE_LEFT]
+    let widths = [edges.top, edges.right, edges.bottom, edges.left]
+    let done: u32 = 0
+    let all_sides: u32 = 0
+    for i in 0u64..4 { if widths[i] > 0.0 { all_sides |= flags[i] } }
+    if all_sides == 0 || outer.empty() { return }
+    for i in 0u64..4 {
+        if done & flags[i] != 0 || widths[i] <= 0.0 || !paints(sides[i]) { continue }
+        // Sides that look the same are drawn together.
+        let same: u32 = 0
+        for j in i..4 { if widths[j] > 0.0 && sides[j].color == sides[i].color && sides[j].style == sides[i].style { same |= flags[j] } }
+        done |= same
+        let look = match sides[i].style { .Dashed => DASHED, .Dotted => DOTTED, .Double => DOUBLE, _ => 0 }
+        let which = if same == all_sides { look } else { look | same }
+        let w = f4(widths[0], widths[1], widths[2], widths[3])
+        if which == 0 && area.gap.empty() && fill is .Some(at) {
+            out.insts[at].a = w
+            out.insts[at].color2 = half_color(sides[i].color)
+            continue
+        }
+        let inst = filled(outer, radii, dom.Color {})
+        inst.kind |= NO_FILL | which
+        inst.a = w
+        inst.color2 = half_color(sides[i].color)
+        if area.gap.empty() { out.add(inst, outer); continue }
+        let gap = area.gap
+        for part in [Bounds { x1: gap.x0, ..outer }, Bounds { x0: gap.x1, ..outer }, Bounds { x0: gap.x0, y0: gap.y1, x1: gap.x1, y1: outer.y1 }] {
+            if part.empty() { continue }
+            out.clips.push(ClipShape { x: part.x0, y: part.y0, w: part.x1 - part.x0, h: part.y1 - part.y0 })
+            inst.clip = out.clips.len().to_u32()
+            out.add(inst, part)
+        }
+    }
+}
+
+fn draw_outline(d: dom.Doc, n: u32, x: f32, y: f32, mut out: Drawing) {
+    let s = style_of(d, n)
+    let box = box_of(d, n)
+    let k = d.scale
+    out.on_screen = false
+    let width = border_px(s.outline.width, k)
+    let by = s.outline_offset * k + width
+    let outer = Bounds { x0: snap(x) - by, y0: snap(y) - by, x1: snap(x + box.w * k) + by, y1: snap(y + box.h * k) + by }
+    if outer.empty() || width <= 0.0 { return }
+    let inst = filled(outer, Radii.of(s, box.w * k, box.h * k, k).grown(by), dom.Color {})
+    inst.kind |= NO_FILL | (match s.outline.style { .Dashed => DASHED, .Dotted => DOTTED, .Double => DOUBLE, _ => 0 })
+    inst.a = all(width)
+    inst.color2 = half_color(s.outline.color)
+    out.add(inst, outer)
+}
+
+// ---------------------------------------------------------------- background images
+
+/// Draws one background layer. Returns whether its last instance covers the whole border box.
+fn draw_backdrop(layer: dom.Backdrop, s: dom.Style, boxes: Boxes, k: f32, mut out: Drawing) -> bool needs { Atlas } {
+    let (to, corners) = boxes.pick(layer.clip)
+    let (area, _) = boxes.pick(layer.origin)
+    let room_w = area.x1 - area.x0
+    let room_h = area.y1 - area.y0
+    if to.empty() || room_w <= 0.0 || room_h <= 0.0 { return false }
+    match layer.image {
+        .None => false
+        .Gradient(g) => {
+            let (w, h) = tile_size(layer, s, room_w, room_h, 0.0, 0.0, k)
+            if w <= 0.0 || h <= 0.0 { return false }
+            let x = area.x0 + s.resolve(layer.x, (room_w - w) / k) * k
+            let y = area.y0 + s.resolve(layer.y, (room_h - h) / k) * k
+            let (gap_x, start_x) = gap(layer.repeat_x, x, w, area.x0, room_w)
+            let (gap_y, start_y) = gap(layer.repeat_y, y, h, area.y0, room_h)
+            let paint = add_gradient(g, s, start_x, start_y, w, h, k, mut out)
+            let inst = filled(to, corners, dom.Color { a: 1.0 })
+            inst.paint = paint
+            if start_x > to.x0 || start_y > to.y0 || start_x + w < to.x1 || start_y + h < to.y1 {
+                let at = (paint - 1).to_u64()
+                out.paints[at].tile = f4(start_x, start_y, w, h)
+                out.paints[at].gap_x = gap_x
+                out.paints[at].gap_y = gap_y
+            }
+            out.add(inst, to)
+            layer.clip is .BorderBox
+        }
+        .Url(url) => {
+            let picture = Atlas.image(url)
+            if picture.texture == 0 { return false }
+            let (w, h) = tile_size(layer, s, room_w, room_h, picture.w * k, picture.h * k, k)
+            if w <= 0.0 || h <= 0.0 { return false }
+            let x = area.x0 + s.resolve(layer.x, (room_w - w) / k) * k
+            let y = area.y0 + s.resolve(layer.y, (room_h - h) / k) * k
+            let (gap_x, start_x) = gap(layer.repeat_x, x, w, area.x0, room_w)
+            let (gap_y, start_y) = gap(layer.repeat_y, y, h, area.y0, room_h)
+            out.clips.push(ClipShape { x: to.x0, y: to.y0, w: to.x1 - to.x0, h: to.y1 - to.y0, rx: corners.halves_x(), ry: corners.halves_y() })
+            draw_tiles(picture, Bounds { x0: start_x, y0: start_y, x1: start_x + w, y1: start_y + h }, gap_x, gap_y, to, out.clips.len().to_u32(), mut out)
+            false
+        }
+    }
+}
+
+/// `nw` and `nh`: the image's own size in device pixels, 0 for gradients.
+fn tile_size(layer: dom.Backdrop, s: dom.Style, room_w: f32, room_h: f32, nw: f32, nh: f32, k: f32) -> (f32, f32) {
+    let natural = nw > 0.0 && nh > 0.0
+    let (w, h) = match layer.size {
+        .Auto => if natural { (nw, nh) } else { (room_w, room_h) }
+        .Cover => if natural { let f = most(room_w / nw, room_h / nh); (nw * f, nh * f) } else { (room_w, room_h) }
+        .Contain => if natural { let f = least(room_w / nw, room_h / nh); (nw * f, nh * f) } else { (room_w, room_h) }
+        .Of(a, b) => {
+            let w = if a is .Fixed(l) { s.resolve(l, room_w / k) * k } else { -1.0 }
+            let h = if b is .Fixed(l) { s.resolve(l, room_h / k) * k } else { -1.0 }
+            if w < 0.0 && h < 0.0 {
+                if natural { (nw, nh) } else { (room_w, room_h) }
+            } else if w < 0.0 {
+                (if natural { h * nw / nh } else { room_w }, h)
+            } else if h < 0.0 {
+                (w, if natural { w * nh / nw } else { room_h })
+            } else { (w, h) }
+        }
+    }
+    // round: a whole number of tiles.
+    (if layer.repeat_x is .Round && w > 0.0 { room_w / most((room_w / w).round(), 1.0) } else { w }, if layer.repeat_y is .Round && h > 0.0 { room_h / most((room_h / h).round(), 1.0) } else { h })
+}
+
+/// The space between tiles along one axis, negative when they don't repeat, and where the first one starts.
+fn gap(repeat: dom.Repeat, at: f32, size: f32, from: f32, room: f32) -> (f32, f32) {
+    match repeat {
+        .NoRepeat => (-1.0, at)
+        .Space => {
+            let count = (room / size).floor()
+            if count < 2.0 { (-1.0, at) } else { ((room - count * size) / (count - 1.0), from) }
+        }
+        _ => (0.0, at)
+    }
+}
+
+fn draw_tiles(p: Picture, tile: Bounds, gap_x: f32, gap_y: f32, to: Bounds, clip: u32, mut out: Drawing) {
+    let w = tile.x1 - tile.x0
+    let h = tile.y1 - tile.y0
+    // The first tile that reaches into the box, and how many there are.
+    let x = if gap_x < 0.0 { tile.x0 } else { tile.x0 - ((tile.x0 - to.x0) / (w + gap_x)).ceil() * (w + gap_x) }
+    let y = if gap_y < 0.0 { tile.y0 } else { tile.y0 - ((tile.y0 - to.y0) / (h + gap_y)).ceil() * (h + gap_y) }
+    let columns = if gap_x < 0.0 { 1.0 } else { ((to.x1 - x) / (w + gap_x)).ceil() }
+    let rows = if gap_y < 0.0 { 1.0 } else { ((to.y1 - y) / (h + gap_y)).ceil() }
+    let count = std.f32.clamp(columns, 0.0, 200.0).to_u32()
+    for j in 0..std.f32.clamp(rows, 0.0, 200.0).to_u32() {
+        for i in 0..count {
+            let r = f4(x + i.to_f32() * (w + gap_x), y + j.to_f32() * (h + gap_y), w, h)
+            out.add(Inst { kind: IMAGE, rect: r, a: f4(0.0, 0.0, p.w, p.h), b: f4(p.texture.to_f32(), 0.0, 0.0, 0.0), color: half_color(dom.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }), clip }, to)
+        }
+    }
+}

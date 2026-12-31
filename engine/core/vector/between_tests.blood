@@ -1,0 +1,31 @@
+namespace vector
+
+fn extent(d: str, top: f32, bottom: f32) -> str {
+    let p = Path.parse(d)
+    match p.between(top, bottom) { .Some((x0, x1)) => "${(x0 * 100.0).round().to_i32()} ${(x1 * 100.0).round().to_i32()}", .None => "nothing" }
+}
+
+test "how wide an outline is between two heights" {
+    // A "g" made of two boxes: a wide one above the baseline, a narrow one below.
+    let g = "M0 -8 H10 V0 H0 Z M4 0 H6 V3 H4 Z"
+    assert extent(g, 1.0, 2.0) == "400 600"
+    assert extent(g, -2.0, -1.0) == "0 1000"
+    assert extent(g, 4.0, 5.0) == "nothing"
+    // What's between two parts belongs to it.
+    assert extent("M0 0 H1 V3 H0 Z M8 0 H9 V3 H8 Z", 1.0, 2.0) == "0 900"
+    // It only touches: nothing is inside.
+    assert extent("M3 0 L4 5", 9.0, 10.0) == "nothing"
+    // Between both heights only a corner.
+    assert extent("M0 0 L5 2 L10 0 Z", 1.0, 3.0) == "250 750"
+}
+
+test "curves are as wide as they really are, also the ones that began as quadratic curves" {
+    // The highest point of this one is at y = 5, where t = 0.5.
+    assert extent("M0 0 Q5 10 10 0", 4.0, 6.0) == "276 724"
+    // The same curve with two control points, as DirectWrite gives it.
+    let quad = extent("M0 0 Q3 9 10 1", 2.0, 3.0)
+    assert extent("M0 0 C2 6 5.333333 6.333333 10 1", 2.0, 3.0) == quad
+    // A circle of four cubic curves.
+    let circle = "M10 0 C10 5.523 5.523 10 0 10 C-5.523 10 -10 5.523 -10 0 C-10 -5.523 -5.523 -10 0 -10 C5.523 -10 10 -5.523 10 0 Z"
+    assert extent(circle, 6.0, 7.0) == "-800 800"
+}

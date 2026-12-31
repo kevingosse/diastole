@@ -1,0 +1,8 @@
+<!doctype html><meta charset=utf8><style>
+*{box-sizing:border-box}body{margin:0;height:100vh;background:linear-gradient(#14161c,#0c0d11);display:grid;grid-template-columns:repeat(20,1fr);gap:8px;padding:12px;align-content:start;font:10px "Segoe UI";color:#dfe3ec;overflow:hidden}
+.c{height:44px;border-radius:8px;border:1px solid #353a47;background:linear-gradient(#242833,#1a1d25);padding:7px;animation:s 1.6s ease-in-out infinite alternate}
+.t{height:6px;border-radius:3px;background:#10121a;margin-top:6px}.b{height:6px;border-radius:3px;background:linear-gradient(90deg,#5b8cff,#b05bff);animation:w 2.1s cubic-bezier(.4,0,.2,1) infinite alternate}
+@keyframes w{from{width:10%}to{width:90%}}@keyframes s{from{box-shadow:0 1px 4px #5b8cff30}to{box-shadow:0 4px 18px #5b8cffb0}}
+</style><script>
+let h='';for(let i=0;i<300;i++)h+=`<div class=c style="animation-delay:${-i*37}ms">cpu ${(i*7.3%100).toFixed(1)}%<div class=t><div class=b style="animation-delay:${-i*53}ms"></div></div></div>`;document.write(h);
+let n=0,t0=performance.now();(function f(){n++;requestAnimationFrame(f)})();setInterval(()=>{const t=performance.now();document.title='fps '+(n*1000/(t-t0)).toFixed(0);n=0;t0=t},1000)</script>

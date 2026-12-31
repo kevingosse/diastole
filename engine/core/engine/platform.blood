@@ -1,0 +1,119 @@
+/// Fonts, the glyph texture and images: `dia_platform` in engine/include/dia_gpu.h, a table of C functions.
+namespace engine
+
+/// Field for field like `dia_platform`. Function pointers are plain numbers here.
+@derive(Copy) @repr(C) pub struct Platform {
+    me: u64 = 0, font: u64 = 0, font_metrics: u64 = 0, shape: u64 = 0, glyph_slot: u64 = 0, glyph_outline: u64 = 0
+    mask_slot: u64 = 0, line_slot: u64 = 0, atlas_generation: u64 = 0, image: u64 = 0, image_free: u64 = 0, begin_frame: u64 = 0
+    words: u64 = 0
+    /// The rest of `dia_host` in engine/include/dia_engine.h.
+    host: u64 = 0, picture: u64 = 0, draw: u64 = 0, reports: u64 = 0
+}
+
+extern service Calls {
+    @indirect fn font(f: u64, me: u64, families: [u8], weight: f32, stretch: f32, italic: u32) -> u32
+    @indirect fn font_metrics(f: u64, me: u64, font: u32, mut out: dom.FontMetrics)
+    @indirect fn shape(f: u64, me: u64, font: u32, size: f32, features: u32, text: [u8], mut out: [dom.Glyph]) -> u64
+    @indirect fn glyph_slot(f: u64, me: u64, font: u32, glyph: u32, size: f32, quarter: u32, mut out: paint.Slot)
+    @indirect fn glyph_outline(f: u64, me: u64, font: u32, glyph: u32, mut verbs: [u8], mut values: [f32], mut value_count: u64) -> u64
+    @indirect fn mask_slot(f: u64, me: u64, w: u32, h: u32, coverage: [u8], mut out: paint.Slot, keep: u32)
+    @indirect fn line_slot(f: u64, me: u64, w: u32, h: u32, pieces: [vector.Piece], mut out: paint.Slot, keep: u32)
+    @indirect fn atlas_generation(f: u64, me: u64) -> u32
+    @indirect fn picture(f: u64, me: u64, url: [u8], mut width: f32, mut height: f32) -> u32
+    @indirect fn begin_frame(f: u64, me: u64)
+    @indirect fn words(f: u64, me: u64, text: [u8], mut out: [u32]) -> u64
+    @indirect fn draw(f: u64, me: u64, head: FrameHead, insts: [paint.Inst], xforms: [paint.Xform], clips: [paint.ClipShape], paints: [paint.GradientPaint], stops: [paint.ColorStop], points: [dom.Point], cmds: [paint.Cmd], filters: [paint.FilterStep])
+    @indirect fn reports(f: u64, me: u64, list: [Event], text: [u8])
+}
+
+/// Texts are copied first: for all Blood knows, C could keep a pointer to them.
+layer NativeText(p: Platform): dom.Text needs { Calls } {
+    fn font(families: view str, weight: f32, stretch: f32, italic: bool) -> u32 { Calls.font(p.font, p.me, std.bytes.of_str(families), weight, stretch, if italic { 1 } else { 0 }) }
+    fn metrics(font: u32) -> dom.FontMetrics {
+        let m = dom.FontMetrics {}
+        Calls.font_metrics(p.font_metrics, p.me, font, mut m)
+        m
+    }
+    fn shape(font: u32, size: f32, features: u32, text: view str, mut out: Vec<dom.Glyph>) -> () {
+        let bytes = std.bytes.of_str(text)
+        // One glyph per byte is enough for nearly everything.
+        let room = bytes.len() + 8
+        loop {
+            let glyphs = Vec.filled(room, dom.Glyph {})
+            let space = glyphs.view_of_mut()
+            let count = Calls.shape(p.shape, p.me, font, size, features, bytes, mut space)
+            if count <= room {
+                glyphs.truncate(count)
+                out.append_copy(glyphs)
+                return
+            }
+            room = count
+        }
+    }
+    fn words(text: view str, mut out: Vec<u32>) -> () {
+        // There are never more words than bytes.
+        let ends: Vec<u32> = Vec.filled(text.len(), 0)
+        let space = ends.view_of_mut()
+        let count = Calls.words(p.words, p.me, std.bytes.of_str(text), mut space)
+        if count == 0 { dom.plain_words(text, mut out) }
+        for i in 0..std.num.min(count, ends.len()) { out.push(ends[i]) }
+    }
+}
+
+layer NativeAtlas(p: Platform): paint.Atlas needs { Calls } {
+    fn glyph(font: u32, id: u32, size: f32, quarter: u32) -> paint.Slot {
+        let slot = paint.Slot {}
+        Calls.glyph_slot(p.glyph_slot, p.me, font, id, size, quarter, mut slot)
+        slot
+    }
+    fn outline(font: u32, id: u32, mut out: vector.Path) -> () {
+        let verbs: Vec<u8> = Vec.filled(64, 0)
+        let values: Vec<f32> = Vec.filled(256, 0.0)
+        loop {
+            let value_count: u64 = 0
+            let verb_space = verbs.view_of_mut()
+            let value_space = values.view_of_mut()
+            let count = Calls.glyph_outline(p.glyph_outline, p.me, font, id, mut verb_space, mut value_space, mut value_count)
+            if count <= verbs.len() && value_count <= values.len() {
+                add_outline(verbs.view_of()[..count], values, mut out)
+                return
+            }
+            verbs = Vec.filled(std.num.max(count, verbs.len()), 0)
+            values = Vec.filled(std.num.max(value_count, values.len()), 0.0)
+        }
+    }
+    fn mask(w: u32, h: u32, coverage: [u8], keep: bool) -> paint.Slot {
+        let slot = paint.Slot {}
+        Calls.mask_slot(p.mask_slot, p.me, w, h, coverage, mut slot, if keep { 1 } else { 0 })
+        slot
+    }
+    fn line(w: u32, h: u32, pieces: [vector.Piece], keep: bool) -> paint.Slot {
+        let slot = paint.Slot {}
+        Calls.line_slot(p.line_slot, p.me, w, h, pieces, mut slot, if keep { 1 } else { 0 })
+        slot
+    }
+    fn generation() -> u32 { Calls.atlas_generation(p.atlas_generation, p.me) }
+    fn image(url: view str) -> paint.Picture {
+        let w: f32 = 0.0
+        let h: f32 = 0.0
+        let texture = Calls.picture(p.picture, p.host, std.bytes.of_str(url), mut w, mut h)
+        paint.Picture { texture, w, h }
+    }
+}
+
+/// Verbs: 0 move, 1 line, 2 quadratic, 3 cubic, 4 close.
+fn add_outline(verbs: [u8], points: [f32], mut out: vector.Path) {
+    let i: u64 = 0
+    for v in verbs {
+        let count: u64 = match v { 0 | 1 => 2, 2 => 4, 3 => 6, _ => 0 }
+        if i + count > points.len { return }
+        match v {
+            0 => out.move_to(points[i], points[i + 1])
+            1 => out.line_to(points[i], points[i + 1])
+            2 => out.quad_to(points[i], points[i + 1], points[i + 2], points[i + 3])
+            3 => out.cubic_to(points[i], points[i + 1], points[i + 2], points[i + 3], points[i + 4], points[i + 5])
+            _ => out.close()
+        }
+        i += count
+    }
+}

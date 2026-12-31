@@ -1,0 +1,2 @@
+/// The core as a library with a C interface: diastole_core.dll, or a part of the runtime where Blood can link statically.
+Package { name: "api", src: ".", caps: [.Fs, .Clock], deps: [Dep { name: "core", caps: [.Fs, .Clock] }], ffi: Ffi { symbols: ["@indirect", "dia_core_*"] } }

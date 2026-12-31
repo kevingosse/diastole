@@ -1,0 +1,59 @@
+/// What the app reaches from any of its threads: its data, and the commands that wait for its answer.
+///
+/// It lives in a box of its own. If a mistake in the session ends that one, the app's data are still there for the next.
+namespace core
+
+pub struct Desk {
+    pub contract: Contract
+    /// Compare everything the app says with the contract.
+    pub check: bool
+    pub store: Store
+    calls: Map<u64, Call> = Map.new()
+    answers: Vec<Answer> = []
+    next_call: u64 = 0
+}
+/// A command that waits for an answer. `id`: the UI's own number for it, as JSON.
+struct Call { ui: u64, id: Vec<u8>, command: u64 }
+/// A message for a UI.
+pub struct Answer { pub ui: u64, pub text: Vec<u8> }
+
+pub fn Desk.open(contract: [u8], check: bool) -> Desk fails { Refused } {
+    let contract = Contract.parse(contract)?
+    let store = Store.new(contract)
+    Desk { contract, check, store }
+}
+
+/// True if there is something new to send.
+pub fn Desk.fulfil(mut d: Desk, move wish: Wish) -> bool fails { Refused } {
+    if d.check { d.contract.check_at(wish.path, wish.value)? }
+    d.store.fulfil(move wish)?
+}
+
+pub fn Desk.await_answer(mut d: Desk, ui: u64, move id: Vec<u8>, command: u64) -> u64 {
+    d.next_call += 1
+    d.calls.insert(d.next_call, Call { ui, id, command })
+    d.next_call
+}
+
+/// The app's answer to a command: a value, or why it failed.
+pub fn Desk.answer(mut d: Desk, call_id: u64, value: Option<Json>, why: [u8]) fails { Refused } {
+    let .Some(call) = d.calls.get_view(call_id) else { fail Refused { why: "no command waits for an answer under the id $call_id" } }
+    let command: view Command = d.contract.commands[call.command]
+    if value is .Some(v) { if command.returns is .Some(kind) { if d.check { d.contract.check(kind, v, "the answer of ${command.name}()")? } } }
+    let text: Vec<u8> = []
+    text.push_str(if value is .Some(_) { "{\"t\":\"ret\",\"id\":" } else { "{\"t\":\"fail\",\"id\":" })
+    text.push_bytes(call.id)
+    match value {
+        .Some(v) => { text.push_str(",\"v\":"); v.write(mut text) }
+        .None => { text.push_str(",\"e\":"); write_string(mut text, std.text.from_utf8_lossy(why)) }
+    }
+    text.push('}')
+    d.answers.push(Answer { ui: call.ui, text })
+    let _ = d.calls.remove(call_id)
+}
+
+/// Where the streams are in their common block: {"streams":{name:[offset,length]}}
+pub fn Desk.stream_layout(d: Desk) -> Vec<u8> {
+    let list = [member(s.name, Json.List { items: [Json.count(s.offset), Json.count(s.length)] }) for s in d.contract.streams]
+    object([member("streams", object(list))]).to_bytes()
+}

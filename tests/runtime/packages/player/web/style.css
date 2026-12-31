@@ -1,0 +1,16 @@
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { display: flex; flex-direction: column; background: {{color}}; color: white; font: 14px "Segoe UI", sans-serif; }
+header { padding: 16px 24px; height: 216px; }
+h1 { margin: 0; font-size: 28px; }
+p { margin: 6px 0; }
+button { position: absolute; left: 24px; top: 82px; width: 52px; height: 24px; }
+#next { left: 80px; }  /* and on this */
+#time { margin-left: 120px; }
+canvas { display: block; margin: 8px 0; }
+input { position: absolute; left: 24px; top: 180px; width: 300px; height: 24px; }  /* a test clicks on it */
+ul { flex: 1; margin: 0; padding: 0 24px 24px; overflow: auto; list-style: none; }
+li { display: flex; gap: 12px; padding: 6px 8px; border-radius: 6px; }
+li:hover { background: #fff2; }
+li.current { background: #fff3; }
+li span:first-child { flex: 1; }

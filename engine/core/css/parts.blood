@@ -1,0 +1,182 @@
+/// The parts of scrollbars and sliders that CSS can style: `dom.Node.parts`. They are styled like pseudo-elements, but
+/// layout and painting never come by them: what they need goes to the element they belong to.
+namespace css
+
+const PART_TAGS: [str; 5] = ["scrollbar", "scrollbar-track", "scrollbar-thumb", "slider-track", "slider-thumb"]
+/// PART_TAGS from here on are for sliders.
+const SLIDER_TAGS: u64 = 3
+
+/// The place of a pseudo-element in PART_TAGS. .None when it isn't a part.
+pub fn part_number(p: Pseudo) -> Option<u64> {
+    match p { .Scrollbar => .Some(0), .ScrollbarTrack => .Some(1), .ScrollbarThumb => .Some(2), .SliderTrack => .Some(3), .SliderThumb => .Some(4), _ => .None }
+}
+
+/// What the rules for the parts of one element come to.
+priv struct PartRules {
+    /// By number: the matching rules as places in the cascade.
+    lists: Vec<Vec<u32>> = [[], [], [], [], []]
+    /// Whether any rule of the author is for this part, in whatever state it is.
+    wanted: [bool; 5] = [false, false, false, false, false]
+}
+
+/// Which PART_TAGS an element can have: from, to.
+priv fn possible_parts(n: dom.Node, s: dom.Style) -> (u64, u64) {
+    if n.role is .Input { return if (n.attr("type") ?? "") == "range" { (SLIDER_TAGS, PART_TAGS.len) } else { (0, 0) } }
+    if has_bars(s) && !has_standard_bars(s) { (0, SLIDER_TAGS) } else { (0, 0) }
+}
+
+/// Whether scrollbars can take up room in an element.
+priv fn has_bars(s: dom.Style) -> bool {
+    s.overflow_x is .Auto | .Scroll || s.overflow_y is .Auto | .Scroll || s.scrollbar_stable && (s.overflow_x is .Hidden || s.overflow_y is .Hidden)
+}
+
+/// One of the standard properties switches off everything that ::-webkit-scrollbar says.
+priv fn has_standard_bars(s: dom.Style) -> bool { s.scrollbar_thin || s.scrollbar_hidden || s.text.bar_colors.is_some() }
+
+/// After an element was styled: gives it the parts that rules ask for, and says how wide its scrollbars are.
+/// `again`: other rules may match them than last time.
+fn Engine.place_parts(mut e: Engine, mut d: dom.Doc, n: u32, again: bool) {
+    let at = n.to_u64()
+    let (from, to) = possible_parts(d.nodes[at], d.styles[at])
+    if from == to {
+        while d.nodes[at].parts != dom.NONE { e.drop_part(mut d, n, d.nodes[at].parts) }
+        e.entries[at].parted = 0
+        let s = d.styles[at]
+        let standard = has_bars(s) && has_standard_bars(s)
+        let w: f32 = if !standard { dom.Style {}.scrollbar_w } else if s.scrollbar_hidden { 0.0 } else if s.scrollbar_thin { THIN_BAR } else { SYSTEM_BAR }
+        e.write_bars(mut d, n, standard, w, w)
+        return
+    }
+    if !again && e.entries[at].parted == to.to_u32() { return }
+    e.entries[at].parted = to.to_u32()
+    e.match_parts(d, n)
+    for i in from..to {
+        let old = d.part(n, PART_TAGS[i])
+        if !e.matched.parts.wanted[i] {
+            if old != dom.NONE { e.drop_part(mut d, n, old) }
+            continue
+        }
+        let rules = std.mem.take(mut e.matched.parts.lists[i])
+        let s = e.set_for(rules, 0, 0, .None)
+        e.matched.parts.lists[i] = move rules
+        e.place_part(mut d, n, old, s, i)
+    }
+    if from == 0 && !e.matched.parts.wanted[0] { let w = dom.Style {}.scrollbar_w; e.write_bars(mut d, n, false, w, w) }
+}
+
+/// Collects the rules for the parts of an element in `e.matched.parts`.
+priv fn Engine.match_parts(mut e: Engine, d: dom.Doc, n: u32) {
+    for i in 0..PART_TAGS.len {
+        e.matched.parts.lists[i].clear()
+        e.matched.parts.wanted[i] = false
+    }
+    e.matched.asks = false
+    e.try_all(d, n, true)
+    for i in 0..PART_TAGS.len { sort_places(mut e.matched.parts.lists[i]) }
+    if e.matched.asks { e.entries[n.to_u64()].asks = true }
+}
+
+/// Notes a rule for part `i` whose selector matches its element.
+fn Engine.note_part_rule(mut e: Engine, d: dom.Doc, n: u32, i: u64, rule: u32, state: u32) {
+    if e.sheet.rules[rule.to_u64()].author { e.matched.parts.wanted[i] = true }
+    if state != 0 {
+        let part = d.part(n, PART_TAGS[i])
+        if part == dom.NONE || d.nodes[part.to_u64()].state & state != state { return }
+    }
+    e.matched.parts.lists[i].push(e.index.rank[rule.to_u64()])
+}
+
+/// Makes part `i`, or gives it another rule set.
+priv fn Engine.place_part(mut e: Engine, mut d: dom.Doc, n: u32, old: u32, s: u32, i: u64) {
+    if old != dom.NONE {
+        if e.entries[old.to_u64()].wanted != s || !e.entries[old.to_u64()].styled {
+            e.entries[old.to_u64()].wanted = s
+            e.queue(old, TODO_RULES)
+        }
+        return
+    }
+    let made = d.add_part(n, PART_TAGS[i])
+    while e.entries.len() < d.nodes.len() { e.entries.push(Entry {}) }
+    e.release(d, made)
+    e.free_own(made)
+    e.entries[made.to_u64()] = Entry { tag: 1, parent: n, depth: e.entries[n.to_u64()].depth + 1, wanted: s, part: i.to_u32() + 1 }
+    e.queue(made, TODO_NEW)
+}
+
+priv fn Engine.drop_part(mut e: Engine, mut d: dom.Doc, n: u32, part: u32) {
+    let at = part.to_u64()
+    let next = d.nodes[at].next
+    if d.nodes[n.to_u64()].parts == part { d.nodes[n.to_u64()].parts = next } else {
+        let p = d.nodes[n.to_u64()].parts
+        while p != dom.NONE && d.nodes[p.to_u64()].next != part { p = d.nodes[p.to_u64()].next }
+        if p != dom.NONE { d.nodes[p.to_u64()].next = next }
+    }
+    e.release(d, part)
+    d.mark(n, part_dirt(e.entries[at].part.to_u64()))
+    e.entries[at] = Entry {}
+    d.drop_tree(part)
+}
+
+/// The state of a part of `n` may have changed. Nobody else clears the dirty bits of parts.
+fn Engine.look_at_parts(mut e: Engine, mut d: dom.Doc, n: u32) {
+    let p = d.nodes[n.to_u64()].parts
+    while p != dom.NONE {
+        if d.nodes[p.to_u64()].dirty != 0 {
+            d.nodes[p.to_u64()].dirty = 0
+            if e.entries[n.to_u64()].styled { e.queue(n, TODO_PARTS) }
+        }
+        p = d.nodes[p.to_u64()].next
+    }
+}
+
+/// The dirty bits of an element whose part changed its size, appeared or went away: a slider is as tall as its parts.
+priv fn part_dirt(part: u64) -> u32 { if part > SLIDER_TAGS { dom.DIRTY_LAYOUT | dom.DIRTY_PAINT } else { dom.DIRTY_PAINT } }
+
+/// Whether nothing moves on a part: Chromium runs no transitions and animations on those of scrollbars.
+fn Entry.stands_still(x: Entry) -> bool { x.part != 0 && x.part.to_u64() <= SLIDER_TAGS }
+
+/// Sets dirty bits on a node. When a part changes, its element is painted again. Nothing inside of an svg gets a layout that
+/// would ask for that by itself.
+fn Engine.mark(e: Engine, mut d: dom.Doc, n: u32, dirt: u32) {
+    if dirt == 0 { return }
+    let part = e.entries[n.to_u64()].part.to_u64()
+    if part == 0 { d.mark(n, if dirt & dom.DIRTY_LAYOUT != 0 && d.nodes[n.to_u64()].role is .SvgChild { dirt | dom.DIRTY_PAINT } else { dirt }); return }
+    d.mark(d.nodes[n.to_u64()].parent, if dirt & dom.DIRTY_LAYOUT != 0 { part_dirt(part) } else { dom.DIRTY_PAINT })
+}
+
+// How wide scrollbars are
+
+/// CSS px, for `scrollbar-width: auto` and `thin` on Windows.
+const SYSTEM_BAR: f32 = 15.0
+const THIN_BAR: f32 = 10.0
+
+priv fn Engine.write_bars(mut e: Engine, mut d: dom.Doc, n: u32, standard: bool, w: f32, h: f32) {
+    let at = n.to_u64()
+    if d.styles[at].scrollbar_standard == standard && d.styles[at].scrollbar_w == w && d.styles[at].scrollbar_h == h { return }
+    d.styles[at].scrollbar_standard = standard
+    d.styles[at].scrollbar_w = w
+    d.styles[at].scrollbar_h = h
+    d.mark(n, dom.DIRTY_LAYOUT | dom.DIRTY_PAINT)
+}
+
+/// After the part "scrollbar" was styled.
+fn Engine.measure_bars(mut e: Engine, mut d: dom.Doc, part: u32) {
+    let s = d.styles[part.to_u64()]
+    let shown = !(s.display is .None)
+    let w = if shown { bar_size(s, s.width, s.min_width, s.max_width, d.scale) } else { 0.0 }
+    let h = if shown { bar_size(s, s.height, s.min_height, s.max_height, d.scale) } else { 0.0 }
+    e.write_bars(mut d, d.nodes[part.to_u64()].parent, false, w, h)
+}
+
+priv fn bar_size(s: dom.Style, size: dom.Size, least: dom.Size, most: dom.Size, scale: f32) -> f32 {
+    std.f32.max(bar_length(s, least, 0.0, scale), std.f32.min(bar_length(s, size, SYSTEM_BAR, scale), bar_length(s, most, std.f32.INFINITY, scale)))
+}
+
+/// Whole device pixels, and percentages count as nothing, like in Chromium.
+priv fn bar_length(s: dom.Style, x: dom.Size, auto: f32, scale: f32) -> f32 {
+    match x {
+        .Fixed(l) => std.f32.floor(std.f32.max(s.resolve(l, 0.0), 0.0) * scale) / scale
+        .Auto | .None => auto
+        _ => SYSTEM_BAR
+    }
+}

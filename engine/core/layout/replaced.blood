@@ -1,0 +1,128 @@
+namespace layout
+
+@derive(Copy) struct Extent { w: f32 = 0.0, h: f32 = 0.0 }
+
+/// Size of an image, canvas or SVG without CSS. UNKNOWN sides and a ratio of 0 mean that there is none.
+@derive(Copy) struct Natural { w: f32 = UNKNOWN, h: f32 = UNKNOWN, ratio: f32 = 0.0 }
+
+fn natural_size(d: dom.Doc, n: u32) -> Natural {
+    let node = d.nodes[n.to_u64()]
+    let w = if node.natural_w > 0.0 { snap(min(node.natural_w, LIMIT)) } else { UNKNOWN }
+    let h = if node.natural_h > 0.0 { snap(min(node.natural_h, LIMIT)) } else { UNKNOWN }
+    let out = Natural { w, h, ratio: if known(w) && known(h) { w / h } else { 0.0 } }
+    match node.role {
+        .Svg => {
+            if out.ratio == 0.0 { out.ratio = view_box_ratio(node) }
+            // One side and the ratio give the other.
+            if out.ratio > 0.0 {
+                if known(w) && !known(h) { out.h = shared(min(w / out.ratio, LIMIT)) }
+                if known(h) && !known(w) { out.w = shared(min(h * out.ratio, LIMIT)) }
+            }
+        }
+        .Canvas => { if !known(w) && !known(h) { out = Natural { w: 300.0, h: 150.0, ratio: 2.0 } } }
+        // An image that isn't there yet takes no room.
+        _ => { if !known(w) { out.w = 0.0 }; if !known(h) { out.h = 0.0 } }
+    }
+    out
+}
+
+/// Width by height of the `viewBox` attribute, 0 if there is no usable one.
+fn view_box_ratio(node: dom.Node) -> f32 {
+    let text = node.attr("viewBox") ?? (node.attr("viewbox") ?? "")
+    let numbers: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < text.len() && count < 4 {
+        let c = std.text.byte(text, at)
+        if c == 32 || c == 44 || c == 9 || c == 10 || c == 13 { at += 1; continue }
+        let negative = c == 45
+        if c == 45 || c == 43 { at += 1 }
+        let v: f32 = 0.0
+        let scale: f32 = 0.0
+        let digits = false
+        while at < text.len() {
+            let b = std.text.byte(text, at)
+            if b == 46 && scale == 0.0 { scale = 1.0 }
+            else if b >= 48 && b <= 57 {
+                digits = true
+                v = v * 10.0 + (b - 48).to_f32()
+                scale *= 10.0
+            } else { break }
+            at += 1
+        }
+        if !digits { return 0.0 }
+        numbers[count] = (if scale > 0.0 { v / scale } else { v }) * if negative { -1.0 } else { 1.0 }
+        count += 1
+    }
+    if count == 4 && numbers[2] > 0.0 && numbers[3] > 0.0 && numbers[2] / numbers[3] < LIMIT { numbers[2] / numbers[3] } else { 0.0 }
+}
+
+/// Border box size of a replaced element.
+fn replaced_size(l: Layout, d: dom.Doc, n: u32, space: Space, pad: dom.Edges) -> Extent {
+    let s = d.styles[n.to_u64()]
+    let ex = sum_x(pad)
+    let ey = sum_y(pad)
+    let natural = natural_size(d, n)
+    let ratio = natural.ratio
+    let on_border = false
+    let own = style_ratio(s)
+    if own > 0.0 && !(s.ratio_auto && ratio > 0.0) { ratio = own; on_border = ratio_on_border(s) }
+
+    let fill_w = if known(space.w) { max(space.w - margin(s, s.margin_left, space.base_w) - margin(s, s.margin_right, space.base_w), ex) } else { UNKNOWN }
+    let fill_h = if known(space.h) { max(space.h - margin(s, s.margin_top, space.base_w) - margin(s, s.margin_bottom, space.base_w), ey) } else { UNKNOWN }
+    let low_w = least_box(s, s.min_width, space.base_w, ex)
+    let low_h = least_box(s, s.min_height, space.base_h, ey)
+    let high_w = border_box(s, s.max_width, space.base_w, ex)
+    let high_h = border_box(s, s.max_height, space.base_h, ey)
+    if !known(high_w) || space.how & IGNORE_W != 0 { high_w = LIMIT }
+    if !known(high_h) || space.how & IGNORE_H != 0 { high_h = LIMIT }
+    if space.how & IGNORE_W != 0 { low_w = ex }
+    else if is_content(s.min_width) || is_content(s.max_width) {
+        // The content is as wide as the height or the image itself makes it.
+        let own = replaced_size(l, d, n, Space { how: (space.how | IGNORE_W) & ~(EXACT_W | FILL_W), ..space }, pad).w
+        if is_content(s.min_width) { low_w = own }
+        if is_content(s.max_width) { high_w = own }
+    }
+    if space.how & IGNORE_H != 0 { low_h = ey }
+    else if is_content(s.min_height) || is_content(s.max_height) {
+        let own = replaced_size(l, d, n, Space { how: (space.how | IGNORE_H) & ~(EXACT_H | FILL_H), ..space }, pad).h
+        if is_content(s.min_height) { low_h = own }
+        if is_content(s.max_height) { high_h = own }
+    }
+
+    let w = UNKNOWN
+    let h = UNKNOWN
+    if space.how & EXACT_W != 0 { w = max(space.w, ex) }
+    else {
+        w = if space.how & IGNORE_W != 0 { UNKNOWN } else { border_box(s, s.width, space.base_w, ex) }
+        if !known(w) && (s.width is .Stretch || space.how & FILL_W != 0 && s.width is .Auto) { w = fill_w }
+        if known(w) { w = clamp(w, low_w, high_w) }
+    }
+    if space.how & EXACT_H != 0 { h = max(space.h, ey) }
+    else {
+        h = if space.how & IGNORE_H != 0 { UNKNOWN } else { border_box(s, s.height, space.base_h, ey) }
+        if !known(h) && (s.height is .Stretch || space.how & FILL_H != 0 && s.height is .Auto) { h = fill_h }
+        if known(h) { h = clamp(h, low_h, high_h) }
+    }
+    if known(w) && known(h) { return Extent { w, h } }
+    if known(w) {
+        h = if ratio > 0.0 { height_by_ratio(ratio, on_border, w, pad) } else { (if known(natural.h) { natural.h } else { 150.0 }) + ey }
+        return Extent { w, h: clamp(h, low_h, high_h) }
+    }
+    if known(h) {
+        w = if ratio > 0.0 { width_by_ratio(ratio, on_border, h, pad) } else { (if known(natural.w) { natural.w } else { 300.0 }) + ex }
+        return Extent { w: clamp(w, low_w, high_w), h }
+    }
+    if ratio == 0.0 { return Extent { w: clamp((if known(natural.w) { natural.w } else { 300.0 }) + ex, low_w, high_w), h: clamp((if known(natural.h) { natural.h } else { 150.0 }) + ey, low_h, high_h) } }
+
+    // Both follow from the content. The height comes first, within the limits of both sides, and gives the width.
+    if known(natural.w) { w = natural.w + ex } else if known(natural.h) { w = width_by_ratio(ratio, on_border, natural.h + ey, pad) } 
+    // With nothing but a ratio it fills the room there is, but asks for none itself.
+    else { w = if known(fill_w) { fill_w } else if s.width is .Auto { ex } else { 300.0 + ex } }
+    h = if known(natural.h) && (ratio == natural.ratio || !known(natural.w)) { natural.h + ey } else { height_by_ratio(ratio, on_border, w, pad) }
+    let at_first = h
+    h = clamp(h, height_by_ratio(ratio, on_border, low_w, pad), if high_w == LIMIT { LIMIT } else { height_by_ratio(ratio, on_border, high_w, pad) })
+    h = clamp(h, low_h, high_h)
+    if h != at_first || ratio != natural.ratio { w = width_by_ratio(ratio, on_border, h, pad) }
+    Extent { w: clamp(w, low_w, high_w), h }
+}

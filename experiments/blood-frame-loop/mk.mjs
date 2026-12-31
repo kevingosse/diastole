@@ -1,0 +1,9 @@
+import fs from 'fs'; let s=fs.readFileSync(process.argv[2],'utf8'); const r=(a,b)=>{ if(!s.includes(a)) throw new Error('missing '+a.slice(0,50)); s=s.replace(a,()=>b); };
+r('#include <cstring>','#include <cstring>\n#include "mod/frame.h"');
+r(' ShowWindow(hw,SW_SHOW);',` std::vector<float> tk;for(size_t i=0;i<iw.size();i++){float w[6]={tw[i].a,tw[i].b,tw[i].dur,tw[i].phase,0,(float)iw[i]},g[6]={ts[i].a,ts[i].b,ts[i].dur,ts[i].phase,1,(float)is[i]};tk.insert(tk.end(),w,w+6);tk.insert(tk.end(),g,g+6);}std::vector<I> sb=sc_;double tc=0,tb=0,md_=0;std::vector<double> lc,lb;bool bl_=wcsstr(cl,L"blood")!=0;auto now=[&]{LARGE_INTEGER q;QueryPerformanceCounter(&q);return q.QuadPart*1e6/fr0;};
+ ShowWindow(hw,SW_SHOW);`);
+r('  for(size_t i=0;i<iw.size();i++){float w=at(tw[i],t,true);','  double a0=now();\n  for(size_t i=0;i<iw.size();i++){float w=at(tw[i],t,true);');
+r('  D3D11_MAPPED_SUBRESOURCE mp;','  double a1=now();scene_frame(t,K,tk.data(),tk.size(),(float*)sb.data(),sb.size()*24);double a2=now();lc.push_back(a1-a0);lb.push_back(a2-a1);if(n%30==0)for(size_t i=0;i<sc_.size()*24;i++)md_=fmax(md_,fabs(((float*)sc_.data())[i]-((float*)sb.data())[i]));if(t>8){auto med=[](std::vector<double>v,double p){std::sort(v.begin(),v.end());return v[(size_t)(v.size()*p)];};FILE*o=fopen("result.txt","w");fprintf(o,"frames %zu, %zu tracks\\nC++    median %.1f us  p95 %.1f  max %.1f\\nBlood  median %.1f us  p95 %.1f  max %.1f\\nlargest difference in any of %zu floats: %g\\n",lc.size(),tk.size()/6,med(lc,.5),med(lc,.95),med(lc,.9999),med(lb,.5),med(lb,.95),med(lb,.9999),sc_.size()*24,md_);fclose(o);return 0;}\n  D3D11_MAPPED_SUBRESOURCE mp;');
+r('memcpy(mp.pData,sc_.data(),sc_.size()*sizeof(I))','memcpy(mp.pData,sb.data(),sb.size()*sizeof(I))');
+r('#include <vector>','#include <vector>\n#include <algorithm>\nstatic double fr0=[]{LARGE_INTEGER q;QueryPerformanceFrequency(&q);return (double)q.QuadPart;}();');
+fs.writeFileSync('spikeb.cpp',s);

@@ -1,0 +1,109 @@
+/// Which elements selectors match.
+namespace css
+
+const SHOP: str = r#"
+<main id="main" class="shop open">
+  <h1 id="title" lang="en-GB">x</h1>
+  <ul id="list" class="cards">
+    <li id="a" class="card sale" data-kind="book"><b id="ab">x</b><i id="ai"></i></li>
+    <li id="b" class="card" data-kind="Toy box"><b id="bb">x</b></li>
+    <li id="c" class="card sold sale"><i id="ci"></i><b id="cb">x</b><s id="cs"></s></li>
+    <li id="d" class="card" hidden=""><input id="di" type="checkbox" checked=""/><button id="dd" disabled="">x</button></li>
+  </ul>
+  <p id="p" class="note">x</p>
+  <input id="q" placeholder="x"/>
+</main>
+"#
+
+priv fn picks(selector: str) -> str needs { dom.Text } { matched(selector, SHOP) }
+
+test "simple selectors and combinators" {
+    provide { dom.Text.Ahem } {
+        assert picks("li") == "a b c d"
+        assert picks(".card.sale") == "a c"
+        assert picks("#b, #c") == "b c"
+        assert picks("ul > li b") == "ab bb cb"
+        assert picks("main > b") == ""
+        assert picks("main b") == "ab bb cb"
+        assert picks("#a + li") == "b"
+        assert picks("#a ~ li") == "b c d"
+        assert picks("h1 + ul > .sale > :last-child") == "ai cs"
+        assert picks("html main, body p") == "main p"
+        assert picks(":root > main") == "main"
+    }
+}
+
+test "attribute selectors" {
+    provide { dom.Text.Ahem } {
+        assert picks("[hidden]") == "d"
+        assert picks("[data-kind]") == "a b"
+        assert picks("[data-kind=book]") == "a"
+        assert picks("[data-kind=\"toy box\" i]") == "b"
+        assert picks("[data-kind=\"toy box\"]") == ""
+        assert picks("[data-kind~=box]") == "b"
+        assert picks("[data-kind^=Toy]") == "b"
+        assert picks("[data-kind$=ok]") == "a"
+        assert picks("[data-kind*=\"y b\"]") == "b"
+        assert picks("[lang|=en]") == "title"
+        assert picks("input[type=checkbox]") == "di"
+        assert picks("[class~=sold]") == "c"
+        assert picks("[class*=\"rd so\"]") == "c"
+        assert picks("[id=q]") == "q"
+    }
+}
+
+test "places among siblings" {
+    provide { dom.Text.Ahem } {
+        assert picks("li:first-child") == "a"
+        assert picks("li:last-child") == "d"
+        assert picks("li:nth-child(odd)") == "a c"
+        assert picks("li:nth-child(2n)") == "b d"
+        assert picks("li:nth-child(n+3)") == "c d"
+        assert picks("li:nth-child(-n+2)") == "a b"
+        assert picks("li:nth-child(3)") == "c"
+        assert picks("li:nth-last-child(2)") == "c"
+        assert picks("li:nth-child(2 of .sale)") == "c"
+        assert picks("li > :nth-of-type(1)") == "ab ai bb ci cb cs di dd"
+        assert picks("li > b:only-child") == "bb"
+        assert picks("main > :first-of-type") == "title list p q"
+        assert picks("li b:last-of-type") == "ab bb cb"
+        assert picks("li > i:nth-last-child(1)") == "ai"
+        assert picks("li > :empty") == "ai ci cs di"
+    }
+}
+
+test "states of elements" {
+    provide { dom.Text.Ahem } {
+        assert picks(":checked") == "di"
+        assert picks("button:disabled") == "dd"
+        assert picks("input:enabled") == "di q"
+        assert picks(":placeholder-shown") == "q"
+        assert picks("li:hover") == ""
+        let p = page(".card:hover b, .shop:focus-within > p { width: 1px }", SHOP)
+        assert p.hits() == ""
+        p.set_state("a", dom.HOVER)
+        p.set_state("main", dom.HOVER | dom.FOCUS_WITHIN)
+        let _ = p.pass(0.0)
+        assert p.hits() == "ab p"
+        p.set_state("a", 0)
+        let _ = p.pass(0.0)
+        assert p.hits() == "p"
+    }
+}
+
+test "lists of selectors" {
+    provide { dom.Text.Ahem } {
+        assert picks(":is(ul, main) > :is(.sale, .note)") == "a c p"
+        assert picks("li:not(.sale)") == "b d"
+        assert picks("li:not(.sale, [hidden])") == "b"
+        assert picks("li:not(:first-child):not(.sold)") == "b d"
+        assert picks(":where(.shop .cards) > li:not(:is(.sale, .nothing))") == "b d"
+        assert picks("li:has(i)") == "a c"
+        assert picks("li:has(> i + b)") == "c"
+        assert picks("li:has(+ .sold)") == "b"
+        assert picks("li:has(~ [hidden]) > b") == "ab bb cb"
+        assert picks("main:has(:checked) h1") == "title"
+        assert picks("li:not(:has(b))") == "d"
+        assert picks(":is(ul, :nonsense) > .sold") == "c"
+    }
+}

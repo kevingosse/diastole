@@ -1,0 +1,44 @@
+namespace layout
+
+/// Compares with Chromium: random strings from `reference/breaks.js`, and for each character a digit that says whether a
+/// line can begin with it: 1 with `word-break: normal`, 2 `break-all`, 4 `keep-all`, 8 when nobody can see it.
+test "lines end where Chromium ends them" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read_regular_bounded(std.sys.Env.var_non_empty("BREAKS") ?? "layout/fixtures/breaks.json", 1 << 26)?
+        let top = std.json.Cursor.new(data)
+        let may: Vec<u8> = []
+        let chars: Vec<layout.breaks.Char> = []
+        let total: u64 = 0
+        let wrong: u64 = 0
+        let report = ""
+        let limit: u64 = if std.sys.Env.var_non_empty("MOST") is .Some(_) { 100000 } else { 40 }
+        while top.next_elem()? is .Some(entry) {
+            let text = entry.str_or("text", "")?
+            let digits = entry.str_or("at", "")?
+            layout.breaks.find(text, mut may, mut chars)
+            let at: u64 = 0
+            let k: u64 = 0
+            // Opportunities in front of characters without a place count for the next one that has one.
+            let found: u8 = 0
+            // Modes in which the line begins with the hyphen in front, which keeps it together with a letter.
+            let behind_hyphen: u8 = 0
+            while at < text.len() {
+                let c = std.text.decode_char(text, at)
+                found |= may[at]
+                let expected = std.text.byte(digits, k) - 48
+                if expected != 8 {
+                    total += 1
+                    if (found ^ expected) & ~behind_hyphen != 0 {
+                        wrong += 1
+                        if wrong <= limit { report.push("${text[0..at]} | ${text[at..text.len()]}: ${found} instead of ${expected}\n") }
+                    }
+                    found = 0
+                    behind_hyphen = if c.c == 45 { expected } else { 0 }
+                }
+                at += c.len
+                k += 1
+            }
+        }
+        std.sys.Stdio.eprintln("${total - wrong} of ${total} places\n${report}")
+    }
+}

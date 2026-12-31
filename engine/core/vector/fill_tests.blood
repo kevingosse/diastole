@@ -1,0 +1,197 @@
+/// Properties of fills that need no reference picture.
+namespace vector
+
+/// The coverage at a device pixel.
+priv fn coverage_at(m: Mask, x: i32, y: i32) -> u8 {
+    if x < m.x || y < m.y || x >= m.x + m.w.to_i32() || y >= m.y + m.h.to_i32() { return 0 }
+    m.coverage[((y - m.y).to_u64()) * m.w.to_u64() + (x - m.x).to_u64()]
+}
+
+/// A small random number generator, the same everywhere.
+pub struct Dice { pub state: u64 = 1 }
+
+@overflow(wrap)
+pub fn Dice.next(mut d: Dice) -> u64 {
+    d.state += 0x9e3779b97f4a7c15
+    let z = d.state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+pub fn Dice.below(mut d: Dice, n: u64) -> u64 { d.next() % n }
+pub fn Dice.between(mut d: Dice, a: f32, b: f32) -> f32 { a + (b - a) * (d.below(1 << 24).to_f32() / 16777216.0) }
+
+/// Coordinates that like to be the same, or on borders between pixels.
+pub fn Dice.place(mut d: Dice, size: f32) -> f32 {
+    let v = d.between(-0.4 * size, 1.4 * size)
+    match d.below(8) {
+        0 => v.round()
+        1 => (v * 2.0).round() * 0.5
+        2 => (v * 0.125).round() * 8.0
+        _ => v
+    }
+}
+
+priv fn random_polygons(mut d: Dice, size: f32) -> Path {
+    let p = Path {}
+    for _ in 0..1 + d.below(3) {
+        p.move_to(d.place(size), d.place(size))
+        for _ in 0..2 + d.below(6) { p.line_to(d.place(size), d.place(size)) }
+        p.close()
+    }
+    p
+}
+
+priv fn random_path(mut d: Dice, size: f32) -> Path {
+    let p = Path {}
+    for _ in 0..1 + d.below(3) {
+        p.move_to(d.place(size), d.place(size))
+        for _ in 0..1 + d.below(7) {
+            match d.below(6) {
+                0 => p.quad_to(d.place(size), d.place(size), d.place(size), d.place(size))
+                1 => p.cubic_to(d.place(size), d.place(size), d.place(size), d.place(size), d.place(size), d.place(size))
+                2 => p.arc(d.place(size), d.place(size), d.between(0.0, size), d.between(-7.0, 7.0), d.between(-7.0, 7.0), d.below(2) == 0)
+                _ => p.line_to(d.place(size), d.place(size))
+            }
+        }
+        if d.below(2) == 0 { p.close() }
+    }
+    p
+}
+
+@timeout(ms: 120000) test "cropping a fill doesn't change what is visible" {
+    let dice = Dice {}
+    let whole = Mask.new()
+    let part = Mask.new()
+    let wrong: u64 = 0
+    for k in 0..6000u64 {
+        let curved = k % 4 == 3
+        let p = if curved { random_path(mut dice, 24.0) } else { random_polygons(mut dice, 24.0) }
+        let rule = if k % 2 == 0 { dom.FillRule.NonZero } else { dom.FillRule.EvenOdd }
+        fill(p, dom.Affine {}, rule, Clip { x0: -100, y0: -100, x1: 200, y1: 200 }, mut whole)
+        let c = Clip { x0: dice.below(12).to_i32(), y0: dice.below(12).to_i32(), x1: 12 + dice.below(12).to_i32(), y1: 12 + dice.below(12).to_i32() }
+        fill(p, dom.Affine {}, rule, c, mut part)
+        let worst: u8 = 0
+        let place = (0i32, 0i32)
+        for y in c.y0..c.y1 {
+            for x in c.x0..c.x1 {
+                let a = coverage_at(whole, x, y)
+                let b = coverage_at(part, x, y)
+                let off = if a > b { a - b } else { b - a }
+                if off > worst {
+                    worst = off
+                    place = (x, y)
+                }
+            }
+        }
+        // Cropped curves may be cut into other steps.
+        if worst > (if curved { 10u8 } else { 1u8 }) {
+            wrong += 1
+            if wrong <= 5 { provide { std.sys.Host } { std.sys.Stdio.eprintln("${k}: off by ${worst} at ${place.0} ${place.1} in ${c}, ${rule}\n  ${p.ops}\n  ${p.xs}\n  ${p.ys}") } }
+        }
+    }
+    provide { std.sys.Host } { std.sys.Stdio.eprintln("${wrong} wrong") }
+    assert wrong == 0
+}
+
+/// One of a few heights and places again and again: on borders between pixels, one rounding step beside them, or so
+/// close to 0 that lines between them are too flat to have a slope.
+priv fn awkward_place(mut d: Dice, mut used: Vec<f32>, size: f32) -> f32 {
+    let whole = d.between(0.0, size).round()
+    let v = match d.below(12) {
+        0 | 1 | 2 | 3 | 4 | 5 => used[d.below(used.len())]
+        6 | 7 => whole
+        8 => std.f32.from_bits((whole + 1.0).to_bits() + 1)
+        9 => std.f32.from_bits((whole + 1.0).to_bits() - 1)
+        10 => match d.below(4) { 0 => 1.0e-45, 1 => 1.0e-42, 2 => 1.0e-38, _ => 1.0e-18 }
+        _ => d.place(size)
+    }
+    used.push(v)
+    v
+}
+
+/// Level lines and shared corners are where edges get out of order most easily.
+priv fn awkward_polygons(mut d: Dice, size: f32) -> Path {
+    let p = Path {}
+    let used: Vec<f32> = [d.place(size)]
+    for k in 0..5 + d.below(10) {
+        let x = awkward_place(mut d, mut used, size)
+        let y = awkward_place(mut d, mut used, size)
+        if k > 2 && d.below(6) == 0 { p.move_to(x, y) } else { p.line_to(x, y) }
+    }
+    p
+}
+
+/// So many lines that rows are sampled instead of being computed exactly: some big polygons or many small ones.
+priv fn crowded_polygons(mut d: Dice, size: f32) -> Path {
+    let p = Path {}
+    let from = d.between(0.0, size * 0.5)
+    let to = d.between(size * 0.6, size)
+    let corners: u64 = if d.below(2) == 0 { 1000 } else { 5 }
+    for _ in 0..200 + d.below(2000) {
+        let x = d.between(from, to)
+        let y = d.between(from, to)
+        if d.below(corners) == 0 { p.move_to(x, y) } else { p.line_to(x, y) }
+    }
+    p
+}
+
+/// Thin triangles that all cross each other in the same few rows, without a corner there.
+priv fn rays(mut d: Dice, size: f32) -> Path {
+    let p = Path {}
+    let spread = d.between(0.0, 1.0)
+    for _ in 0..5 + d.below(300) {
+        let x = size * 0.5 + d.between(-spread, spread)
+        let y = size * 0.5 + d.between(-spread, spread)
+        let dx = d.between(-size, size)
+        let dy = d.between(size * 0.2, size)
+        p.move_to(x - dx, y - dy)
+        p.line_to(x + dx, y + dy)
+        p.line_to(x + dx + 0.3, y + dy)
+    }
+    p
+}
+
+/// Fills many shapes in a window of `size` pixels. No pixel may be further from the truth than `limit`.
+priv fn compare_with_truth(size: u64, rounds: u64, limit: f32, shape: fn(mut Dice, f32) -> Path) needs { std.sys.Stdio } {
+    let dice = Dice { state: 7 }
+    let mask = Mask.new()
+    let wrong: u64 = 0
+    let most_off: f32 = 0.0
+    for k in 0..rounds {
+        let p = shape(mut dice, size.to_f32())
+        let even_odd = k % 2 == 1
+        let truth = true_fill(p, dom.Affine {}, even_odd, size, size)
+        fill(p, dom.Affine {}, if even_odd { .EvenOdd } else { .NonZero }, Clip { x1: size.to_i32(), y1: size.to_i32() }, mut mask)
+        let worst: f32 = 0.0
+        let place = (0u64, 0u64)
+        for y in 0..size {
+            for x in 0..size {
+                let off = (coverage_at(mask, x.to_i32(), y.to_i32()).to_f32() - truth[y * size + x]).abs()
+                if off > worst {
+                    worst = off
+                    place = (x, y)
+                }
+            }
+        }
+        most_off = most(worst, most_off)
+        if worst > limit {
+            wrong += 1
+            if wrong <= 5 { std.sys.Stdio.eprintln("${k}: off by ${worst} at ${place.0} ${place.1}, even-odd ${even_odd}\n  ${p.ops}\n  ${p.xs}\n  ${p.ys}") }
+        }
+    }
+    std.sys.Stdio.eprintln("${wrong} of ${rounds} wrong, at most ${most_off} levels off")
+    assert wrong == 0
+}
+
+/// The truth looks at 64 heights per pixel, so level edges are off by up to 2 levels each.
+priv const EXACT: f32 = 6.0
+
+@timeout(ms: 120000) test "random polygons are filled exactly" { provide { std.sys.Host } { compare_with_truth(14, 4000, EXACT, random_polygons) } }
+
+@timeout(ms: 120000) test "polygons with awkward corners are filled exactly" { provide { std.sys.Host } { compare_with_truth(6, 20000, EXACT, awkward_polygons) } }
+
+@timeout(ms: 120000) test "very crowded polygons are filled nearly exactly" { provide { std.sys.Host } { compare_with_truth(8, 40, 24.0, crowded_polygons) } }
+
+@timeout(ms: 120000) test "rays through a point are filled nearly exactly" { provide { std.sys.Host } { compare_with_truth(8, 200, 24.0, rays) } }

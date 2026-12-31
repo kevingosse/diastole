@@ -1,0 +1,251 @@
+/// Deadwax: a music player printed in three inks. The open list is a record sleeve, the playing
+/// record slides out of it, and the record's hue floods the whole window.
+namespace player
+
+@derive(Copy, Eq) pub enum Page { Playlist(u64), Liked, Songs, Crate, Album(u64) }
+
+@derive(Copy, Eq) pub enum Msg {
+    Toggle, Next, Prev, Shuffle, Repeat, Mute, Deck
+    Go(Page), PlayAll, PlayIx(u64), PlayQ(u64), DropQ(u64), Enqueue(u32), Like(u32)
+    RulerAt(f32), RulerOut, Scrub(f32), ScrubEnd, Nudge(f32)
+    Vol(f32), VolEnd, VolBy(f32), VolHot(bool)
+}
+
+pub struct Album { name: str, artist: str, year: u32, ids: Vec<u32> }
+
+pub struct State {
+    p: Player
+    covers: Vec<ui.ImageId>, vinyl: ui.ImageId, label: ui.ImageId
+    albums: Vec<Album>
+    page: Page = .Playlist(1), page_t: f32 = 0.0
+    deck: bool = false, deck_k: motion.Value
+    /// Which record is on the platter; it trails `p.current` while the records are swapped.
+    shown: u32, prev_hue: f32, ride: f32 = 1.0, flood: f32 = 1.0
+    t: f32 = 0.0, angle: f32 = 0.0, spin: f32 = 0.0, kick: f32 = 0.0
+    needle: f32 = 0.0, lift: f32 = 1.0, raise: f32 = 0.0, play_k: f32 = 1.0
+    peaks: [f32; 48]
+    ruler_x: f32 = 0.5, ruler_hot: f32 = 0.0, ruler_on: bool = false, scrub: f32 = -1.0
+    vol_k: f32 = 0.0, vol_hot: bool = false, vol_drag: bool = false, vol_hot_k: f32 = 0.0, unmute: f32 = 0.72
+    tap: u64 = 0, tap_t: f32 = 9.0
+    /// The song last seen playing, and how long ago it took over.
+    song: u32 = 0, turn_t: f32 = 0.0
+}
+
+fn ease_out(t: f32) -> f32 { let u = 1.0 - ui.clamp01(t); 1.0 - u * u * u }
+fn smooth(t: f32) -> f32 { let u = ui.clamp01(t); u * u * (3.0 - 2.0 * u) }
+/// Move `x` toward `to`, covering most of the way in 1/rate seconds, whatever the frame rate.
+fn glide(mut x: f32, to: f32, rate: f32, dt: f32) { x = to + (x - to) * std.f32.exp(-rate * dt) }
+
+pub fn mmss(sec: f32) -> str {
+    let n = std.f32.max(sec, 0.0).to_u64()
+    let r = n % 60
+    if r < 10 { "${n / 60}:0${r}" } else { "${n / 60}:${r}" }
+}
+
+/// Track ids of a page, in order.
+pub fn page_ids(s: State, page: Page) -> Vec<u32> {
+    match page {
+        .Playlist(i) => {
+            let out: Vec<u32> = []
+            for j in 0..PLAYLISTS[i].count { out.push(PLAYLISTS[i].ids[j]) }
+            out
+        }
+        .Liked => s.p.liked.clone()
+        .Album(i) => s.albums[i].ids.clone()
+        .Songs | .Crate => {
+            let out: Vec<u32> = []
+            for t in TRACKS { out.push(t.id) }
+            out
+        }
+    }
+}
+
+fn State.progress(s: State) -> f32 { if s.scrub >= 0.0 { s.scrub } else { ui.clamp01(s.p.pos / s.p.track().secs) } }
+
+/// One frame of everything that moves by itself.
+fn State.frame(mut s: State, dt: f32) {
+    s.t += dt
+    s.page_t += dt
+    s.tap_t += dt
+    s.turn_t += dt
+    let was = s.p.current
+    // The host has repeat and shuffle flags but no behaviour for them, so they are honoured here.
+    if s.p.playing && s.p.repeat == .One && s.p.pos + dt >= s.p.track().secs { s.p.seek(0.0) }
+    s.p.tick(dt)
+    if s.p.current != was && s.p.repeat == .All { s.p.enqueue(was) }
+    if s.song != s.p.current { s.song = s.p.current; s.turn_t = 0.0 }
+    // Changing the record: into the sleeve, swap, out again with a flood of the new ink.
+    if s.shown != s.p.current {
+        s.ride = s.ride + dt / 0.24
+        if s.ride >= 1.0 {
+            s.ride = 1.0
+            s.prev_hue = track_by_id(s.shown).hue
+            s.shown = s.p.current
+            s.flood = 0.0
+            s.angle = 0.0
+        }
+    } else {
+        s.ride = std.f32.max(0.0, s.ride - dt / 0.62)
+    }
+    s.flood = std.f32.min(1.0, s.flood + dt / 0.9)
+    glide(mut s.spin, if s.p.playing && s.ride < 0.5 { 1.0 } else { 0.0 }, 2.6, dt)
+    s.angle = std.f32.rem_euclid(s.angle + s.spin * dt * 110.0, 360.0)
+    let low: f32 = 0.0
+    for i in 0..5 { low += s.p.spectrum[i] * 0.2 }
+    if low > s.kick { glide(mut s.kick, low, 40.0, dt) } else { glide(mut s.kick, low, 7.0, dt) }
+    for i in 0..48 { s.peaks[i] = std.f32.max(s.p.spectrum[i], s.peaks[i] - dt * 0.45) }
+    glide(mut s.needle, s.progress(), if s.scrub >= 0.0 { 40.0 } else { 9.0 }, dt)
+    glide(mut s.lift, if s.ride > 0.04 { 1.0 } else { 0.0 }, 9.0, dt)
+    glide(mut s.raise, if s.p.playing { 0.0 } else { 1.0 }, 10.0, dt)
+    glide(mut s.play_k, if s.p.playing { 1.0 } else { 0.0 }, 18.0, dt)
+    glide(mut s.ruler_hot, if s.ruler_on || s.scrub >= 0.0 { 1.0 } else { 0.0 }, 16.0, dt)
+    glide(mut s.vol_k, s.p.volume, 22.0, dt)
+    glide(mut s.vol_hot_k, if s.vol_hot || s.vol_drag { 1.0 } else { 0.0 }, 16.0, dt)
+    let _ = motion.advance(mut s.deck_k, motion.Spring { duration: 0.62, bounce: 0.12 }, dt, 0.0005)
+}
+
+/// True while something on screen is still moving, so a paused, settled window stops drawing.
+fn State.alive(s: State) -> bool {
+    s.p.playing || s.spin > 0.002 || s.kick > 0.002 || s.ride > 0.0 || s.flood < 1.0 || s.page_t < 1.4 || s.tap_t < 0.6
+        || motion.moving(s.deck_k) || s.raise < 0.995 || (s.ruler_hot > 0.004 && s.ruler_hot < 0.996)
+        || (s.vol_k - s.p.volume).abs() > 0.001 || (s.vol_hot_k > 0.004 && s.vol_hot_k < 0.996) || (s.needle - s.progress()).abs() > 0.0005
+}
+
+fn State.play_list(mut s: State, from: u64) {
+    let ids = page_ids(s, s.page)
+    if from >= ids.len() { return }
+    s.p.play(ids[from])
+    s.p.queue.clear()
+    for i in (from + 1)..ids.len() { s.p.enqueue(ids[i]) }
+    if s.p.shuffle { s.mix_queue() }
+}
+
+fn State.mix_queue(mut s: State) {
+    let n = s.p.queue.len()
+    let seed = (s.t * 1000.0).to_u32()
+    for i in 0..n {
+        let j = i + (hash2(i.to_u32(), seed, 21u32) * (n - i).to_f32() * 0.999).to_u64()
+        let a = s.p.queue[i]
+        s.p.queue[i] = s.p.queue[j]
+        s.p.queue[j] = a
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Toggle => { s.p.toggle(); s.tap = 1; s.tap_t = 0.0 }
+        .Next => { if s.p.repeat == .All { s.p.enqueue(s.p.current) }; s.p.next(); s.tap = 2; s.tap_t = 0.0 }
+        .Prev => { s.p.previous(); s.tap = 3; s.tap_t = 0.0 }
+        .Shuffle => { s.p.shuffle = !s.p.shuffle; if s.p.shuffle { s.mix_queue() }; s.tap = 4; s.tap_t = 0.0 }
+        .Repeat => { s.p.repeat = match s.p.repeat { .Off => .All, .All => .One, .One => .Off }; s.tap = 5; s.tap_t = 0.0 }
+        .Mute => { if s.p.volume > 0.0 { s.unmute = s.p.volume; s.p.set_volume(0.0) } else { s.p.set_volume(s.unmute) } }
+        .Deck => { s.deck = !s.deck; motion.retarget(mut s.deck_k, if s.deck { 1.0 } else { 0.0 }) }
+        .Go(page) => {
+            if s.page != page { s.page = page; s.page_t = 0.0 }
+            s.deck = false
+            motion.retarget(mut s.deck_k, 0.0)
+        }
+        .PlayAll => s.play_list(0)
+        .PlayIx(i) => s.play_list(i)
+        .PlayQ(i) => {
+            if i < s.p.queue.len() {
+                let id = s.p.queue[i]
+                for _ in 0..(i + 1) { let _ = s.p.queue.remove(0) ?? 0 }
+                s.p.play(id)
+            }
+        }
+        .DropQ(i) => { if i < s.p.queue.len() { let _ = s.p.queue.remove(i) ?? 0 } }
+        .Enqueue(id) => s.p.enqueue(id)
+        .Like(id) => s.p.toggle_like(id)
+        .RulerAt(x) => { s.ruler_on = true; s.ruler_x = x }
+        .RulerOut => s.ruler_on = false
+        .Scrub(x) => { s.scrub = ui.clamp01(x); s.ruler_x = ui.clamp01(x) }
+        .ScrubEnd => { if s.scrub >= 0.0 { s.p.seek(s.scrub * s.p.track().secs); s.scrub = -1.0 } }
+        .Nudge(d) => s.p.seek(s.p.pos + d)
+        .Vol(x) => { s.vol_drag = true; s.p.set_volume(x) }
+        .VolEnd => s.vol_drag = false
+        .VolBy(d) => s.p.set_volume(s.p.volume + d)
+        .VolHot(h) => s.vol_hot = h
+    }
+    move cmds
+}
+
+fn build_albums() -> Vec<Album> {
+    let out: Vec<Album> = []
+    for t in TRACKS {
+        let found = false
+        for i in 0..out.len() {
+            if out[i].name == t.album { out[i].ids.push(t.id); found = true }
+        }
+        if !found { out.push(Album { name: t.album.clone(), artist: t.artist.clone(), year: t.year, ids: [t.id] }) }
+    }
+    out
+}
+
+const COVER_PX: u64 = 320
+const LABEL_PX: u64 = 300
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.open(1200.0, 800.0, "Deadwax", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { min_w_pt: 900.0, min_h_pt: 600.0 })
+        if !sh.is_open() { return 2 }
+        defer sh.close()
+        let _ = sh.font(REG, "Bahnschrift", 0u8)
+        let _ = sh.font(SEMI, "Bahnschrift", 2u8)
+        let _ = sh.font(BOLD, "Bahnschrift", 3u8)
+        if !sh.font(GLYPH, "Segoe Fluent Icons", 0u8) { let _ = sh.font(GLYPH, "Segoe MDL2 Assets", 0u8) }
+        let art: Vec<Vec<u8>> = []
+        let covers: Vec<ui.ImageId> = []
+        for t in TRACKS {
+            let px = press_cover(t, COVER_PX)
+            covers.push(sh.upload_image(px.view_of(), COVER_PX, COVER_PX))
+            art.push(move px)
+        }
+        let wax = press_vinyl(1100)
+        let vinyl = sh.upload_image(wax.view_of(), 1100, 1100)
+        let label_px: Vec<u8> = Vec.with_capacity<u8>(LABEL_PX * LABEL_PX * 4)
+        let p = Player.new()
+        spin_label(art[(p.current - 1).to_u64()].view_of(), COVER_PX, 0.0, LABEL_PX, mut label_px)
+        let label = sh.upload_image(label_px.view_of(), LABEL_PX, LABEL_PX)
+        let first = p.current
+        let state = State {
+            p: move p, covers: move covers, vinyl, label, albums: build_albums(), deck_k: motion.rest(0.0)
+            shown: first, prev_hue: track_by_id(first).hue, peaks: [0.0; 48]
+        }
+        let w = ui.Scene.open<Msg>(1400, 1200.0, 800.0)
+        let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        let last = std.perf.now_ns()
+        let drawn: f32 = -1.0
+        let drawn_id: u32 = 0
+        let titled: u32 = 0
+        let open = true
+        while open {
+            open = {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
+                sh.poll_inputs_with(if state.alive() { 4u64 } else { 60u64 }, mut into, mut w, mut state, ui.OutlineText {}, draw, on)
+            }
+            if !open { break }
+            let now = std.perf.now_ns()
+            let dt = std.f32.min((now - last).to_f32() / 1.0e9, 0.05)
+            last = now
+            let live = state.alive()
+            state.frame(dt)
+            if state.angle != drawn || state.shown != drawn_id {
+                spin_label(art[(state.shown - 1).to_u64()].view_of(), COVER_PX, state.angle, LABEL_PX, mut label_px)
+                state.label = sh.replace_image(state.label, label_px.view_of(), LABEL_PX, LABEL_PX)
+                drawn = state.angle
+                drawn_id = state.shown
+            }
+            if state.song != titled {
+                titled = state.song
+                let t = state.p.track()
+                let _ = sh.set_title("${t.title} by ${t.artist} | Deadwax")
+            }
+            let _ = sh.set_cursor(if w.hovered().is_none() { .Default } else { .Pointer })
+            if live { w.invalidate() }
+            let kind = w.step_host_with(state, mut sh, draw)
+            if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
+        }
+        0
+    }
+}

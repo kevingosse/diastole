@@ -1,0 +1,33 @@
+{
+  "host": { "name": "ATLAS", "os": "Windows 11 Pro", "uptimeSec": 372810, "memoryTotalMb": 65536 },
+  "memoryUsedMb": 27430,
+  "refreshSec": 2,
+  "processes": [
+    { "pid": 4312, "name": "blender.exe", "user": "mara", "cpu": 6.42, "memoryMb": 7820, "threads": 64, "status": "running" },
+    { "pid": 992, "name": "chrome.exe", "user": "mara", "cpu": 0.61, "memoryMb": 3110, "threads": 212, "status": "running" },
+    { "pid": 15220, "name": "code.exe", "user": "mara", "cpu": 0.22, "memoryMb": 1870, "threads": 98, "status": "running" },
+    { "pid": 7716, "name": "postgres.exe", "user": "db", "cpu": 0.18, "memoryMb": 940, "threads": 31, "status": "running" },
+    { "pid": 20844, "name": "photo-import.exe", "user": "mara", "cpu": 0, "memoryMb": 2210, "threads": 9, "status": "stuck" },
+    { "pid": 1180, "name": "dwm.exe", "user": "SYSTEM", "cpu": 0.09, "memoryMb": 214, "threads": 24, "status": "running" },
+    { "pid": 640, "name": "services.exe", "user": "SYSTEM", "cpu": 0.01, "memoryMb": 18, "threads": 8, "status": "sleeping" },
+    { "pid": 3364, "name": "spotify.exe", "user": "mara", "cpu": 0.07, "memoryMb": 402, "threads": 47, "status": "running" },
+    { "pid": 11032, "name": "backup-agent-with-a-rather-long-name.exe", "user": "SYSTEM", "cpu": 0.34, "memoryMb": 156, "threads": 12, "status": "running" },
+    { "pid": 8120, "name": "node.exe", "user": "mara", "cpu": 0.03, "memoryMb": 288, "threads": 14, "status": "sleeping" },
+    { "pid": 9244, "name": "slack.exe", "user": "mara", "cpu": 0.05, "memoryMb": 610, "threads": 52, "status": "sleeping" },
+    { "pid": 5508, "name": "OneDrive.exe", "user": "mara", "cpu": 0.02, "memoryMb": 133, "threads": 28, "status": "sleeping" },
+    { "pid": 4, "name": "System", "user": "SYSTEM", "cpu": 0.12, "memoryMb": 6, "threads": 310, "status": "running" },
+    { "pid": 17756, "name": "ffmpeg.exe", "user": "mara", "cpu": 3.87, "memoryMb": 522, "threads": 33, "status": "running" },
+    { "pid": 2216, "name": "audiodg.exe", "user": "SYSTEM", "cpu": 0.02, "memoryMb": 41, "threads": 7, "status": "sleeping" }
+  ],
+  "disks": [
+    { "name": "C:", "kind": "ssd", "usedGb": 812, "totalGb": 1000 },
+    { "name": "D: Projects", "kind": "ssd", "usedGb": 1310, "totalGb": 4000 },
+    { "name": "E: Archive", "kind": "hdd", "usedGb": 7480, "totalGb": 8000 },
+    { "name": "\\\\nas\\media", "kind": "network", "usedGb": 5120, "totalGb": 16000 }
+  ],
+  "alerts": [
+    { "id": "a1", "level": "critical", "text": "E: Archive is almost full, 520 GB left", "ageSec": 94 },
+    { "id": "a2", "level": "warning", "text": "photo-import.exe hasn't answered for 6 minutes", "ageSec": 372 },
+    { "id": "a3", "level": "info", "text": "Backup finished: 41 GB in 12 minutes", "ageSec": 5400 }
+  ]
+}

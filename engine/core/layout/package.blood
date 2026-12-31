@@ -1,0 +1,1 @@
+Package { name: "layout", src: ".", caps: [], test_caps: [.Fs, .Env, .Stdio], deps: [Dep { name: "dom" }] }

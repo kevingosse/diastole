@@ -1,0 +1,84 @@
+/// Where the parts of a slider are. Layout needs it for the height, painting and the pointer for everything else.
+namespace dom
+
+/// The thumb as long as no style sheet describes it.
+const NATIVE_THUMB: f32 = 16.0
+
+@derive(Copy, Eq, Show) pub struct Slider {
+    /// The parts that rules ask for, or NONE.
+    pub track: u32 = NONE, pub thumb: u32 = NONE
+    /// Without `appearance: none`, the browser draws the track; and the thumb, unless it says the same.
+    pub native_track: bool = true, pub native_thumb: bool = true
+    /// From the corner of the input's content box, in CSS px.
+    pub track_at: Rect = Rect {}, pub thumb_at: Rect = Rect {}
+    /// Where the thumb begins, and how far it can go from there.
+    pub start: f32 = 0.0, pub room: f32 = 0.0
+}
+
+/// How tall a slider's content is when nothing says otherwise.
+pub fn slider_height(d: Doc, n: u32, w: f32) -> f32 { slider_parts(d, n, w, 0.0, 0.0).track_at.h }
+
+/// `w` by `h` is the size of the content box, `part` says where between the ends the value is.
+pub fn slider_parts(d: Doc, n: u32, w: f32, h: f32, part: f32) -> Slider {
+    let native = d.styles[n.to_u64()].native_look
+    let s = Slider { track: d.part(n, "slider-track"), thumb: d.part(n, "slider-thumb"), native_track: native, native_thumb: native }
+    let styled = s.thumb != NONE && !native && !d.styles[s.thumb.to_u64()].native_look
+    s.native_thumb = !styled
+
+    // The thumb is a block inside the track.
+    let edge = if s.track == NONE { Edges {} } else { d.styles[s.track.to_u64()].frame(w) }
+    let room = std.f32.max(w - edge.left - edge.right, 0.0)
+    let thumb = Rect { w: NATIVE_THUMB, h: NATIVE_THUMB }
+    let above: f32 = 0.0
+    let below: f32 = 0.0
+    let fixed: Option<f32> = .None
+    if s.track != NONE { fixed = d.styles[s.track.to_u64()].border_box_height(0.0, w) }
+    if s.thumb != NONE {
+        let t = d.styles[s.thumb.to_u64()]
+        above = t.margin(t.margin_top, w)
+        below = t.margin(t.margin_bottom, w)
+        if styled {
+            thumb.w = t.border_box_width(room, w) ?? std.f32.max(room - t.margin(t.margin_left, w) - t.margin(t.margin_right, w), 0.0)
+            let frame = t.frame(w)
+            let inside = if fixed is .Some(all) { std.f32.max(all - edge.top - edge.bottom, 0.0) } else { 0.0 }
+            thumb.h = t.border_box_height(inside, w) ?? (frame.top + frame.bottom)
+        }
+    }
+    let tall = fixed ?? std.f32.max(edge.top + above + thumb.h + below + edge.bottom, 0.0)
+    s.track_at = Rect { x: 0.0, y: (h - tall) * 0.5, w, h: tall }
+    s.room = std.f32.max(room - thumb.w, 0.0)
+    s.start = edge.left
+    s.thumb_at = Rect { x: s.start + s.room * part, y: s.track_at.y + edge.top + above, ..thumb }
+    s
+}
+
+fn Style.margin(s: Style, m: Size, basis: f32) -> f32 { if m is .Fixed(l) { s.resolve(l, basis) } else { 0.0 } }
+
+/// Border and padding together. For boxes that layout doesn't come by.
+pub fn Style.frame(s: Style, basis: f32) -> Edges {
+    let b = s.border_widths()
+    Edges { top: b.top + s.resolve(s.padding_top, basis), right: b.right + s.resolve(s.padding_right, basis), bottom: b.bottom + s.resolve(s.padding_bottom, basis), left: b.left + s.resolve(s.padding_left, basis) }
+}
+
+pub fn Style.border_widths(s: Style) -> Edges {
+    Edges { top: width_of(s.border_top), right: width_of(s.border_right), bottom: width_of(s.border_bottom), left: width_of(s.border_left) }
+}
+priv fn width_of(b: Border) -> f32 { if b.style is .None { 0.0 } else { b.width } }
+
+/// None when the height comes from the content.
+priv fn Style.border_box_height(s: Style, of: f32, basis: f32) -> Option<f32> {
+    let f = s.frame(basis)
+    s.between(s.height, s.min_height, s.max_height, of, f.top + f.bottom)
+}
+priv fn Style.border_box_width(s: Style, of: f32, basis: f32) -> Option<f32> {
+    let f = s.frame(basis)
+    s.between(s.width, s.min_width, s.max_width, of, f.left + f.right)
+}
+priv fn Style.between(s: Style, size: Size, least: Size, most: Size, of: f32, frame: f32) -> Option<f32> {
+    let extra = if s.border_box { 0.0 } else { frame }
+    let .Fixed(l) = size else { return .None }
+    let v = s.resolve(l, of) + extra
+    if most is .Fixed(m) { v = std.f32.min(v, s.resolve(m, of) + extra) }
+    if least is .Fixed(m) { v = std.f32.max(v, s.resolve(m, of) + extra) }
+    .Some(std.f32.max(v, frame))
+}

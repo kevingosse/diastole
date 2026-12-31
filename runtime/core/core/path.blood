@@ -1,0 +1,81 @@
+/// Data paths: "tracks[3].liked" is the member "tracks", then 3, then "liked".
+namespace core
+
+pub enum Step { Name { text: str }, Index { at: u64 } }
+
+/// Splits a path. Names that aren't plain can be written as ["any text"]. The first step is always a name.
+pub fn parse_path(text: [u8]) -> Option<Vec<Step>> {
+    if !std.bytes.is_valid_utf8(text) { return .None }  // it ends up in messages to the UI
+    let out: Vec<Step> = []
+    let i: u64 = 0
+    while i < text.len {
+        if text[i] == '[' {
+            i += 1
+            let start = i
+            if i < text.len && text[i] == '"' {
+                // A quoted name: find its end, then let the JSON parser deal with the escapes.
+                i += 1
+                while i < text.len && text[i] != '"' { i += if text[i] == '\\' { 2 } else { 1 } }
+                if i + 1 >= text.len || text[i + 1] != ']' { return .None }
+                let name = parse_json(text[start..i + 1]) catch { _ => return .None }
+                match move name { .Text { text: said } => out.push(.Name { text: said }), _ => return .None }
+                i += 2
+            } else {
+                let index: u64 = 0
+                while i < text.len && text[i] >= '0' && text[i] <= '9' && i - start < 12 {
+                    index = index * 10 + (text[i] - '0').to_u64()
+                    i += 1
+                }
+                if i == start || i >= text.len || text[i] != ']' { return .None }
+                out.push(.Index { at: index })
+                i += 1
+            }
+            if i < text.len && text[i] != '.' && text[i] != '[' { return .None }
+        } else {
+            let start = i
+            while i < text.len && text[i] != '.' && text[i] != '[' && text[i] != ']' { i += 1 }
+            if i == start || (i < text.len && text[i] == ']') { return .None }
+            out.push(.Name { text: std.text.from_utf8_lossy(text[start..i]) })
+        }
+        if i < text.len && text[i] == '.' {
+            i += 1
+            if i == text.len { return .None }
+        }
+    }
+    if out.is_empty() || out[0] is .Index { .. } { return .None }
+    .Some(out)
+}
+
+fn is_plain(name: [u8]) -> bool {
+    for c in name { if c == '.' || c == '[' || c == ']' || c == '"' { return false } }
+    name.len != 0
+}
+
+/// How many of the first steps can be written without quotes. UIs don't know the quoted form.
+pub fn plain_steps(path: [Step]) -> u64 {
+    for i in 0..path.len { if path[i] is .Name { text } { if !is_plain(text) { return i } } }
+    path.len
+}
+
+/// The one way to write a path: two texts are equal exactly if they lead to the same place.
+pub fn path_text(path: [Step]) -> str {
+    let out: Vec<u8> = []
+    for step in path { write_step(mut out, step) }
+    out.into_str_lossy()
+}
+fn write_step(mut out: Vec<u8>, step: Step) {
+    match step {
+        .Index { at } => { out.push('['); out.push_u64(at); out.push(']') }
+        .Name { text } => if is_plain(text) {
+            if !out.is_empty() { out.push('.') }
+            out.push_str(text)
+        } else {
+            out.push('[')
+            write_string(mut out, text)
+            out.push(']')
+        }
+    }
+}
+
+/// The name a path begins with.
+pub fn member_of(path: [Step]) -> view str { if path[0] is .Name { text } { text } else { "" } }
