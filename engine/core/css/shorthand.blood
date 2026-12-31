@@ -1,0 +1,881 @@
+/// Shorthands: splits their value into the values of longhands.
+namespace css
+
+@derive(Copy, Eq, Show, std.Enum) pub enum Short {
+    Margin, Padding, Inset, BorderWidth, BorderStyle, BorderColor
+    MarginBlock, MarginInline, PaddingBlock, PaddingInline, InsetBlock, InsetInline
+    Border, BorderTop, BorderRight, BorderBottom, BorderLeft, BorderBlock, BorderInline, BorderBlockStart, BorderBlockEnd, BorderInlineStart, BorderInlineEnd
+    BorderBlockWidth, BorderBlockStyle, BorderBlockColor, BorderInlineWidth, BorderInlineStyle, BorderInlineColor
+    BorderRadius, Outline, Background, BackgroundPosition, Mask, MaskPosition, Font, FontVariant
+    Flex, FlexFlow, Gap, GridGap, PlaceContent, PlaceItems, PlaceSelf, Overflow
+    GridTemplate, Grid, GridArea, GridColumn, GridRow, TextDecoration, Transition, Animation, Container, WhiteSpace, TextWrap, TextStroke, OverscrollBehavior, All
+}
+
+/// The value of one longhand: tokens `from..to` of `Parse.tokens`. An empty range is the initial value.
+@derive(Copy) pub struct Piece { pub prop: Prop, pub from: u32 = 0, pub to: u32 = 0 }
+
+const MARGINS: [Prop; 4] = [.MarginTop, .MarginRight, .MarginBottom, .MarginLeft]
+const PADDINGS: [Prop; 4] = [.PaddingTop, .PaddingRight, .PaddingBottom, .PaddingLeft]
+const INSETS: [Prop; 4] = [.Top, .Right, .Bottom, .Left]
+const BORDER_WIDTHS: [Prop; 4] = [.BorderTopWidth, .BorderRightWidth, .BorderBottomWidth, .BorderLeftWidth]
+const BORDER_STYLES: [Prop; 4] = [.BorderTopStyle, .BorderRightStyle, .BorderBottomStyle, .BorderLeftStyle]
+const BORDER_COLORS: [Prop; 4] = [.BorderTopColor, .BorderRightColor, .BorderBottomColor, .BorderLeftColor]
+const RADII: [Prop; 4] = [.BorderTopLeftRadius, .BorderTopRightRadius, .BorderBottomRightRadius, .BorderBottomLeftRadius]
+const BACKGROUNDS: [Prop; 8] = [.BackgroundImage, .BackgroundPositionX, .BackgroundPositionY, .BackgroundSize, .BackgroundRepeat, .BackgroundOrigin, .BackgroundClip, .BackgroundColor]
+const MASKS: [Prop; 8] = [.MaskImage, .MaskPositionX, .MaskPositionY, .MaskSize, .MaskRepeat, .MaskOrigin, .MaskClip, .MaskComposite]
+const TRANSITIONS: [Prop; 5] = [.TransitionProperty, .TransitionDuration, .TransitionTimingFunction, .TransitionDelay, .TransitionBehavior]
+const ANIMATIONS: [Prop; 8] = [
+    .AnimationName, .AnimationDuration, .AnimationTimingFunction, .AnimationDelay, .AnimationIterationCount, .AnimationDirection, .AnimationFillMode, .AnimationPlayState
+]
+
+/// The shorthand with this CSS name.
+pub fn short_named(name: str) -> Option<Short> {
+    if name.contains("_") || name.len() == 0 { return .None }
+    if name.byte(0) != '-' { return if name == "text-stroke" { .None } else { Short.from_name(std.text.replace(name, "-", "_")) } }
+    match name {
+        "-webkit-mask" => .Some(.Mask), "-webkit-mask-position" => .Some(.MaskPosition), "-webkit-flex" => .Some(.Flex), "-webkit-transition" => .Some(.Transition)
+        "-webkit-animation" => .Some(.Animation), "-webkit-border-radius" => .Some(.BorderRadius), "-webkit-text-stroke" => .Some(.TextStroke), _ => .None
+    }
+}
+
+/// Which sides (top, right, bottom, left) a border shorthand sets.
+priv fn border_sides(s: Short) -> [bool; 4] {
+    match s {
+        .BorderTop | .BorderBlockStart => [true, false, false, false], .BorderRight | .BorderInlineEnd => [false, true, false, false]
+        .BorderBottom | .BorderBlockEnd => [false, false, true, false], .BorderLeft | .BorderInlineStart => [false, false, false, true]
+        .BorderBlock => [true, false, true, false], .BorderInline => [false, true, false, true], _ => [true, true, true, true]
+    }
+}
+
+/// The four longhands of a shorthand that takes a value per side.
+priv fn sides(s: Short) -> [Prop; 4] {
+    match s {
+        .Margin | .MarginBlock | .MarginInline => MARGINS, .Padding | .PaddingBlock | .PaddingInline => PADDINGS, .Inset | .InsetBlock | .InsetInline => INSETS
+        .BorderWidth | .BorderBlockWidth | .BorderInlineWidth => BORDER_WIDTHS, .BorderStyle | .BorderBlockStyle | .BorderInlineStyle => BORDER_STYLES, _ => BORDER_COLORS
+    }
+}
+
+/// The longhands a shorthand sets, or an empty set for any other name.
+pub fn longhands(name: str) -> Set { if short_named(name) is .Some(s) { s.props() } else { Set {} } }
+
+pub fn Short.props(s: Short) -> Set {
+    let out = Set {}
+    match s {
+        .Margin | .Padding | .Inset | .BorderWidth | .BorderStyle | .BorderColor => { for p in sides(s) { out.add(p) } }
+        .MarginBlock | .PaddingBlock | .InsetBlock | .BorderBlockWidth | .BorderBlockStyle | .BorderBlockColor => { let p = sides(s); out.add(p[0]); out.add(p[2]) }
+        .MarginInline | .PaddingInline | .InsetInline | .BorderInlineWidth | .BorderInlineStyle | .BorderInlineColor => { let p = sides(s); out.add(p[1]); out.add(p[3]) }
+        .Border | .BorderTop | .BorderRight | .BorderBottom | .BorderLeft | .BorderBlock | .BorderInline | .BorderBlockStart | .BorderBlockEnd | .BorderInlineStart | .BorderInlineEnd => {
+            let on = border_sides(s)
+            for i in 0..4 { if on[i] { out.add(BORDER_WIDTHS[i]); out.add(BORDER_STYLES[i]); out.add(BORDER_COLORS[i]) } }
+        }
+        .BorderRadius => { for p in RADII { out.add(p) } }
+        .Outline => { out.add(.OutlineWidth); out.add(.OutlineStyle); out.add(.OutlineColor) }
+        .Background => { for p in BACKGROUNDS { out.add(p) } }
+        .BackgroundPosition => { out.add(.BackgroundPositionX); out.add(.BackgroundPositionY) }
+        .Mask => { for p in MASKS { out.add(p) } }
+        .MaskPosition => { out.add(.MaskPositionX); out.add(.MaskPositionY) }
+        .Font => {
+            out.add(.FontStyle); out.add(.FontWeight); out.add(.FontStretch); out.add(.FontSize); out.add(.LineHeight); out.add(.FontFamily)
+            out.add(.FontVariantLigatures); out.add(.FontVariantCaps); out.add(.FontVariantNumeric); out.add(.FontKerning); out.add(.FontFeatureSettings)
+        }
+        .FontVariant => { out.add(.FontVariantLigatures); out.add(.FontVariantCaps); out.add(.FontVariantNumeric) }
+        .Flex => { out.add(.FlexGrow); out.add(.FlexShrink); out.add(.FlexBasis) }
+        .FlexFlow => { out.add(.FlexDirection); out.add(.FlexWrap) }
+        .Gap | .GridGap => { out.add(.RowGap); out.add(.ColumnGap) }
+        .PlaceContent => { out.add(.AlignContent); out.add(.JustifyContent) }
+        .PlaceItems => { out.add(.AlignItems); out.add(.JustifyItems) }
+        .PlaceSelf => { out.add(.AlignSelf); out.add(.JustifySelf) }
+        .Overflow => { out.add(.OverflowX); out.add(.OverflowY) }
+        .GridTemplate => { out.add(.GridTemplateRows); out.add(.GridTemplateColumns); out.add(.GridTemplateAreas) }
+        .Grid => {
+            out.add(.GridTemplateRows); out.add(.GridTemplateColumns); out.add(.GridTemplateAreas)
+            out.add(.GridAutoRows); out.add(.GridAutoColumns); out.add(.GridAutoFlow)
+        }
+        .GridArea => { out.add(.GridRowStart); out.add(.GridColumnStart); out.add(.GridRowEnd); out.add(.GridColumnEnd) }
+        .GridColumn => { out.add(.GridColumnStart); out.add(.GridColumnEnd) }
+        .GridRow => { out.add(.GridRowStart); out.add(.GridRowEnd) }
+        .TextDecoration => { out.add(.TextDecorationLine); out.add(.TextDecorationStyle); out.add(.TextDecorationColor); out.add(.TextDecorationThickness) }
+        .Transition => { for p in TRANSITIONS { out.add(p) } }
+        .Animation => { for p in ANIMATIONS { out.add(p) } }
+        .Container => { out.add(.ContainerName); out.add(.ContainerType) }
+        .WhiteSpace => { out.add(.WhiteSpaceCollapse); out.add(.TextWrapMode) }
+        .TextWrap => { out.add(.TextWrapMode); out.add(.TextWrapStyle) }
+        .TextStroke => { out.add(.TextStrokeWidth); out.add(.TextStrokeColor) }
+        .OverscrollBehavior => { out.add(.OverscrollBehaviorY) }
+        .All => {
+            for i in 0..Prop.count() { out.put(i) }
+            out.drop(Prop.SelectedBackground.index())
+            out.drop(Prop.SelectedColor.index())
+        }
+    }
+    out
+}
+
+/// A range of tokens, empty when that part of a shorthand isn't there.
+@derive(Copy) priv struct Range { from: u32 = 0, to: u32 = 0 }
+
+priv fn Range.empty(r: Range) -> bool { r.from == r.to }
+
+/// Marks where a component starts, so that `since` can tell its range once it has been read.
+priv fn Parse.since(p: Parse, start: u64) -> Range { Range { from: start.to_u32(), to: p.at.to_u32() } }
+
+/// Steps over one component: a token, or a function with everything in it.
+pub fn Parse.skip_component(mut p: Parse) -> bool {
+    if p.done() { return false }
+    let open: u32 = 0
+    while !p.done() {
+        match p.peek().kind {
+            .Function | .OpenParen | .OpenSquare | .OpenCurly => { open += 1 }
+            .CloseParen | .CloseSquare | .CloseCurly => { if open == 0 { return false }; open -= 1 }
+            _ => {}
+        }
+        p.at += 1
+        if open == 0 { return true }
+    }
+    true
+}
+
+/// Repeats tokens at the end of the list.
+priv fn Parse.repeat_tokens(mut p: Parse, r: Range) { for i in r.from.to_u64()..r.to.to_u64() { p.tokens.list.push(p.tokens.list[i]) } }
+
+/// Appends a word and tells where it is.
+priv fn Parse.word_at_end(mut p: Parse, word: str) -> Range {
+    let from = p.tokens.list.len().to_u32()
+    p.tokens.push_word(.Word, word)
+    Range { from, to: from + 1 }
+}
+
+/// Appends a default value. It can be a word, a number or a time: the tokenizer decides.
+priv fn Parse.plain_at_end(mut p: Parse, text: str) -> Range {
+    let from = p.tokens.list.len().to_u32()
+    p.tokens.push_plain(text)
+    Range { from, to: p.tokens.list.len().to_u32() }
+}
+
+priv fn Parse.number_at_end(mut p: Parse, kind: Tok, x: f64) -> Range {
+    let from = p.tokens.list.len().to_u32()
+    p.tokens.push_number(kind, .None, x)
+    Range { from, to: from + 1 }
+}
+
+priv fn piece(mut out: Vec<Piece>, prop: Prop, r: Range) { out.push(Piece { prop, from: r.from, to: r.to }) }
+
+/// Splits a value without var(). False when it's invalid as a whole; the values of the longhands are not checked.
+pub fn Parse.expand(mut p: Parse, s: Short, mut out: Vec<Piece>) -> bool { split(mut p, s, mut out).is_some() && p.done() }
+
+priv fn split(mut p: Parse, s: Short, mut out: Vec<Piece>) -> Option<()> {
+    match s {
+        .Margin | .Padding | .Inset | .BorderWidth | .BorderStyle | .BorderColor => {
+            let r = up_to_four(mut p)?
+            let props = sides(s)
+            for i in 0..4 { piece(mut out, props[i], r[i]) }
+        }
+        .MarginBlock | .PaddingBlock | .InsetBlock | .BorderBlockWidth | .BorderBlockStyle | .BorderBlockColor => {
+            let (a, b) = one_or_two(mut p)?
+            let props = sides(s)
+            piece(mut out, props[0], a)
+            piece(mut out, props[2], b)
+        }
+        .MarginInline | .PaddingInline | .InsetInline | .BorderInlineWidth | .BorderInlineStyle | .BorderInlineColor => {
+            let (a, b) = one_or_two(mut p)?
+            let props = sides(s)
+            piece(mut out, props[3], a)
+            piece(mut out, props[1], b)
+        }
+        .Border | .BorderTop | .BorderRight | .BorderBottom | .BorderLeft | .BorderBlock | .BorderInline | .BorderBlockStart | .BorderBlockEnd | .BorderInlineStart | .BorderInlineEnd => {
+            let r = line(mut p, false)?
+            let on = border_sides(s)
+            for i in 0..4 {
+                if !on[i] { continue }
+                piece(mut out, BORDER_WIDTHS[i], r[0])
+                piece(mut out, BORDER_STYLES[i], r[1])
+                piece(mut out, BORDER_COLORS[i], r[2])
+            }
+        }
+        .Outline => {
+            let r = line(mut p, true)?
+            piece(mut out, .OutlineWidth, r[0])
+            piece(mut out, .OutlineStyle, r[1])
+            piece(mut out, .OutlineColor, r[2])
+        }
+        .BorderRadius => {
+            let x = up_to_four(mut p)?
+            let y = if p.eat_slash() { up_to_four(mut p)? } else { x }
+            for i in 0..4 {
+                let from = p.tokens.list.len().to_u32()
+                p.repeat_tokens(x[i])
+                p.repeat_tokens(y[i])
+                piece(mut out, RADII[i], Range { from, to: p.tokens.list.len().to_u32() })
+            }
+        }
+        .Background => layers(mut p, false, mut out)?
+        .Mask => layers(mut p, true, mut out)?
+        .BackgroundPosition => positions(mut p, .BackgroundPositionX, .BackgroundPositionY, mut out)?
+        .MaskPosition => positions(mut p, .MaskPositionX, .MaskPositionY, mut out)?
+        .Font => font(mut p, mut out)?
+        .FontVariant => {
+            let r = rest(mut p)?
+            piece(mut out, .FontVariantLigatures, r)
+            piece(mut out, .FontVariantCaps, r)
+            piece(mut out, .FontVariantNumeric, r)
+        }
+        .Flex => flex(mut p, mut out)?
+        .FlexFlow => {
+            let direction = Range {}
+            let wrap = Range {}
+            while !p.done() {
+                let start = p.at
+                p.at += 1
+                if p.tokens.word(p.tokens.list[start]) is "nowrap" | "wrap" | "wrap-reverse" { wrap = p.since(start) } else { direction = p.since(start) }
+            }
+            piece(mut out, .FlexDirection, direction)
+            piece(mut out, .FlexWrap, wrap)
+        }
+        .Gap | .GridGap => pair(mut p, .RowGap, .ColumnGap, mut out)?
+        .Overflow => pair(mut p, .OverflowX, .OverflowY, mut out)?
+        .PlaceContent => {
+            aligned_pair(mut p, .AlignContent, .JustifyContent, mut out)?
+            // There are no baselines along a row.
+            let both = out[out.len() - 1]
+            if both.from == out[out.len() - 2].from && p.tokens.word(p.tokens.list[both.to.to_u64() - 1]) == "baseline" {
+                let start = p.word_at_end("start")
+                out.truncate(out.len() - 1)
+                piece(mut out, .JustifyContent, start)
+            }
+        }
+        .PlaceItems => aligned_pair(mut p, .AlignItems, .JustifyItems, mut out)?
+        .PlaceSelf => aligned_pair(mut p, .AlignSelf, .JustifySelf, mut out)?
+        .GridTemplate => grid_template(mut p, mut out)?
+        .Grid => grid(mut p, mut out)?
+        .GridArea => {
+            let r = [grid_place(mut p)?, Range {}, Range {}, Range {}]
+            for i in 1..4 {
+                if p.eat_slash() { r[i] = grid_place(mut p)? } else {
+                    // A missing end repeats a name, but not a number.
+                    let opposite: u64 = if i == 1 { 0 } else { i - 2 }
+                    r[i] = if named_place(p, r[opposite]) { r[opposite] } else { Range {} }
+                }
+            }
+            piece(mut out, .GridRowStart, r[0])
+            piece(mut out, .GridColumnStart, r[1])
+            piece(mut out, .GridRowEnd, r[2])
+            piece(mut out, .GridColumnEnd, r[3])
+        }
+        .GridColumn | .GridRow => {
+            let a = grid_place(mut p)?
+            let b = if p.eat_slash() { grid_place(mut p)? } else if named_place(p, a) { a } else { Range {} }
+            piece(mut out, if s is .GridColumn { .GridColumnStart } else { .GridRowStart }, a)
+            piece(mut out, if s is .GridColumn { .GridColumnEnd } else { .GridRowEnd }, b)
+        }
+        .TextDecoration => decoration(mut p, mut out)?
+        .Transition => transitions(mut p, mut out)?
+        .Animation => animations(mut p, mut out)?
+        .Container => {
+            let start = p.at
+            while p.peek().kind is .Word { p.at += 1 }
+            piece(mut out, .ContainerName, p.since(start))
+            if p.eat_slash() { piece(mut out, .ContainerType, rest(mut p)?) } else { piece(mut out, .ContainerType, Range {}) }
+        }
+        .WhiteSpace => white_space(mut p, mut out)?
+        .TextWrap => {
+            let mode = Range {}
+            let style = Range {}
+            while !p.done() {
+                let start = p.at
+                let about_mode = p.word() is "wrap" | "nowrap"
+                p.at += 1
+                if about_mode { mode = p.since(start) } else { style = p.since(start) }
+            }
+            piece(mut out, .TextWrapMode, mode)
+            piece(mut out, .TextWrapStyle, style)
+        }
+        .TextStroke => {
+            let width = Range {}
+            let color = Range {}
+            if p.done() { return .None }
+            while !p.done() {
+                let start = p.at
+                if width.empty() && p.border_width().is_some() { width = p.since(start) }
+                else if color.empty() && p.color().is_some() { color = p.since(start) }
+                else { return .None }
+            }
+            piece(mut out, .TextStrokeWidth, width)
+            piece(mut out, .TextStrokeColor, color)
+        }
+        .OverscrollBehavior => {
+            let (sideways, down) = one_or_two(mut p)?
+            if !(p.tokens.word(p.tokens.list[sideways.from.to_u64()]) is "auto" | "contain" | "none") { return .None }
+            piece(mut out, .OverscrollBehaviorY, down)
+        }
+        // `all` only takes the keywords every property has.
+        .All => return .None
+    }
+    .Some(())
+}
+
+/// Everything that's left.
+priv fn rest(mut p: Parse) -> Option<Range> {
+    let start = p.at
+    if p.done() { return .None }
+    p.at = p.end
+    .Some(p.since(start))
+}
+
+priv fn one_value(mut p: Parse) -> Option<Range> {
+    let start = p.at
+    if p.peek().is_delim('/') || p.peek().kind is .Comma || !p.skip_component() { return .None }
+    .Some(p.since(start))
+}
+
+/// One to four values, for top, right, bottom and left.
+priv fn up_to_four(mut p: Parse) -> Option<[Range; 4]> {
+    let a = one_value(mut p)?
+    let b = one_value(mut p) ?? a
+    let c = one_value(mut p) ?? a
+    let d = one_value(mut p) ?? b
+    .Some([a, b, c, d])
+}
+
+priv fn one_or_two(mut p: Parse) -> Option<(Range, Range)> {
+    let a = one_value(mut p)?
+    .Some((a, one_value(mut p) ?? a))
+}
+
+priv fn pair(mut p: Parse, first: Prop, second: Prop, mut out: Vec<Piece>) -> Option<()> {
+    let (a, b) = one_or_two(mut p)?
+    piece(mut out, first, a)
+    piece(mut out, second, b)
+    .Some(())
+}
+
+/// `place-items: safe center start`: each value may have two words.
+priv fn aligned_pair(mut p: Parse, first: Prop, second: Prop, mut out: Vec<Piece>) -> Option<()> {
+    let start = p.at
+    p.alignment(true)?
+    let a = p.since(start)
+    let b = a
+    if !p.done() {
+        let middle = p.at
+        if second is .JustifyItems { p.justify_items()? } else { p.alignment(true)? }
+        b = p.since(middle)
+    }
+    piece(mut out, first, a)
+    piece(mut out, second, b)
+    .Some(())
+}
+
+/// Width, style and colour of a border or outline, in any order.
+priv fn line(mut p: Parse, outline: bool) -> Option<[Range; 3]> {
+    let r = [Range {}, Range {}, Range {}]
+    if p.done() { return .None }
+    while !p.done() {
+        let start = p.at
+        if r[1].empty() && (p.border_style().is_some() || outline && p.eat_word("auto")) { r[1] = p.since(start) }
+        else if r[0].empty() && p.border_width().is_some() { r[0] = p.since(start) }
+        else if r[2].empty() && (p.color().is_some() || outline && p.eat_word("-webkit-focus-ring-color")) { r[2] = p.since(start) }
+        else { return .None }
+    }
+    .Some(r)
+}
+
+// Backgrounds and masks
+
+/// Splits a position into its two axes. Words that are missing get appended.
+priv fn split_position(mut p: Parse, r: Range) -> Option<(Range, Range)> {
+    let (at, end) = (p.at, p.end)
+    p.at = r.from.to_u64()
+    p.end = r.to.to_u64()
+    let groups = [Range {}, Range {}, Range {}, Range {}]
+    let vertical = [false, false, false, false]
+    let horizontal = [false, false, false, false]
+    let lengths = [false, false, false, false]
+    let n: u64 = 0
+    while !p.done() && n < 4 {
+        let start = p.at
+        vertical[n] = p.word() is "top" | "bottom"
+        horizontal[n] = p.word() is "left" | "right"
+        lengths[n] = !(p.peek().kind is .Word)
+        if !p.skip_component() { break }
+        groups[n] = p.since(start)
+        n += 1
+    }
+    let ok = p.done() && n > 0
+    p.at = at
+    p.end = end
+    if !ok { return .None }
+    if n > 2 {
+        // Pairs of a side and a distance: joins each distance with the side in front of it.
+        let k: u64 = 0
+        for i in 0..n {
+            if lengths[i] && i > 0 && !lengths[i - 1] { groups[k - 1].to = groups[i].to; continue }
+            groups[k] = groups[i]
+            vertical[k] = vertical[i]
+            horizontal[k] = horizontal[i]
+            k += 1
+        }
+        if k != 2 { return .None }
+        n = 2
+    }
+    if n == 1 {
+        let center = p.word_at_end("center")
+        return .Some(if vertical[0] { (center, groups[0]) } else { (groups[0], center) })
+    }
+    .Some(if vertical[0] || horizontal[1] { (groups[1], groups[0]) } else { (groups[0], groups[1]) })
+}
+
+/// The ranges of one layer: image, x, y, size, repeat, origin, clip, and how a mask is combined with those below.
+@derive(Copy) pub struct LayerParts { priv r: [Range; 8] = [Range {}, Range {}, Range {}, Range {}, Range {}, Range {}, Range {}, Range {}] }
+
+const LAYER_DEFAULTS: [str; 8] = ["none", "0%", "0%", "auto", "repeat", "padding-box", "border-box", "add"]
+
+priv fn position_part(mut p: Parse) -> bool {
+    if p.word() is "left" | "right" | "top" | "bottom" | "center" { p.at += 1; return true }
+    p.len().is_some()
+}
+
+priv fn layer(mut p: Parse, mask: bool, mut color: Range) -> Option<LayerParts> {
+    let l = LayerParts {}
+    let any = false
+    let to_text = false
+    while !p.done() && !(p.peek().kind is .Comma) {
+        let start = p.at
+        any = true
+        let word = p.word()
+        let known = match word {
+            "none" => true
+            "scroll" | "fixed" | "local" => { if mask { return .None }; if word != "scroll" { p.lost = true }; p.at += 1; continue }
+            "alpha" | "luminance" | "match-source" => { if !mask { return .None }; if word == "luminance" { p.lost = true }; p.at += 1; continue }
+            // Only the clip can be the text.
+            "text" => { if to_text { return .None }; to_text = true; p.at += 1; l.r[6] = p.since(start); continue }
+            "add" | "subtract" | "intersect" | "exclude" => { if !mask { return .None }; p.at += 1; l.r[7] = p.since(start); continue }
+            _ => false
+        }
+        if known { l.r[0] = Range { from: start.to_u32(), to: start.to_u32() + 1 }; p.at += 1; continue }
+        if word is "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round" {
+            p.at += 1
+            if p.word() is "repeat" | "no-repeat" | "space" | "round" { p.at += 1 }
+            l.r[4] = p.since(start)
+            continue
+        }
+        if box_word(word) || p.old_boxes && word is "border" | "padding" | "content" {
+            p.at += 1
+            // One box is for both origin and clip.
+            let first = l.r[5].empty()
+            if first { l.r[5] = p.since(start) }
+            if !to_text { l.r[6] = p.since(start) } else if !first { return .None }
+            continue
+        }
+        if l.r[1].empty() && position_part(mut p) {
+            while position_part(mut p) {}
+            let (x, y) = split_position(mut p, p.since(start))?
+            l.r[1] = x
+            l.r[2] = y
+            if p.eat_slash() {
+                let at = p.at
+                p.skip_component()
+                if p.word() == "auto" || p.peek().kind is .Dimension | .Percent | .Number || p.function() is "calc" | "min" | "max" | "clamp" { p.skip_component() }
+                l.r[3] = p.since(at)
+            }
+            continue
+        }
+        if image_function(p) || p.peek().kind is .Url {
+            if !p.skip_component() { return .None }
+            l.r[0] = p.since(start)
+            continue
+        }
+        if mask || !color.empty() || p.color().is_none() { return .None }
+        color = p.since(start)
+    }
+    if any { .Some(l) } else { .None }
+}
+
+priv fn box_word(w: str) -> bool { w is "border-box" | "padding-box" | "content-box" | "no-clip" | "fill-box" | "stroke-box" | "view-box" }
+
+priv fn image_function(p: Parse) -> bool {
+    let name = p.function()
+    name == "url" || name.ends_with("gradient") || name.ends_with("image-set")
+}
+
+/// Puts together one longhand's list from all layers.
+priv fn join_layers(mut p: Parse, k: u64, mask: bool) -> Range {
+    let set = false
+    for i in 0..p.layers.len() { if !p.layers[i].r[k].empty() { set = true } }
+    if !set { return Range {} }
+    if p.layers.len() == 1 { return p.layers[0].r[k] }
+    let default = p.plain_at_end(if mask && k == 5 { "border-box" } else { LAYER_DEFAULTS[k] })
+    let from = p.tokens.list.len().to_u32()
+    for i in 0..p.layers.len() {
+        if i > 0 { p.tokens.push_mark(.Comma) }
+        let r = p.layers[i].r[k]
+        p.repeat_tokens(if r.empty() { default } else { r })
+    }
+    Range { from, to: p.tokens.list.len().to_u32() }
+}
+
+priv fn layers(mut p: Parse, mask: bool, mut out: Vec<Piece>) -> Option<()> {
+    p.layers.clear()
+    let color = Range {}
+    while true {
+        // Only the last layer can have a colour.
+        if !color.empty() { return .None }
+        let l = layer(mut p, mask, mut color)?
+        p.layers.push(l)
+        if !p.eat(.Comma) { break }
+    }
+    let parts: u64 = if mask { 8 } else { 7 }
+    for k in 0..parts { let r = join_layers(mut p, k, mask); piece(mut out, if mask { MASKS[k] } else { BACKGROUNDS[k] }, r) }
+    if !mask { piece(mut out, .BackgroundColor, color) }
+    .Some(())
+}
+
+/// background-position and mask-position.
+priv fn positions(mut p: Parse, x: Prop, y: Prop, mut out: Vec<Piece>) -> Option<()> {
+    p.layers.clear()
+    while true {
+        let start = p.at
+        while position_part(mut p) {}
+        let (a, b) = split_position(mut p, p.since(start))?
+        let l = LayerParts {}
+        l.r[1] = a
+        l.r[2] = b
+        p.layers.push(l)
+        if !p.eat(.Comma) { break }
+    }
+    let r = join_layers(mut p, 1, false)
+    piece(mut out, x, r)
+    let r2 = join_layers(mut p, 2, false)
+    piece(mut out, y, r2)
+    .Some(())
+}
+
+// Text
+
+priv fn font(mut p: Parse, mut out: Vec<Piece>) -> Option<()> {
+    if p.word() is "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar" {
+        // Windows' message font.
+        p.at += 1
+        let from = p.tokens.list.len().to_u32()
+        p.tokens.list.push(Token { kind: .Dimension, unit: .Px, bits: (12.0f64).to_bits() })
+        piece(mut out, .FontSize, Range { from, to: from + 1 })
+        let family = p.word_at_end("system-ui")
+        piece(mut out, .FontFamily, family)
+        for prop in [Prop.FontStyle, .FontWeight, .FontStretch, .LineHeight, .FontVariantCaps] { piece(mut out, prop, Range {}) }
+        return .Some(())
+    }
+    let style = Range {}
+    let weight = Range {}
+    let stretch = Range {}
+    let caps = Range {}
+    for i in 0..4 {
+        let start = p.at
+        match p.word() {
+            "normal" => { p.at += 1 }
+            "italic" | "oblique" => { p.at += 1; if p.peek().kind is .Dimension && p.angle().is_some() {}; style = p.since(start) }
+            "small-caps" => { p.at += 1; caps = p.since(start) }
+            "bold" | "bolder" | "lighter" => { p.at += 1; weight = p.since(start) }
+            "ultra-condensed" | "extra-condensed" | "condensed" | "semi-condensed" | "semi-expanded" | "expanded" | "extra-expanded" | "ultra-expanded" => { p.at += 1; stretch = p.since(start) }
+            _ => {
+                // A size of 0 needs no unit, and there is no weight 0.
+                if p.peek().kind is .Number && p.peek().number() == 0.0 { break }
+                if !(p.peek().kind is .Number | .Function) || p.number(0.0).is_none() { break }
+                weight = p.since(start)
+            }
+        }
+    }
+    let size = one_value(mut p)?
+    let line_height = if p.eat_slash() { one_value(mut p)? } else { Range {} }
+    let family = rest(mut p)?
+    piece(mut out, .FontStyle, style)
+    piece(mut out, .FontWeight, weight)
+    piece(mut out, .FontStretch, stretch)
+    piece(mut out, .FontVariantCaps, caps)
+    piece(mut out, .FontSize, size)
+    piece(mut out, .LineHeight, line_height)
+    piece(mut out, .FontFamily, family)
+    for prop in [Prop.FontVariantLigatures, .FontVariantNumeric, .FontKerning, .FontFeatureSettings] { piece(mut out, prop, Range {}) }
+    .Some(())
+}
+
+priv fn white_space(mut p: Parse, mut out: Vec<Piece>) -> Option<()> {
+    let collapse = Range {}
+    let mode = Range {}
+    if p.word() is "normal" | "pre" | "pre-wrap" | "pre-line" {
+        // These stand alone.
+        let word = p.word().to_owned()
+        p.at += 1
+        if word != "normal" { collapse = p.word_at_end(if word == "pre-line" { "preserve-breaks" } else { "preserve" }) }
+        if word == "pre" { mode = p.word_at_end("nowrap") }
+    } else {
+        if p.done() { return .None }
+        while !p.done() {
+            let start = p.at
+            match p.word() {
+                "nowrap" | "wrap" => { if !mode.empty() { return .None }; p.at += 1; mode = p.since(start) }
+                "collapse" | "preserve" | "preserve-breaks" | "break-spaces" => { if !collapse.empty() { return .None }; p.at += 1; collapse = p.since(start) }
+                _ => return .None
+            }
+        }
+    }
+    piece(mut out, .WhiteSpaceCollapse, collapse)
+    piece(mut out, .TextWrapMode, mode)
+    .Some(())
+}
+
+priv fn decoration(mut p: Parse, mut out: Vec<Piece>) -> Option<()> {
+    let lines = Range {}
+    let style = Range {}
+    let color = Range {}
+    let thickness = Range {}
+    if p.done() { return .None }
+    while !p.done() {
+        let start = p.at
+        match p.word() {
+            "none" | "underline" | "overline" | "line-through" | "blink" => {
+                if !lines.empty() { return .None }
+                while p.word() is "none" | "underline" | "overline" | "line-through" | "blink" { p.at += 1 }
+                lines = p.since(start)
+            }
+            "solid" | "double" | "dotted" | "dashed" | "wavy" => { p.at += 1; style = p.since(start) }
+            "auto" | "from-font" => { p.at += 1; thickness = p.since(start) }
+            _ => {
+                if color.empty() && p.color().is_some() { color = p.since(start) } else if thickness.empty() && p.len().is_some() { thickness = p.since(start) } else { return .None }
+            }
+        }
+    }
+    piece(mut out, .TextDecorationLine, lines)
+    piece(mut out, .TextDecorationStyle, style)
+    piece(mut out, .TextDecorationColor, color)
+    piece(mut out, .TextDecorationThickness, thickness)
+    .Some(())
+}
+
+// Flex and grid
+
+priv fn flex(mut p: Parse, mut out: Vec<Piece>) -> Option<()> {
+    let grow = Range {}
+    let shrink = Range {}
+    let basis = Range {}
+    if p.word() is "none" | "auto" {
+        let on = p.word() == "auto"
+        p.at += 1
+        basis = p.word_at_end("auto")
+        grow = p.number_at_end(.Number, if on { 1.0 } else { 0.0 })
+        shrink = grow
+    } else {
+        if p.done() { return .None }
+        while !p.done() {
+            let start = p.at
+            if grow.empty() && p.number_from_zero(0.0).is_some() {
+                grow = p.since(start)
+                let second = p.at
+                if p.number_from_zero(0.0).is_some() { shrink = p.since(second) }
+                continue
+            }
+            if !basis.empty() { return .None }
+            basis = one_value(mut p)?
+        }
+        if grow.empty() { grow = p.number_at_end(.Number, 1.0) }
+        if shrink.empty() { shrink = p.number_at_end(.Number, 1.0) }
+        if basis.empty() { basis = p.number_at_end(.Percent, 0.0) }
+    }
+    piece(mut out, .FlexGrow, grow)
+    piece(mut out, .FlexShrink, shrink)
+    piece(mut out, .FlexBasis, basis)
+    .Some(())
+}
+
+/// One part of grid-area, up to the slash.
+priv fn grid_place(mut p: Parse) -> Option<Range> {
+    let start = p.at
+    while !p.done() && !p.peek().is_delim('/') { if !p.skip_component() { return .None } }
+    let r = p.since(start)
+    if r.empty() { .None } else { .Some(r) }
+}
+
+/// Whether a grid line is only a name.
+priv fn named_place(p: Parse, r: Range) -> bool {
+    if r.to != r.from + 1 { return false }
+    let t = p.tokens.list[r.from.to_u64()]
+    t.kind is .Word && p.tokens.word(t) != "auto"
+}
+
+/// Tokens up to a slash on the same level.
+priv fn up_to_slash(mut p: Parse) -> Option<Range> {
+    let start = p.at
+    while !p.done() && !p.peek().is_delim('/') { if !p.skip_component() { return .None } }
+    if p.at == start { .None } else { .Some(p.since(start)) }
+}
+
+priv fn grid_template(mut p: Parse, mut out: Vec<Piece>) -> Option<()> {
+    let areas = false
+    for i in p.at..p.end { if p.tokens.list[i].kind is .Quoted { areas = true } }
+    let rows = Range {}
+    let columns = Range {}
+    let names = Range {}
+    if areas {
+        // Each row: names, the string, a size. The strings and the sizes end up in two lists, one behind the other.
+        let start = p.at
+        let from = p.tokens.list.len().to_u32()
+        while !p.done() && !p.peek().is_delim('/') {
+            if p.peek().kind is .Quoted { p.tokens.list.push(p.peek()) }
+            if !p.skip_component() { return .None }
+        }
+        names = Range { from, to: p.tokens.list.len().to_u32() }
+        let end = p.at
+        p.at = start
+        let first = p.tokens.list.len().to_u32()
+        while p.at < end {
+            let at = p.at
+            let string = p.peek().kind is .Quoted
+            if !p.skip_component() { return .None }
+            if !string { p.repeat_tokens(p.since(at)) } else if p.at >= end || p.peek().kind is .Quoted | .OpenSquare { p.tokens.push_word(.Word, "auto") }
+        }
+        rows = Range { from: first, to: p.tokens.list.len().to_u32() }
+        if p.eat_slash() { columns = rest(mut p)? }
+    } else if p.word() == "none" && p.at + 1 == p.end { p.at += 1 } else {
+        rows = up_to_slash(mut p)?
+        if !p.eat_slash() { return .None }
+        columns = rest(mut p)?
+    }
+    piece(mut out, .GridTemplateRows, rows)
+    piece(mut out, .GridTemplateColumns, columns)
+    piece(mut out, .GridTemplateAreas, names)
+    .Some(())
+}
+
+/// `auto-flow dense 40px` on one side of the slash. Returns the direction words and the track sizes.
+priv fn auto_flow(mut p: Parse, column: bool) -> Option<(Range, Range)> {
+    let dense = false
+    let found = false
+    while p.word() is "auto-flow" | "dense" {
+        if p.word() == "dense" { dense = true } else { found = true }
+        p.at += 1
+    }
+    if !found { return .None }
+    let from = p.tokens.list.len().to_u32()
+    p.tokens.push_word(.Word, if column { "column" } else { "row" })
+    if dense { p.tokens.push_word(.Word, "dense") }
+    let flow = Range { from, to: p.tokens.list.len().to_u32() }
+    .Some((flow, up_to_slash(mut p) ?? Range {}))
+}
+
+priv fn grid(mut p: Parse, mut out: Vec<Piece>) -> Option<()> {
+    let start = p.at
+    if auto_flow(mut p, false) is .Some(parts) {
+        let (flow, sizes) = parts
+        if !p.eat_slash() { return .None }
+        piece(mut out, .GridAutoFlow, flow)
+        piece(mut out, .GridAutoRows, sizes)
+        piece(mut out, .GridTemplateColumns, rest(mut p)?)
+        for prop in [Prop.GridTemplateRows, .GridTemplateAreas, .GridAutoColumns] { piece(mut out, prop, Range {}) }
+        return .Some(())
+    }
+    p.at = start
+    if up_to_slash(mut p) is .Some(rows) {
+        if p.eat_slash() {
+            if auto_flow(mut p, true) is .Some(parts) {
+                let (flow, sizes) = parts
+                piece(mut out, .GridAutoFlow, flow)
+                piece(mut out, .GridAutoColumns, sizes)
+                piece(mut out, .GridTemplateRows, rows)
+                for prop in [Prop.GridTemplateColumns, .GridTemplateAreas, .GridAutoRows] { piece(mut out, prop, Range {}) }
+                return .Some(())
+            }
+        }
+    }
+    p.at = start
+    grid_template(mut p, mut out)?
+    for prop in [Prop.GridAutoFlow, .GridAutoRows, .GridAutoColumns] { piece(mut out, prop, Range {}) }
+    .Some(())
+}
+
+// Motion
+
+const TRANSITION_DEFAULTS: [str; 5] = ["all", "0s", "ease", "0s", "normal"]
+const ANIMATION_DEFAULTS: [str; 8] = ["none", "0s", "ease", "0s", "1", "normal", "none", "running"]
+
+priv fn transition(mut p: Parse) -> Option<LayerParts> {
+    let l = LayerParts {}
+    let any = false
+    while !p.done() && !(p.peek().kind is .Comma) {
+        any = true
+        let start = p.at
+        if p.time().is_some() {
+            if l.r[1].empty() { l.r[1] = p.since(start) } else if l.r[3].empty() { l.r[3] = p.since(start) } else { return .None }
+        } else if l.r[2].empty() && p.ease().is_some() { l.r[2] = p.since(start) }
+        else if p.word() is "allow-discrete" | "normal" { p.at += 1; l.r[4] = p.since(start) }
+        else if l.r[0].empty() && p.peek().kind is .Word { p.at += 1; l.r[0] = p.since(start) }
+        else { return .None }
+    }
+    if any { .Some(l) } else { .None }
+}
+
+/// Puts together one longhand's list from all entries.
+priv fn join_entries(mut p: Parse, k: u64, default: str) -> Range {
+    let set = false
+    for i in 0..p.entries.len() { if !p.entries[i][k].empty() { set = true } }
+    if !set { return Range {} }
+    if p.entries.len() == 1 { return p.entries[0][k] }
+    let missing = p.plain_at_end(default)
+    let from = p.tokens.list.len().to_u32()
+    for i in 0..p.entries.len() {
+        if i > 0 { p.tokens.push_mark(.Comma) }
+        let r = p.entries[i][k]
+        p.repeat_tokens(if r.empty() { missing } else { r })
+    }
+    Range { from, to: p.tokens.list.len().to_u32() }
+}
+
+priv fn transitions(mut p: Parse, mut out: Vec<Piece>) -> Option<()> {
+    p.entries.clear()
+    if p.word() == "none" && p.end == p.at + 1 {
+        let none = rest(mut p)?
+        for prop in TRANSITIONS { piece(mut out, prop, if prop is .TransitionProperty { none } else { Range {} }) }
+        return .Some(())
+    }
+    while true {
+        let l = transition(mut p)?
+        p.entries.push([l.r[0], l.r[1], l.r[2], l.r[3], l.r[4], Range {}, Range {}, Range {}])
+        if !p.eat(.Comma) { break }
+    }
+    for k in 0..5 { let r = join_entries(mut p, k, TRANSITION_DEFAULTS[k]); piece(mut out, TRANSITIONS[k], r) }
+    .Some(())
+}
+
+/// Name, duration, easing, delay, count, direction, fill, play state.
+priv fn animation(mut p: Parse) -> Option<[Range; 8]> {
+    let r = [Range {}, Range {}, Range {}, Range {}, Range {}, Range {}, Range {}, Range {}]
+    let any = false
+    while !p.done() && !(p.peek().kind is .Comma) {
+        any = true
+        let start = p.at
+        if p.time().is_some() {
+            if r[1].empty() { r[1] = p.since(start) } else if r[3].empty() { r[3] = p.since(start) } else { return .None }
+            continue
+        }
+        if r[1].empty() && p.eat_word("auto") { r[1] = p.since(start); continue }
+        if r[2].empty() && p.ease().is_some() { r[2] = p.since(start); continue }
+        if r[4].empty() && (p.eat_word("infinite") || p.number_from_zero(0.0).is_some()) { r[4] = p.since(start); continue }
+        let k: u64 = match p.word() {
+            "normal" | "reverse" | "alternate" | "alternate-reverse" => if r[5].empty() { 5 } else { 0 }
+            "none" | "forwards" | "backwards" | "both" => if r[6].empty() { 6 } else { 0 }
+            "running" | "paused" => if r[7].empty() { 7 } else { 0 }
+            _ => 0
+        }
+        if k == 0 && (!r[0].empty() || !(p.peek().kind is .Word | .Quoted)) { return .None }
+        p.at += 1
+        r[k] = p.since(start)
+    }
+    if any { .Some(r) } else { .None }
+}
+
+priv fn animations(mut p: Parse, mut out: Vec<Piece>) -> Option<()> {
+    p.entries.clear()
+    while true {
+        let r = animation(mut p)?
+        p.entries.push(r)
+        if !p.eat(.Comma) { break }
+    }
+    for k in 0..8 { let r = join_entries(mut p, k, ANIMATION_DEFAULTS[k]); piece(mut out, ANIMATIONS[k], r) }
+    .Some(())
+}

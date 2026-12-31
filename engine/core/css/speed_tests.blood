@@ -1,0 +1,173 @@
+/// Measures how long things take on real pages. Benchmarks can't read files, so these are tests that print:
+///     blood test css -k speed --release --show-output
+/// Budgets: 5 ms for the first style of 2,600 elements, 10 µs for one element after a custom property in its style
+/// attribute changed, and no memory from the heap in a frame in which nothing but time changes.
+namespace css
+
+/// Times of several rounds.
+priv struct Watch { rounds: Vec<u64> = [], began: u64 = 0, allocs: u64 = 0 }
+
+priv fn Watch.begin(mut w: Watch) { w.allocs = std.perf.heap_allocs(); w.began = std.perf.now_ns() }
+
+priv fn Watch.end(mut w: Watch) {
+    w.rounds.push(std.perf.now_ns() - w.began)
+    w.allocs = std.perf.heap_allocs() - w.allocs
+}
+
+/// Prints the median and the shortest round, as microseconds for one of the `each` steps in it, and the number of
+/// allocations in the last round.
+priv fn Watch.tell(mut w: Watch, what: str, each: u64) needs { std.sys.Stdio } {
+    w.rounds.sort_unstable()
+    std.sys.Stdio.eprintln("${what}: ${microseconds(w.rounds[w.rounds.len() / 2], each)} us (at best ${microseconds(w.rounds[0], each)}), ${w.allocs} allocations in ${each}")
+}
+
+priv fn microseconds(ns: u64, steps: u64) -> f64 { (ns.to_f64() / steps.to_f64() / 10.0).round() / 100.0 }
+
+/// A page of a fixture with its first style. It's filled up with copies of its elements until there are so many.
+priv struct Bench { d: dom.Doc, e: Engine, css: str, nodes: Vec<u32> }
+
+priv fn bench_page(text: str, elements: u64) -> Bench needs { dom.Text } fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    let css = c.field("css")?.as_str()?
+    let r = Replay { d: dom.Doc.new(1200.0, 800.0, 1.0), e: Engine.new(Sheet.parse(css), Media { hover: true }) }
+    let nodes = c.field("nodes")?
+    while nodes.next_elem()? is .Some(x) { r.make(x.index(0)?.as_u64()?, x.index(1)?.as_u64()?, 0, x.index(2)?.as_str()?, if x.index(2)?.as_str()? == "#" { .None } else { .Some(x.index(3)?) })? }
+    let Replay { d, e, nodes: ids, .. } = move r
+    let count: u64 = 0
+    for n in d.nodes { if n.kind is .Element { count += 1 } }
+    let k: u64 = 3
+    while count < elements && k < ids.len() {
+        let n = ids[k].to_u64()
+        k += 1
+        if !(d.nodes[n].kind is .Element) { continue }
+        let copy = d.add(dom.Node { kind: .Element, tag: d.nodes[n].tag.clone(), role: d.nodes[n].role, classes: d.nodes[n].classes.clone(), inline: d.nodes[n].inline.clone(), attrs: d.nodes[n].attrs.clone() })
+        d.insert(d.nodes[n].parent, copy, dom.NONE)
+        count += 1
+    }
+    let b = Bench { d: move d, e: move e, css, nodes: move ids }
+    let _ = b.e.update(mut b.d, 0.0)
+    for x in mut b.d.nodes { x.dirty = 0 }
+    b
+}
+
+priv fn Bench.set_inline(mut b: Bench, id: u64, text: str) {
+    let n = b.nodes[id]
+    b.d.nodes[n.to_u64()].inline.clear()
+    b.d.nodes[n.to_u64()].inline.push(text)
+    b.d.mark(n, dom.DIRTY_STYLE)
+}
+
+priv fn time_first_style(name: str, elements: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let text = load(name)?
+    let facts = read_fonts(text)?
+    provide { FixtureFonts(facts) } {
+        let b = bench_page(text, elements)?
+        let (w, sheets) = (Watch {}, Watch {})
+        for _ in 0..25 {
+            sheets.begin()
+            b.e = Engine.new(Sheet.parse(b.css), Media { hover: true })
+            sheets.end()
+            for i in 1..b.d.styles.len() { b.d.styles[i] = dom.Style {} }
+            b.d.nodes[dom.ROOT.to_u64()].dirty = dom.DIRTY_STYLE | dom.DIRTY_TREE
+            w.begin()
+            let _ = b.e.update(mut b.d, 0.0)
+            w.end()
+        }
+        sheets.tell("${name}, its stylesheet", 1)
+        let count: u64 = 0
+        for n in b.d.nodes { if n.kind is .Element | .Pseudo { count += 1 } }
+        w.tell("${name}, first style of ${count} elements with ${b.e.sets.len()} rule sets", 1)
+    }
+}
+
+test "speed: first style" {
+    provide { std.sys.Host } {
+        time_first_style("settings", 2600)?
+        time_first_style("player", 0)?
+        time_first_style("stress", 0)?
+    }
+}
+
+/// Goes back and forth between two values of a style attribute.
+priv fn time_inline(what: str, name: str, id: u64, texts: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let text = load(name)?
+    let facts = read_fonts(text)?
+    provide { FixtureFonts(facts) } {
+        let b = bench_page(text, 0)?
+        let w = Watch {}
+        for _ in 0..50 {
+            w.begin()
+            for i in 0..100u64 {
+                b.set_inline(id, texts[i % 2])
+                let _ = b.e.update(mut b.d, 0.0)
+            }
+            w.end()
+        }
+        w.tell(what, 100)
+    }
+}
+
+test "speed: one element" {
+    provide { std.sys.Host } {
+        time_inline("a variable in the player", "player", 454, ["--p: 0.29569767441860456; --x: 0px; --bar: 0.09966777408637874;", "--p: 0.29613953488372; --x: 0px; --bar: 0.10033222591362126;"])?
+        time_inline("a transform in the player", "player", 454, ["transform: translateX(12.5px)", "transform: translateX(13.5px)"])?
+        let text = load("player")?
+        let facts = read_fonts(text)?
+        provide { FixtureFonts(facts) } {
+            let b = bench_page(text, 0)?
+            let n = b.nodes[181]
+            let w = Watch {}
+            for _ in 0..50 {
+                w.begin()
+                for _ in 0..100 {
+                    b.d.nodes[n.to_u64()].state ^= dom.HOVER
+                    b.d.mark(n, dom.DIRTY_STYLE)
+                    let _ = b.e.update(mut b.d, 0.0)
+                }
+                w.end()
+            }
+            w.tell("the mouse over a cover in the player", 100)
+        }
+    }
+}
+
+test "speed: frames in which nothing but time changes" {
+    provide { std.sys.Host } {
+        for name in ["stress", "stress_expert", "player_moving", "monitor_moving", "chat_moving"] {
+            let text = load(name)?
+            let facts = read_fonts(text)?
+            provide { FixtureFonts(facts) } {
+                let b = bench_page(text, 0)?
+                // Whatever has an end is over after a while.
+                let now: f64 = 10.0
+                for _ in 0..200 { now += 1.0 / 60.0; let _ = b.e.update(mut b.d, now) }
+                let w = Watch {}
+                for _ in 0..30 {
+                    w.begin()
+                    for _ in 0..10 { now += 1.0 / 60.0; let _ = b.e.update(mut b.d, now) }
+                    w.end()
+                }
+                w.tell("${name}, ${b.e.active.len()} elements in motion", 10)
+            }
+        }
+    }
+}
+
+test "speed: another theme" {
+    provide { std.sys.Host } {
+        let text = load("chat")?
+        let facts = read_fonts(text)?
+        provide { FixtureFonts(facts) } {
+            let b = bench_page(text, 0)?
+            let w = Watch {}
+            for i in 0..30u64 {
+                b.d.nodes[dom.ROOT.to_u64()].attrs = [dom.Attr { name: "data-theme", value: if i % 2 == 0 { "day" } else { "night" } }]
+                b.d.mark(dom.ROOT, dom.DIRTY_STYLE)
+                w.begin()
+                let _ = b.e.update(mut b.d, 0.0)
+                w.end()
+            }
+            w.tell("chat with another theme", 1)
+        }
+    }
+}

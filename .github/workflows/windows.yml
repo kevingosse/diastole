@@ -1,0 +1,45 @@
+# Builds Diastole on Windows and tests what works without a large screen and a real graphics card. The tests of the whole app
+# have to run on a PC, or in its Windows Sandbox: node tests/runtime/run.mjs
+name: Windows
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - name: Get the sources  # by hand, because the repository uses SHA-256
+        shell: bash
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 25
+      - name: Build
+        shell: cmd
+        run: call build.cmd
+      - name: Test the runtime's core
+        run: build\bin\dia-core-tests.exe
+      - name: Test the kit
+        if: always()
+        working-directory: kit
+        run: npm test
+      - name: Test the engine's core
+        if: always()
+        shell: bash
+        env:
+          BLOOD_TEST_TIMEOUT_MS: 500000  # this machine is slow
+        run: |
+          . toolchain/env.sh
+          cd engine/core
+          for part in dom css layout vector paint engine; do blood test $part; done

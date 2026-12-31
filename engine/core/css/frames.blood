@@ -1,0 +1,282 @@
+/// Keyframes of animations and of `animate` calls, and the values between them.
+///
+/// A keyframe is computed like the style of an element that nothing but this keyframe matches.
+namespace css
+
+@derive(Copy) struct Frame {
+    /// Where it is, from 0 to 1.
+    at: f64 = 0.0
+    /// Its declarations in the sheet, or for a call its number in `Sources.owns`.
+    block: Span = Span {}, own: u32 = 0
+    /// Its rule set, or 0 as long as nobody needed it.
+    set: u32 = 0
+    props: Set = Set {}
+    /// How it goes on to the next one, and how it adds up with what's below, if it says so itself.
+    ease: Option<u32> = .None, composite: Option<Composite> = .None
+}
+
+struct Frames {
+    /// In the order of `Frame.at`.
+    list: Vec<Frame> = []
+    /// What they set: properties, and the names of custom ones.
+    props: Set = Set {}, names: Vec<u32> = []
+    /// What their values depend on: `USED_*` bits, and custom properties as `name % 256`.
+    used: u32 = 0, uses: Set = Set {}
+}
+
+/// Properties of `dom.Style` that keyframes can't change.
+const UNMOVED: Set = set_of([Prop.ColorScheme, .WillChange, .ContainerType, .AppRegion, .SelectedBackground, .SelectedColor])
+
+/// Notes what one declaration of a keyframe is about.
+priv fn Frames.enter(mut f: Frames, d: Decl, mut x: Frame) {
+    if d.important { return }
+    f.used |= d.used
+    f.uses = f.uses.or(d.uses)
+    if d.custom != 0 { if !f.names.contains(d.custom) { f.names.push(d.custom) } }
+    else if STYLED.minus(UNMOVED).holds(d.prop) { x.props.add(d.prop); f.props.add(d.prop) }
+}
+
+/// Prepares the @keyframes of the sheet. Those of rule i become number i + 1.
+fn Engine.load_frames(mut e: Engine) {
+    for i in 0..e.sheet.keyframes.len() {
+        let f = Frames {}
+        for m in e.sheet.keyframes[i].moments {
+            let x = Frame { at: m.at, block: m.block }
+            for k in m.block.from..m.block.to {
+                let d = e.sheet.decls[k.to_u64()]
+                f.enter(d, mut x)
+                if d.custom != 0 || d.varies || !(d.kind is .Value) || !(d.prop is .AnimationTimingFunction | .AnimationComposition) { continue }
+                std.mem.swap(mut e.work.p.tokens, mut e.sheet.tokens)
+                e.work.p.over(d.from.to_u64(), d.to.to_u64())
+                if d.prop is .AnimationComposition { x.composite = composite_of(e.work.p.word()) }
+                else if e.work.p.ease() is .Some(ease) { x.ease = .Some(ease_id(mut e.eases, ease)) }
+                std.mem.swap(mut e.work.p.tokens, mut e.sheet.tokens)
+            }
+            f.list.push(x)
+        }
+        e.frames.push(move f)
+    }
+}
+
+/// Reads the keyframes of a call. Returns their number.
+fn Engine.read_frames(mut e: Engine, texts: Vec<str>) -> u32 {
+    let i = e.free_frames.try_pop() ?? 0
+    if i == 0 {
+        e.frames.push(Frames {})
+        i = e.frames.len().to_u32() - 1
+    }
+    let at = i.to_u64()
+    let n = texts.len()
+    for k in 0..n {
+        let own = e.take_own()
+        let x = Frame { at: if n == 1 { 1.0 } else { k.to_f64() / (n - 1).to_f64() }, own }
+        e.sources.owns[own.to_u64()].unitless = false
+        e.sources.owns[own.to_u64()].read(texts[k], mut e.work.p, mut e.sheet.names, mut e.work.trial)
+        for d in e.sources.owns[own.to_u64()].decls { e.frames[at].enter(d, mut x) }
+        e.frames[at].list.push(x)
+    }
+    i
+}
+
+/// Gives back the keyframes of a call.
+fn Engine.drop_frames(mut e: Engine, i: u32) {
+    let at = i.to_u64()
+    for x in e.frames[at].list { e.free_owns.push(x.own) }
+    e.frames[at].list.clear()
+    e.frames[at].names.clear()
+    e.frames[at].props = Set {}
+    e.frames[at].used = 0
+    e.frames[at].uses = Set {}
+    e.free_frames.push(i)
+}
+
+fn Engine.take_own(mut e: Engine) -> u32 {
+    if e.free_owns.try_pop() is .Some(i) { return i }
+    e.sources.owns.push(Own {})
+    e.sources.owns.len().to_u32() - 1
+}
+
+/// The number of an easing function in `Engine.eases`.
+fn ease_id(mut list: Vec<Ease>, ease: Ease) -> u32 {
+    for i in 0..list.len() { if list[i] == ease { return i.to_u32() } }
+    list.push(ease.clone())
+    list.len().to_u32() - 1
+}
+
+/// No keyframe.
+const NOWHERE: u64 = 0xffff_ffff
+
+/// The two keyframes around `x`, out of those that `has` picks. Among several at the same place the last one counts.
+priv fn around(list: Vec<Frame>, x: f64, has: (Frame) -> bool) -> (u64, u64) {
+    let (a, b) = (NOWHERE, NOWHERE)
+    for i in 0..list.len() {
+        if !has(list[i]) { continue }
+        if list[i].at <= x && list[i].at < 1.0 { a = i }
+        else if b == NOWHERE || list[i].at == list[b].at { b = i }
+        else { break }
+    }
+    (a, b)
+}
+
+/// How far it is from keyframe `a` to `b`, after easing.
+priv fn Engine.part_between(e: Engine, q: Play, a: u64, b: u64, x: f64) -> f64 {
+    let list = e.frames[q.frames.to_u64()].list
+    let from = if a == NOWHERE { 0.0 } else { list[a].at }
+    let to = if b == NOWHERE { 1.0 } else { list[b].at }
+    let ease = if a == NOWHERE { q.ease } else { list[a].ease ?? q.ease }
+    if to > from { e.eases[ease.to_u64()].at((x - from) / (to - from), false) } else { 1.0 }
+}
+
+/// Puts what `q` makes of a property into `e.mixed`, which holds what it is without `q`.
+fn Engine.play_prop(mut e: Engine, d: dom.Doc, n: u32, q: Play, prop: Prop, x: f64, size: (f32, f32)) needs { dom.Text } {
+    let (a, b) = around(e.frames[q.frames.to_u64()].list, x) { f => f.props.holds(prop) }
+    let w = Way { t: e.part_between(q, a, b, x).to_f32() }
+    // The colour of a raised or sunken border is shaded everywhere, so in keyframes as well.
+    let side = prop.index().wrapping_sub(Prop.BorderTopColor.index())
+    let relief: Relief = if side < 4 { e.sets[e.entries[n.to_u64()].set.to_u64()].extra.relief[side] } else { .Flat }
+    let low = e.frame_value(d, n, q, a, prop, relief, false)
+    let high = e.frame_value(d, n, q, b, prop, relief, true)
+    e.mixed.exprs.clear()
+    let _ = if low != 0 && high != 0 { blend(prop, e.sets[low].style, e.sets[high].style, w, size, mut e.mixed) }
+        else if low != 0 { blend(prop, e.sets[low].style, e.high, w, size, mut e.mixed) }
+        else if high != 0 { blend(prop, e.low, e.sets[high].style, w, size, mut e.mixed) }
+        else { blend(prop, e.low, e.high, w, size, mut e.mixed) }
+}
+
+/// Finds the value of a property at a keyframe. It's in the rule set returned, or for 0 in `e.low` or `e.high`.
+/// Where there is no keyframe it's what's in `e.mixed`.
+priv fn Engine.frame_value(mut e: Engine, d: dom.Doc, n: u32, q: Play, i: u64, prop: Prop, relief: Relief, high: bool) -> u64 needs { dom.Text } {
+    let s = if i == NOWHERE { 0 } else { e.compute_frame(d, n, q.frames.to_u64(), i) }
+    let how: Composite = if i == NOWHERE { .Replace } else { e.frames[q.frames.to_u64()].list[i].composite ?? q.composite }
+    // The neighbour of a call's keyframe can have the same rule set.
+    if s != 0 && how is .Replace && q.call == 0 && relief is .Flat { return s }
+    if high { put_end(prop, e.mixed, e.sets[s].style, s == 0, how, mut e.high) } else { put_end(prop, e.mixed, e.sets[s].style, s == 0, how, mut e.low) }
+    if s != 0 && !(relief is .Flat) {
+        let side = prop.index() - Prop.BorderTopColor.index()
+        if high { shade_side(mut e.high, side, relief) } else { shade_side(mut e.low, side, relief) }
+    }
+    0
+}
+
+priv fn put_end(prop: Prop, under: dom.Style, over: dom.Style, bare: bool, how: Composite, mut out: dom.Style) {
+    out.exprs.clear()
+    if bare { put(prop, under, mut out) } else if how is .Replace { put(prop, over, mut out) } else {
+        room(prop, under, mut out)
+        pile(prop, under, over, how is .Accumulate, mut out)
+    }
+}
+
+/// Computes a keyframe for an element, and returns its rule set.
+priv fn Engine.compute_frame(mut e: Engine, d: dom.Doc, n: u32, f: u64, i: u64) -> u64 needs { dom.Text } {
+    let x = e.frames[f].list[i]
+    let s = x.set.to_u64()
+    if s == 0 {
+        // Neighbours get different sets, so that both can stay computed.
+        let parity = (i % 2).to_u32()
+        s = e.set_for([], x.own, 0, .Some(if x.own == 0 { x.block } else { Span { from: parity, to: parity } })).to_u64()
+        e.frames[f].list[i].set = s.to_u32()
+    }
+    // The same for every element.
+    if e.sets[s].dynamic.len() == 0 { return s }
+    if !e.facing {
+        e.facing = true
+        e.face = e.context(d, n)
+        e.face.hints = 0
+    }
+    let c = e.face
+    c.inline = x.own
+    c.own_text = e.sources.owns[x.own.to_u64()].text
+    c.color = .Some(d.styles[n.to_u64()].text.color)
+    c.size = .Some(d.styles[n.to_u64()].text.size)
+    c.font = d.styles[n.to_u64()].text.font
+    e.compute_set(d, s, d.nodes[n.to_u64()].parent, c)
+    s
+}
+
+// Custom properties
+
+/// The value of a custom property in motion: one with a type, or a declaration of the sheet.
+@derive(Copy, Eq) struct Named { name: u32, value: Option<Typed> = .None, decl: u32 = 0 }
+
+/// What plays make of a custom property. `base` is its value without them. .None when it stays as it is.
+fn Engine.play_name(mut e: Engine, d: dom.Doc, n: u32, q: Play, name: u32, x: f64, base: Option<Typed>) -> Option<Named> {
+    let f = q.frames.to_u64()
+    let known = registration(e.sheet.registered, name)
+    let syntax: Syntax = if known is .Some(r) { if r.list { .Any } else { r.syntax } } else { .Any }
+    let (a, b): (Option<u32>, Option<u32>) = (.None, .None)
+    let (i, j) = around(e.frames[f].list, x) { k => e.frame_decl(k, name).is_some() }
+    if i != NOWHERE { a = e.frame_decl(e.frames[f].list[i], name) }
+    if j != NOWHERE { b = e.frame_decl(e.frames[f].list[j], name) }
+    let t = e.part_between(q, i, j, x)
+    if !(syntax is .Any) {
+        let from = if a is .Some(k) { e.read_decl(d, n, e.frames[f].list[i].own, k, syntax) } else { base }
+        let to = if b is .Some(k) { e.read_decl(d, n, e.frames[f].list[j].own, k, syntax) } else { base }
+        let (.Some(u), .Some(v)) = (from, to) else { return .None }
+        return .Some(Named { name, value: .Some(blend_typed(u, v, Way { t: t.to_f32() }, syntax) ?? if t < 0.5 { u } else { v }) })
+    }
+    // Without a type it flips in the middle. Calls only set those with one.
+    let decl = if t < 0.5 { a } else { b }
+    let .Some(k) = decl else { return .None }
+    let own = if t < 0.5 { e.frames[f].list[i].own } else { e.frames[f].list[j].own }
+    if own != 0 { return .None }
+    .Some(Named { name, decl: k })
+}
+
+/// The index of the declaration a keyframe has for a custom property.
+priv fn Engine.frame_decl(e: Engine, x: Frame, name: u32) -> Option<u32> {
+    let found: Option<u32> = .None
+    if x.own == 0 { for k in x.block.from..x.block.to { if e.sheet.decls[k.to_u64()].custom == name && !e.sheet.decls[k.to_u64()].important { found = .Some(k) } } }
+    else { let list = e.sources.owns[x.own.to_u64()].decls; for k in 0..list.len() { if list[k].custom == name { found = .Some(k.to_u32()) } } }
+    found
+}
+
+/// Reads the declaration of a custom property in a keyframe as a value with a type.
+priv fn Engine.read_decl(mut e: Engine, d: dom.Doc, n: u32, own: u32, k: u32, syntax: Syntax) -> Option<Typed> {
+    let at = n.to_u64()
+    let decl = if own == 0 { e.sheet.decls[k.to_u64()] } else { e.sources.owns[own.to_u64()].decls[k.to_u64()] }
+    if !(decl.kind is .Value) { return .None }
+    let (vars, mine) = (e.entries[at].vars, e.owns_vars(n))
+    let start = e.work.p.tokens.list.len()
+    let ok = if own == 0 { substitute(mut e.work.p.tokens, e.sheet.tokens, decl.from.to_u64(), decl.to.to_u64(), e.sources.vars, e.sheet, vars, mine, 0) }
+        else { substitute(mut e.work.p.tokens, e.sources.owns[own.to_u64()].tokens, decl.from.to_u64(), decl.to.to_u64(), e.sources.vars, e.sheet, vars, mine, 0) }
+    if !ok { return .None }
+    e.work.p.env.em = d.styles[at].text.size.to_f64()
+    e.work.p.env.color = d.styles[at].text.color
+    let (index, count) = e.siblings_of(d, n)
+    e.work.p.env.index = index.to_f64()
+    e.work.p.env.count = count.to_f64()
+    e.work.p.over(start, e.work.p.tokens.list.len())
+    e.work.p.exprs.clear()
+    let v = e.work.p.typed(syntax)
+    if e.work.p.done() { v } else { .None }
+}
+
+/// Whether the set of custom properties of an element is its own, and not that of an ancestor.
+fn Engine.owns_vars(e: Engine, n: u32) -> bool { let v = e.entries[n.to_u64()].vars; v != 0 && e.sources.vars[v.to_u64()].owner == n }
+
+/// The value a registered custom property has on an element.
+fn Engine.typed_value(mut e: Engine, n: u32, r: Registered) -> Option<Typed> {
+    let v = look_up(e.sources.vars, e.sheet.registered, r.name, e.entries[n.to_u64()].vars, e.owns_vars(n))?
+    if v.set == 0 { std.mem.swap(mut e.work.p.tokens, mut e.sheet.tokens) } else { std.mem.swap(mut e.work.p.tokens, mut e.sources.vars[v.set.to_u64()].tokens) }
+    e.work.p.over(v.from.to_u64(), v.to.to_u64())
+    e.work.p.exprs.clear()
+    let x = e.work.p.typed(r.syntax)
+    let ok = e.work.p.done()
+    if v.set == 0 { std.mem.swap(mut e.work.p.tokens, mut e.sheet.tokens) } else { std.mem.swap(mut e.work.p.tokens, mut e.sources.vars[v.set.to_u64()].tokens) }
+    if ok { x } else { .None }
+}
+
+priv fn mix_numbers(x: f64, y: f64, w: Way) -> f64 { if w.sum { x + y } else { x + (y - x) * w.t.to_f64() } }
+
+/// Between two values with the same type. .None when they are of different kinds.
+fn blend_typed(a: Typed, b: Typed, w: Way, syntax: Syntax) -> Option<Typed> {
+    match (a, b) {
+        (.Number(x), .Number(y)) => .Some(.Number(if syntax is .Integer { std.f64.floor(mix_numbers(x, y, w) + 0.5) } else { mix_numbers(x, y, w) }))
+        (.Percent(x), .Percent(y)) => .Some(.Percent(mix_numbers(x, y, w)))
+        (.Angle(x), .Angle(y)) => .Some(.Angle(mix_numbers(x, y, w)))
+        (.Time(x), .Time(y)) => .Some(.Time(mix_numbers(x, y, w)))
+        (.Color(x), .Color(y)) => .Some(.Color(blend_colors(x, y, w)))
+        (.Length(x), .Length(y)) => if x.expr != 0 || y.expr != 0 { .None } else { .Some(.Length(dom.Len { px: between(x.px, y.px, w), pct: between(x.pct, y.pct, w) })) }
+        _ => .None
+    }
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "engine", src: ".", caps: [], test_caps: [.Fs, .Stdio]
+    deps: [Dep { name: "dom" }, Dep { name: "css" }, Dep { name: "layout" }, Dep { name: "vector" }, Dep { name: "paint" }]
+    ffi: Ffi { symbols: ["@indirect", "dia_engine_*"] }
+}

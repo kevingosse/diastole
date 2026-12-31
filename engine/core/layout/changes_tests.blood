@@ -1,0 +1,241 @@
+namespace layout
+
+// After any change to a document, a layout that remembers the previous one must give exactly what a new one gives.
+
+/// The document as it is now, without anything a layout has written.
+fn untouched(d: dom.Doc) -> dom.Doc {
+    let out = d.clone()
+    for i in 0..out.nodes.len() {
+        out.nodes[i].dirty = 0
+        out.boxes[i] = dom.Box {}
+        out.lines[i] = dom.Lines {}
+    }
+    out
+}
+
+/// The nodes below `top`, itself included.
+fn tree_of(d: dom.Doc, top: u32) -> Vec<u32> {
+    let out: Vec<u32> = [top]
+    let at: u64 = 0
+    while at < out.len() {
+        let c = d.nodes[out[at].to_u64()].first
+        while c != dom.NONE { out.push(c); c = d.nodes[c.to_u64()].next }
+        at += 1
+    }
+    out
+}
+
+/// Describes where two layouts of the same document differ, "" when they don't.
+fn difference(ours: dom.Doc, fresh: dom.Doc) -> str {
+    let out = ""
+    for n in tree_of(ours, dom.ROOT) {
+        let i = n.to_u64()
+        if ours.boxes[i] != fresh.boxes[i] { out.push("box of ${i}: "); compare("${ours.boxes[i]}", "${fresh.boxes[i]}", mut out) }
+        if ours.lines[i] == fresh.lines[i] { continue }
+        out.push("lines of ${i}: \"${ours.lines[i].text}\" in ${ours.lines[i].pieces.len()} pieces instead of \"${fresh.lines[i].text}\" in ${fresh.lines[i].pieces.len()}\n")
+        for k in 0..std.num.min(ours.lines[i].pieces.len(), fresh.lines[i].pieces.len()) {
+            if ours.lines[i].pieces[k] != fresh.lines[i].pieces[k] { out.push("  piece ${k}: "); compare("${ours.lines[i].pieces[k]}", "${fresh.lines[i].pieces[k]}", mut out) }
+        }
+    }
+    out
+}
+
+/// Writes down the fields in which two printed structs differ.
+fn compare(ours: str, fresh: str, mut out: str) {
+    out.push(unusual(ours, fresh))
+    out.push(" instead of ")
+    out.push(unusual(fresh, ours))
+    out.push("\n")
+}
+
+/// Splits `text`, the fields of a printed struct, at the commas between them.
+fn fields_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let from: u64 = 0
+    for k in 0..text.len() {
+        let c = std.text.byte(text, k)
+        if c == 123 || c == 91 || c == 40 { depth += 1; if depth == 1 && c == 123 { from = k + 1 } }
+        if (c == 44 || c == 125) && depth == 1 { out.push(std.text.trim(text[from..k]).clone()); from = k + 1 }
+        if c == 125 || c == 93 || c == 41 { depth -= 1 }
+    }
+    out
+}
+
+/// What a style says that isn't an initial value.
+fn unusual(text: str, usual: str) -> str {
+    let out = ""
+    let a = fields_of(text)
+    let b = fields_of(usual)
+    for k in 0..std.num.min(a.len(), b.len()) {
+        if a[k] == b[k] { continue }
+        if out != "" { out.push("; ") }
+        out.push(if std.text.contains(a[k], "Inherited") { unusual(a[k], b[k]) } else { a[k].clone() })
+    }
+    out
+}
+
+/// The tree with its styles, to look at when something goes wrong.
+fn describe(d: dom.Doc, n: u32, depth: u64, mut out: str) {
+    let node = d.nodes[n.to_u64()]
+    for _ in 0..depth { out.push("  ") }
+    out.push("${n} ")
+    if node.kind is .Text { out.push("\"${node.text}\"\n"); return }
+    let s = unusual("${d.styles[n.to_u64()]}", "${dom.Style {}}")
+    out.push("${node.tag} ${s}\n")
+    let c = node.first
+    while c != dom.NONE { describe(d, c, depth + 1, mut out); c = d.nodes[c.to_u64()].next }
+}
+
+fn choose(mut r: std.rand.Rng, from: Vec<u32>) -> u32 { if from.len() == 0 { dom.NONE } else { from[r.below(from.len())] } }
+
+/// Changes something the way the script or `css` would. Returns what it did, for a report.
+fn change_something(mut r: std.rand.Rng, mut d: dom.Doc, styles: Vec<dom.Style>) -> str {
+    let elements: Vec<u32> = []
+    let texts: Vec<u32> = []
+    let nodes = tree_of(d, dom.ROOT)
+    for n in nodes {
+        if n == dom.ROOT { continue }
+        if d.nodes[n.to_u64()].kind is .Text { texts.push(n) } else { elements.push(n) }
+    }
+    let n = choose(mut r, elements)
+    let i = n.to_u64()
+    match r.below(17) {
+        0 | 1 | 2 => {
+            let t = choose(mut r, texts)
+            if t == dom.NONE { return "" }
+            let text = ["", "a", "bc def", "0:01", "x y z x y z", " ", "abcdefghijkl"][r.below(7)]
+            if d.nodes[t.to_u64()].text == text { return "" }
+            d.nodes[t.to_u64()].text = text.clone()
+            d.mark(t, dom.DIRTY_LAYOUT)
+            return "text of ${t} is \"${text}\""
+        }
+        3 => {
+            if n == dom.NONE { return "" }
+            // Out of the tree, for good.
+            d.detach(n)
+            d.drop_tree(n)
+            return "removed ${n}"
+        }
+        4 => {
+            if n == dom.NONE { return "" }
+            // Somewhere else, but not into itself.
+            let inside = tree_of(d, n)
+            let to = nodes[r.below(nodes.len())]
+            if inside.contains(to) || d.nodes[to.to_u64()].kind is .Text { return "" }
+            let before = if r.below(2) == 0 { dom.NONE } else { d.nodes[to.to_u64()].first }
+            if before == n { return "" }
+            d.insert(to, n, before)
+            return "moved ${n} into ${to} in front of ${before}"
+        }
+        5 => {
+            let to = nodes[r.below(nodes.len())]
+            if d.nodes[to.to_u64()].kind is .Text { return "" }
+            let is_text = r.below(2) == 0
+            let id = d.add(if is_text { dom.Node { kind: .Text, text: "new text" } } else { dom.Node { kind: .Element, tag: "div" } })
+            if !is_text { d.styles[id.to_u64()] = styles[r.below(styles.len())].clone() }
+            d.insert(to, id, if r.below(2) == 0 { dom.NONE } else { d.nodes[to.to_u64()].first })
+            return "added ${id} to ${to}"
+        }
+        6 => {
+            d.width = [200.0f32, 333.0, 800.0][r.below(3)]
+            d.mark(dom.ROOT, dom.DIRTY_LAYOUT)
+            return "window is ${d.width} wide"
+        }
+        7 | 8 => {
+            if n == dom.NONE { return "" }
+            d.styles[i] = styles[r.below(styles.len())].clone()
+            d.mark(n, dom.DIRTY_LAYOUT)
+            return "another style for ${n}"
+        }
+        9 | 10 | 11 => {
+            if n == dom.NONE { return "" }
+            let w = dom.Size.Fixed(dom.Len { px: r.below(120).to_f32() })
+            if r.below(2) == 0 { d.styles[i].width = w } else { d.styles[i].height = w }
+            d.mark(n, dom.DIRTY_LAYOUT)
+            return "another width or height for ${n}"
+        }
+        12 => {
+            if n == dom.NONE { return "" }
+            d.styles[i].display = [dom.Display.None, .Block, .Inline, .Flex, .InlineBlock, .Contents, .Grid][r.below(7)]
+            d.mark(n, dom.DIRTY_LAYOUT)
+            return "display of ${n} is ${d.styles[i].display}"
+        }
+        13 => {
+            if n == dom.NONE { return "" }
+            d.styles[i].position = [dom.Position.Static, .Relative, .Absolute, .Fixed][r.below(4)]
+            d.mark(n, dom.DIRTY_LAYOUT)
+            return "position of ${n} is ${d.styles[i].position}"
+        }
+        15 => {
+            if n == dom.NONE { return "" }
+            d.styles[i].scrollbar_w = [0.0f32, 6.0, 10.0, 15.0][r.below(4)]
+            d.styles[i].scrollbar_h = [0.0f32, 6.0, 10.0, 15.0][r.below(4)]
+            d.mark(n, dom.DIRTY_LAYOUT)
+            return "scrollbars of ${n} are ${d.styles[i].scrollbar_w} and ${d.styles[i].scrollbar_h} thick"
+        }
+        14 => {
+            if n == dom.NONE { return "" }
+            d.styles[i].left = .Fixed(dom.Len { px: r.below(50).to_f32() })
+            d.styles[i].padding_top = dom.Len { px: r.below(20).to_f32() }
+            d.mark(n, dom.DIRTY_LAYOUT)
+            return "another place for ${n}"
+        }
+        _ => {
+            if n == dom.NONE { return "" }
+            d.styles[i].text.size = [10.0f32, 16.0, 20.0][r.below(3)]
+            d.mark(n, dom.DIRTY_LAYOUT)
+            return "another font size for ${n}"
+        }
+    }
+}
+
+/// Makes `steps` changes to a document that was laid out already. Returns the first thing that goes wrong, "" if nothing does.
+fn try_changes(mut r: std.rand.Rng, mut d: dom.Doc, mut l: Layout, styles: Vec<dom.Style>, steps: u64) -> str needs { dom.Text } {
+    let done = ""
+    for _ in 0..steps {
+        for _ in 0..1 + r.below(3) { done.push("  "); done.push(change_something(mut r, mut d, styles)); done.push("\n") }
+        for i in 0..d.nodes.len() { d.nodes[i].dirty &= ~dom.DIRTY_PAINT }
+        let before = d.boxes.clone()
+        let lines_before = d.lines.clone()
+        l.run(mut d)
+        let fresh = untouched(d)
+        let other = Layout.new()
+        other.run(mut fresh)
+        let wrong = difference(d, fresh)
+        for n in tree_of(d, dom.ROOT) {
+            let i = n.to_u64()
+            if wrong != "" { break }
+            if d.nodes[i].dirty & dom.DIRTY_LAYOUT != 0 { wrong = "${i} is still marked" }
+            if d.nodes[i].dirty & dom.DIRTY_PAINT == 0 && (i >= before.len() || before[i] != d.boxes[i] || lines_before[i] != d.lines[i]) && d.boxes[i].shown { wrong = "${i} changed, but isn't marked for painting" }
+        }
+        if wrong != "" {
+            let tree = ""
+            describe(d, dom.ROOT, 1, mut tree)
+            return "${wrong} after\n${done}${tree}"
+        }
+    }
+    ""
+}
+
+/// CASE: only cases with that in their names. STEPS: changes per case.
+test "changes give the same as a new layout" (seed: u64) {
+    provide { std.sys.Host, dom.Text.Ahem } {
+        let only = std.sys.Env.var_non_empty("CASE") ?? ""
+        let file = std.sys.Env.var_non_empty("FIXTURE") ?? "layout/fixtures/cases.json"
+        let cases = read_fixture(file)?
+        let styles: Vec<dom.Style> = []
+        for c in cases { for i in 2..c.doc.nodes.len() { if c.doc.nodes[i].kind is .Element && i % 3 == 0 { styles.push(c.doc.styles[i].clone()) } } }
+        let failed: u64 = 0
+        for k in 0..cases.len() {
+            if only != "" && cases[k].name != only { continue }
+            let r = std.rand.seeded(seed * 100000 + k)
+            let l = Layout.new()
+            l.run(mut cases[k].doc)
+            let wrong = try_changes(mut r, mut cases[k].doc, mut l, styles, 5)
+            if wrong != "" { failed += 1; if failed <= 5 { std.sys.Stdio.eprintln("${cases[k].name}: ${wrong}") } }
+        }
+        std.sys.Stdio.eprintln("${failed} of ${cases.len()} cases go wrong")
+        assert failed == 0
+    }
+}

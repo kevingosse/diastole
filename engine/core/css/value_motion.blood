@@ -1,0 +1,313 @@
+/// Values of transition-*, animation-*, content and counters.
+namespace css
+
+pub const EASE: Ease = .Cubic(0.25, 0.1, 0.25, 1.0)
+
+/// An easing function, by keyword or as cubic-bezier(), steps() or linear().
+pub fn Parse.ease(mut p: Parse) -> Option<Ease> {
+    let word: Option<Ease> = match p.word() {
+        "ease" => .Some(EASE), "linear" => .Some(.Linear), "ease-in" => .Some(.Cubic(0.42, 0.0, 1.0, 1.0)), "ease-out" => .Some(.Cubic(0.0, 0.0, 0.58, 1.0))
+        "ease-in-out" => .Some(.Cubic(0.42, 0.0, 0.58, 1.0)), "step-start" => .Some(.Steps(1, .JumpStart)), "step-end" => .Some(.Steps(1, .JumpEnd)), _ => .None
+    }
+    if word.is_some() {
+        p.at += 1
+        return word
+    }
+    let name = p.function().to_owned()
+    if !(name is "cubic-bezier" | "steps" | "linear") { return .None }
+    p.at += 1
+    let e: Ease = match name {
+        "cubic-bezier" => {
+            let v = [0.0f64; 4]
+            for i in 0..4 {
+                if i > 0 && !p.eat(.Comma) { return .None }
+                v[i] = p.number(0.0)?
+                if !std.f64.is_finite(v[i]) { return .None }
+            }
+            if v[0] < 0.0 || v[0] > 1.0 || v[2] < 0.0 || v[2] > 1.0 { return .None }
+            .Cubic(v[0], v[1], v[2], v[3])
+        }
+        "steps" => {
+            let n = p.integer()?
+            let edge: StepEdge = .JumpEnd
+            if p.eat(.Comma) {
+                edge = p.take(match p.word() {
+                    "jump-start" | "start" => Option.Some(StepEdge.JumpStart), "jump-end" | "end" => .Some(.JumpEnd), "jump-none" => .Some(.JumpNone), "jump-both" => .Some(.JumpBoth), _ => .None
+                })?
+            }
+            if n < 1 || n < 2 && edge is .JumpNone { return .None }
+            .Steps(n.to_u32(), edge)
+        }
+        _ => .Points(linear_points(mut p)?)
+    }
+    if p.close() { .Some(move e) } else { .None }
+}
+
+/// The points of linear(): `0, 0.3 25% 75%, 1`. Points without a place are spread between their neighbours.
+priv fn linear_points(mut p: Parse) -> Option<Vec<(f64, f64)>> {
+    let places: Vec<Option<f64>> = []
+    let outputs: Vec<f64> = []
+    let written: u64 = 0
+    while true {
+        written += 1
+        let before = p.percent()
+        let y = p.number(0.0)?
+        if !std.f64.is_finite(y) { return .None }
+        let from = if before.is_some() { before } else { p.percent() }
+        let to: Option<f64> = if from.is_some() { p.percent() } else { .None }
+        outputs.push(y)
+        places.push(from)
+        if to.is_some() {
+            outputs.push(y)
+            places.push(to)
+        }
+        if !p.eat(.Comma) { break }
+    }
+    let n = outputs.len()
+    if written < 2 { return .None }
+    if places[0].is_none() { places[0] = .Some(0.0) }
+    if places[n - 1].is_none() { places[n - 1] = .Some(1.0) }
+    let points: Vec<(f64, f64)> = []
+    let largest = places[0] ?? 0.0
+    let i: u64 = 0
+    while i < n {
+        if places[i] is .Some(x) {
+            largest = std.f64.max(largest, x)
+            points.push((largest, outputs[i]))
+            i += 1
+            continue
+        }
+        let next = i
+        while places[next].is_none() { next += 1 }
+        let end = std.f64.max(largest, places[next] ?? 1.0)
+        let steps = (next - i + 1).to_f64()
+        for k in i..next { points.push((largest + (end - largest) * (k - i + 1).to_f64() / steps, outputs[k])) }
+        i = next
+    }
+    .Some(move points)
+}
+
+/// Reads a comma-separated list with `one`, replacing what's in `out`.
+priv fn list_of<T>(mut p: Parse, mut out: Vec<T>, one: (mut Parse) -> Option<T>) -> Option<()> {
+    out.clear()
+    while true {
+        out.push(one(mut p)?)
+        if !p.eat(.Comma) { return .Some(()) }
+    }
+    .None
+}
+
+priv fn target(mut p: Parse) -> Option<Target> {
+    let t = p.peek()
+    if !(t.kind is .Word) { return .None }
+    p.at += 1
+    if t.bits != 0 { return .Some(Target { custom: t.bits.to_u32() }) }
+    let name = p.tokens.word(t)
+    if name == "all" { return .Some(Target { all: true }) }
+    // `none` and properties the engine doesn't know match nothing.
+    let props = longhands(name)
+    if prop_named(name) is .Some(prop) { props.add(prop) }
+    .Some(Target { props })
+}
+
+/// What a comma-separated list of names stands for: hashes, and 0 for `none`.
+priv fn animation_name(mut p: Parse) -> Option<u64> {
+    let t = p.peek()
+    if !(t.kind is .Word | .Quoted) { return .None }
+    p.at += 1
+    if t.kind is .Word && p.tokens.word(t) == "none" { return .Some(0) }
+    .Some(hash(p.tokens.said(t)))
+}
+
+priv fn duration(mut p: Parse) -> Option<f64> {
+    if p.eat_word("auto") { return .Some(0.0) }
+    let x = p.time()?
+    if x < 0.0 { .None } else { .Some(x) }
+}
+
+priv fn delay(mut p: Parse) -> Option<f64> { p.time() }
+
+priv fn count(mut p: Parse) -> Option<f64> { if p.eat_word("infinite") { .Some(std.f64.INFINITY) } else { p.number_from_zero(0.0) } }
+
+priv fn counter_style(mut p: Parse) -> Option<CounterStyle> {
+    let style: CounterStyle = match p.word() {
+        "decimal-leading-zero" => .LeadingZero, "lower-alpha" | "lower-latin" => .LowerAlpha, "upper-alpha" | "upper-latin" => .UpperAlpha
+        "lower-roman" => .LowerRoman, "upper-roman" => .UpperRoman, "none" => .None, _ => .Decimal
+    }
+    if !(p.peek().kind is .Word) { return .None }
+    p.at += 1
+    .Some(style)
+}
+
+/// `content`. The result tells whether there is a box at all.
+priv fn read_content(mut p: Parse, mut out: Vec<Part>) -> Option<bool> {
+    out.clear()
+    if p.word() is "none" | "normal" { p.at += 1; return .Some(false) }
+    while !p.done() {
+        let t = p.peek()
+        match t.kind {
+            .Quoted => { out.push(.Text(p.tokens.said(t).to_owned())); p.at += 1 }
+            // Pictures are left out.
+            .Url => { p.at += 1; p.lost = true }
+            .Word => {
+                match p.word() { "open-quote" => out.push(.Text("“")), "close-quote" => out.push(.Text("”")), "no-open-quote" | "no-close-quote" => {}, _ => return .None }
+                p.at += 1
+            }
+            .Delim => {
+                // What follows the slash is read aloud, not shown.
+                if out.len() == 0 || !p.eat_slash() || p.done() { return .None }
+                while !p.done() { p.at += 1 }
+            }
+            .Function => {
+                let name = p.function().to_owned()
+                p.at += 1
+                let word = p.peek()
+                match name {
+                    "attr" => {
+                        if !(word.kind is .Word) { return .None }
+                        let name = p.tokens.word(word).to_owned()
+                        p.at += 1
+                        // Only strings can be shown.
+                        if !p.eat_word("raw-string") && !p.eat_word("string") && p.function() == "type" {
+                            if !(p.ahead(1).is_delim('<') && p.tokens.word(p.ahead(2)) == "string") { return .None }
+                            p.skip_component()
+                        }
+                        let missing = ""
+                        if p.eat(.Comma) {
+                            if p.peek().kind is .Quoted { missing = p.tokens.said(p.peek()).to_owned(); p.at += 1 }
+                        }
+                        out.push(.Attribute { name, missing })
+                    }
+                    "counter" => {
+                        if !(word.kind is .Word) { return .None }
+                        let id = hash(p.tokens.said(word))
+                        p.at += 1
+                        let style = if p.eat(.Comma) { counter_style(mut p)? } else { CounterStyle.Decimal }
+                        out.push(.Counter { name: id, style })
+                    }
+                    "counters" => {
+                        if !(word.kind is .Word) { return .None }
+                        let id = hash(p.tokens.said(word))
+                        p.at += 1
+                        if !p.eat(.Comma) || !(p.peek().kind is .Quoted) { return .None }
+                        let separator = p.tokens.said(p.peek()).to_owned()
+                        p.at += 1
+                        let style = if p.eat(.Comma) { counter_style(mut p)? } else { CounterStyle.Decimal }
+                        out.push(.Counters { name: id, separator, style })
+                    }
+                    _ => {
+                        if !(name == "url" || name.ends_with("gradient") || name.ends_with("image-set")) { return .None }
+                        p.lost = true
+                        p.at -= 1
+                        if !p.skip_component() { return .None }
+                        continue
+                    }
+                }
+                if !p.close() { return .None }
+            }
+            _ => return .None
+        }
+    }
+    .Some(true)
+}
+
+/// counter-reset, counter-increment and counter-set: names, each with an optional number.
+priv fn counter_steps(mut p: Parse, mut out: Vec<CounterStep>, missing: i32) -> Option<()> {
+    out.clear()
+    if p.eat_word("none") { return .Some(()) }
+    while !p.done() {
+        let t = p.peek()
+        if !(t.kind is .Word) { return .None }
+        let name = hash(p.tokens.said(t))
+        p.at += 1
+        out.push(CounterStep { name, value: p.integer() ?? missing })
+    }
+    if out.len() == 0 { .None } else { .Some(()) }
+}
+
+/// Reads a property that `Extra` holds.
+pub fn Parse.read_extra(mut p: Parse, prop: Prop, mut x: Extra) -> Option<()> {
+    match prop {
+        .Content => { x.generated = read_content(mut p, mut x.content)? }
+        .CounterReset => counter_steps(mut p, mut x.counter_reset, 0)?
+        .CounterIncrement => counter_steps(mut p, mut x.counter_increment, 1)?
+        .CounterSet => counter_steps(mut p, mut x.counter_set, 0)?
+        .ContainerName => {
+            x.container_names.clear()
+            if p.eat_word("none") { return .Some(()) }
+            while p.peek().kind is .Word {
+                x.container_names.push(hash(p.tokens.said(p.peek())))
+                p.at += 1
+            }
+            if x.container_names.len() == 0 { return .None }
+        }
+        .TransitionProperty => {
+            if p.eat_word("none") {
+                x.transitions.targets.clear()
+                x.transitions.targets.push(Target {})
+            } else { list_of(mut p, mut x.transitions.targets) { mut q => target(mut q) }? }
+        }
+        .TransitionDuration => list_of(mut p, mut x.transitions.durations) { mut q => duration(mut q) }?
+        .TransitionDelay => list_of(mut p, mut x.transitions.delays) { mut q => delay(mut q) }?
+        .TransitionTimingFunction => list_of(mut p, mut x.transitions.eases) { mut q => q.ease() }?
+        .TransitionBehavior => list_of(mut p, mut x.transitions.discrete) { mut q =>
+            q.take(match q.word() { "normal" => Option.Some(false), "allow-discrete" => .Some(true), _ => .None })
+        }?
+        .AnimationName => list_of(mut p, mut x.animations.names) { mut q => animation_name(mut q) }?
+        .AnimationDuration => list_of(mut p, mut x.animations.durations) { mut q => duration(mut q) }?
+        .AnimationDelay => list_of(mut p, mut x.animations.delays) { mut q => delay(mut q) }?
+        .AnimationTimingFunction => list_of(mut p, mut x.animations.eases) { mut q => q.ease() }?
+        .AnimationIterationCount => list_of(mut p, mut x.animations.counts) { mut q => count(mut q) }?
+        .AnimationDirection => list_of(mut p, mut x.animations.directions) { mut q =>
+            q.take(match q.word() {
+                "normal" => Option.Some(Direction.Normal), "reverse" => .Some(.Reverse), "alternate" => .Some(.Alternate), "alternate-reverse" => .Some(.AlternateReverse), _ => .None
+            })
+        }?
+        .AnimationFillMode => list_of(mut p, mut x.animations.fills) { mut q =>
+            q.take(match q.word() { "none" => Option.Some(Fill.None), "forwards" => .Some(.Forwards), "backwards" => .Some(.Backwards), "both" => .Some(.Both), _ => .None })
+        }?
+        .AnimationPlayState => list_of(mut p, mut x.animations.paused) { mut q =>
+            q.take(match q.word() { "running" => Option.Some(false), "paused" => .Some(true), _ => .None })
+        }?
+        .AnimationComposition => list_of(mut p, mut x.animations.composites) { mut q => q.take(composite_of(q.word())) }?
+        _ => return .None
+    }
+    .Some(())
+}
+
+pub fn composite_of(w: str) -> Option<Composite> {
+    match w { "replace" => .Some(.Replace), "add" => .Some(.Add), "accumulate" => .Some(.Accumulate), _ => .None }
+}
+
+/// The one inherited property that isn't in `dom.Inherited`.
+priv fn underline_offset(mut p: Parse, mut s: dom.Style) -> Option<()> {
+    if p.eat_word("auto") {
+        s.underline_offset = .None
+        return .Some(())
+    }
+    if p.peek().kind is .Percent | .Function { p.used |= USED_FONT }
+    p.basis = .Some(p.env.em)
+    let x = p.length()
+    p.basis = .None
+    s.underline_offset = .Some(x?)
+    .Some(())
+}
+
+/// Reads the value of any property from all the remaining tokens. When it's not valid the result is false, and the
+/// property may be left half written.
+pub fn Parse.read(mut p: Parse, prop: Prop, mut s: dom.Style, mut x: Extra) -> bool {
+    let i = prop.index()
+    let ok = if prop is .TextUnderlineOffset { underline_offset(mut p, mut s).is_some() }
+        else if prop is .StopOpacity { if p.fraction_of_one() is .Some(a) { x.stop_opacity = a; true } else { false } }
+        else if prop is .AppRegion { p.read_paint(prop, mut s).is_some() }
+        else if i <= Prop.TextAnchor.index() { p.read_inherited(prop, mut s.text, mut x.under).is_some() }
+        else if prop is .BorderTopStyle | .BorderRightStyle | .BorderBottomStyle | .BorderLeftStyle {
+            let known = p.read_box(prop, mut s).is_some()
+            x.relief[i - Prop.BorderTopStyle.index()] = p.relief
+            known
+        }
+        else if i <= Prop.ContainerType.index() { p.read_box(prop, mut s).is_some() }
+        else if i < Prop.Content.index() { p.read_paint(prop, mut s).is_some() }
+        else { p.read_extra(prop, mut x).is_some() }
+    ok && p.done()
+}

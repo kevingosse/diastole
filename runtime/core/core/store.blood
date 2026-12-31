@@ -1,0 +1,280 @@
+/// The app's data as its UIs see it. The changes are collected and sent as one message, once per frame.
+namespace core
+
+/// Past this, one message with the whole value is cheaper than the single changes.
+const MOST_CHANGES: u64 = 200
+
+@derive(Copy) pub struct Splice { pub index: u64, pub remove: u64 }
+
+struct Change { path: str, json: Vec<u8>, splice: Option<Splice> = .None }
+
+struct Held {
+    name: str
+    value: Json = Json.Null
+    present: bool = false
+    /// Of the store, when this member last changed.
+    version: u64 = 0
+    /// Send the whole value, not the single changes.
+    whole: bool = false
+    /// In order, since the last update.
+    changes: Vec<Change> = []
+}
+
+pub struct Store { members: Vec<Held>, pub version: u64 = 0 }
+
+/// What the app wants to change. Reading it needs no store, so it can happen on any thread at any time.
+pub struct Wish { pub path_text: str, pub path: Vec<Step>, pub value: Json, pub splice: Option<Splice> }
+
+pub fn read_wish(path_text: [u8], json: [u8], splice: Option<Splice>) -> Wish fails { Refused } {
+    let text = std.text.from_utf8_lossy(path_text)
+    let .Some(path) = parse_path(path_text) else { fail Refused { why: "'$text' isn't a path" } }
+    let value = parse_json(json) catch { e => fail Refused { why: "$text: ${e.text()}" } }
+    if splice is .Some(_) && !(value is .List { .. }) { fail Refused { why: "the new items must be an array" } }
+    Wish { path_text: text, path, value, splice }
+}
+
+pub fn Store.new(c: Contract) -> Store { Store { members: [Held { name: d.name.clone() } for d in c.data] } }
+
+/// Does what the app wants. True if there is something new to send: setting a value to what it already is costs a
+/// comparison and nothing else.
+pub fn Store.fulfil(mut s: Store, move wish: Wish) -> bool fails { Refused } {
+    let name = member_of(wish.path)
+    let .Some(at) = s.members.find_index({ m => m.name == name }) else { fail Refused { why: "the contract has no data called '$name'" } }
+    let json: Vec<u8> = []
+    let Wish { path_text, path, value, splice } = wish
+    match splice {
+        .Some(cut) => {
+            let target = look(s.members[at], path, path.len())?
+            let .List { items } = target else { fail Refused { why: "'$path_text' isn't an array" } }
+            if cut.index > items.len() || cut.remove > items.len() - cut.index { fail Refused { why: "'$path_text' has only ${items.len()} items" } }
+            let more = value.take_items()
+            if cut.remove == 0 && more.is_empty() { return false }
+            value = Json.List { items: more }
+            value.write(mut json)
+            put_inside(mut s.members[at].value, path.view_of()[1..], .Splice { cut, items: value.take_items() })
+        }
+        .None => {
+            if path.len() == 1 {
+                if s.members[at].present && same(s.members[at].value, value) { return false }
+                s.version += 1
+                // Whatever happened to it before in this frame doesn't matter any more.
+                s.members[at].changes.clear()
+                s.members[at].value = value
+                s.members[at].present = true
+                s.members[at].whole = true
+                s.members[at].version = s.version
+                return true
+            }
+            let parent = look(s.members[at], path, path.len() - 1)?
+            match path[path.len() - 1] {
+                .Index { at: index } => {
+                    let there = false
+                    if parent is .List { items } { if index < items.len() {
+                        if same(items[index], value) { return false }
+                        there = true
+                    } }
+                    if !there { fail Refused { why: "'$path_text' isn't an existing item" } }
+                }
+                .Name { text } => {
+                    if !parent.is_object() { fail Refused { why: "'$path_text' isn't inside an object" } }
+                    if parent.find(text) is .Some(old) { if same(old, value) { return false } }
+                }
+            }
+            value.write(mut json)
+            put_inside(mut s.members[at].value, path.view_of()[1..], .Put { value })
+        }
+    }
+    s.version += 1
+    s.members[at].version = s.version
+    s.members[at].record(path, Change { path: path_text_of(path), json, splice })
+    true
+}
+fn path_text_of(path: [Step]) -> str { path_text(path) }
+
+/// The value the first steps of a path lead to.
+fn look(m: Held, path: [Step], steps: u64) -> view Json fails { Refused } {
+    if !m.present { fail Refused { why: "'${m.name}' has no value yet, so nothing inside it can be changed" } }
+    let value: view Json = m.value
+    for i in 1..steps {
+        let next: Option<view Json> = .None
+        match path[i] {
+            .Index { at } => if value is .List { items } { if at < items.len() { next = .Some(items[at]) } }
+            .Name { text } => next = value.find(text)
+        }
+        let .Some(inner) = next else { fail Refused { why: dead_end(value, path, i) } }
+        value = inner
+    }
+    value
+}
+fn text_at(m: Held, path: [Step], steps: u64) -> Vec<u8> fails { Refused } { look(m, path, steps)?.to_bytes() }
+
+/// Why a path can't be followed any further.
+fn dead_end(value: Json, path: [Step], i: u64) -> str {
+    let place: Vec<u8> = []
+    place.push_str(member_of(path))
+    for step in path[1..i] { match step { .Index { at } => place.push_str("[$at]"), .Name { text } => { place.push('.'); place.push_str(text) } } }
+    let said = place.into_str_lossy()
+    match path[i] {
+        .Index { .. } => if value is .List { items } { "$said has only ${items.len()} items" } else { "$said isn't an array" }
+        .Name { text } => "$said has no '$text'"
+    }
+}
+
+enum Edit { Put { value: Json }, Splice { cut: Splice, items: Vec<Json> } }
+
+/// Changes the value that a path leads to. The caller has made sure that everything up to its last step exists.
+fn put_inside(mut v: Json, path: [Step], move edit: Edit) {
+    if path.len == 0 {
+        match move edit {
+            .Put { value } => v = value
+            .Splice { cut, items } => {
+                let all = v.take_items()
+                let rest: Vec<Json> = []  // backwards
+                while all.len() > cut.index + cut.remove {
+                    let .Some(last) = all.try_pop() else { break }
+                    rest.push(last)
+                }
+                all.truncate(cut.index)
+                all.append_move(items)
+                while true {
+                    let .Some(next) = rest.try_pop() else { break }
+                    all.push(next)
+                }
+                v = Json.List { items: all }
+            }
+        }
+        return
+    }
+    match path[0] {
+        .Index { at } => {
+            let items = v.take_items()
+            if at < items.len() { put_inside(mut items[at], path[1..], move edit) }
+            v = Json.List { items }
+        }
+        .Name { text } => {
+            let members = v.take_members()
+            let i = members.find_index({ m => m.key == text }) ?? members.len()
+            if i == members.len() { members.push(Member { key: text.clone(), value: Json.Null }) }
+            put_inside(mut members[i].value, path[1..], move edit)
+            v = Json.Object { members }
+        }
+    }
+}
+
+/// True if a path leads to somewhere inside what the other one leads to.
+fn is_inside(path: [u8], outer: [u8]) -> bool {
+    path.len > outer.len && (path[outer.len] == '.' || path[outer.len] == '[') && path[..outer.len] == outer
+}
+
+fn Held.record(mut m: Held, path: [Step], move change: Change) {
+    if m.whole { return }
+    let plain = plain_steps(path)
+    if plain < path.len {
+        // Send the closest thing around it that has a plain path.
+        let text: Vec<u8> = if plain > 1 { text_at(m, path, plain) catch { _ => [] } } else { [] }
+        if text.is_empty() { m.send_whole(); return }
+        change = Change { path: path_text(path[..plain]), json: text }
+    }
+    if change.splice is .None {
+        // This value replaces older ones for the same place, and for places inside it. The search ends where an item may
+        // have moved, or where the surroundings were replaced: older paths mean something else there.
+        let i = m.changes.len()
+        while i > 0 {
+            i -= 1
+            if m.changes[i].splice is .Some(_) || is_inside(change.path, m.changes[i].path) { break }
+            if m.changes[i].path == change.path {
+                m.changes[i].json = change.json
+                return
+            }
+            if is_inside(m.changes[i].path, change.path) { let _ = m.changes.try_remove(i) }
+        }
+    }
+    m.changes.push(change)
+    if m.changes.len() > MOST_CHANGES { m.send_whole() }
+}
+fn Held.send_whole(mut m: Held) {
+    m.whole = true
+    m.changes.clear()
+}
+
+fn write_set(mut out: Vec<u8>, path: str) {
+    out.push_bytes(b"{\"t\":\"set\",\"p\":")
+    write_string(mut out, path)
+    out.push_bytes(b",\"v\":")
+}
+
+/// Several messages as one. They are written one after the other with commas in between.
+struct Batch { text: Vec<u8> = [], count: u64 = 0 }
+fn Batch.next(mut b: Batch) {
+    if b.count > 0 { b.text.push(',') }
+    b.count += 1
+}
+fn Batch.finish(move b: Batch) -> Vec<u8> {
+    if b.count < 2 { return b.text }
+    let out: Vec<u8> = Vec.with_capacity(b.text.len() + 24)
+    out.push_bytes(b"{\"t\":\"batch\",\"m\":[")
+    out.push_bytes(b.text)
+    out.push_bytes(b"]}")
+    out
+}
+
+/// A message with everything since the last update, or nothing.
+pub fn Store.take_changes(mut s: Store) -> Vec<u8> {
+    let out = Batch {}
+    for i in 0..s.members.len() {
+        let m: view Held = s.members[i]
+        if m.whole {
+            out.next()
+            write_set(mut out.text, m.name)
+            m.value.write(mut out.text)
+            out.text.push('}')
+        }
+        for c in m.changes {
+            out.next()
+            match c.splice {
+                .None => write_set(mut out.text, c.path)
+                .Some(cut) => {
+                    out.text.push_bytes(b"{\"t\":\"splice\",\"p\":")
+                    write_string(mut out.text, c.path)
+                    out.text.push_str(",\"i\":${cut.index},\"n\":${cut.remove},\"v\":")
+                }
+            }
+            out.text.push_bytes(c.json)
+            out.text.push('}')
+        }
+        s.members[i].whole = false
+        s.members[i].changes.clear()
+    }
+    out.finish()
+}
+
+/// A message that brings a UI of an older version up to date, or nothing.
+pub fn Store.catch_up(s: Store, version: u64) -> Vec<u8> {
+    let out = Batch {}
+    for m in s.members {
+        if !m.present || m.version <= version { continue }
+        out.next()
+        write_set(mut out.text, m.name)
+        m.value.write(mut out.text)
+        out.text.push('}')
+    }
+    out.finish()
+}
+
+/// All data as a JSON object.
+pub fn Store.write_all(s: Store, mut out: Vec<u8>) {
+    out.push('{')
+    let first = true
+    for m in s.members {
+        if !m.present { continue }
+        if !first { out.push(',') }
+        first = false
+        write_string(mut out, m.name)
+        out.push(':')
+        m.value.write(mut out)
+    }
+    out.push('}')
+}
+
+/// Members the app never set, like "queue, volume".
+pub fn Store.never_set(s: Store) -> str { std.text.join([m.name.clone() for m in s.members if !m.present], ", ") }

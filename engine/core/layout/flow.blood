@@ -1,0 +1,775 @@
+namespace layout
+
+// Inline content, prepared for line breaking. None of this depends on the width, so it's kept until the text, the
+// elements around it or their fonts change.
+
+@derive(Copy, Eq, Show) enum ItemKind {
+    Text
+    /// A forced end of the line: <br>, or a newline where they are preserved.
+    Break
+    /// Start and end of an inline element.
+    Open, Close
+    /// One piece in the line, see ATOMIC.
+    Atomic
+    /// A block-level box inside an inline element. It gets a line of its own.
+    Block
+    /// Takes no room, but the place where it would have been matters.
+    Absolute
+}
+
+@derive(Copy) struct Item {
+    kind: ItemKind = .Text, node: u32 = 0
+    /// The inline element around it: index of its Open item plus one, 0 for the block itself. An Open item is outside
+    /// its own element, a Close item inside.
+    inside: u32 = 0
+    /// Text: bytes in `Flow.text`, glyphs in `Flow.glyphs`.
+    from: u32 = 0, to: u32 = 0, glyph: u32 = 0, glyph_to: u32 = 0
+    face: Face = Face {}
+    /// Width of the hyphen it shows at the end of a line, if there are soft hyphens in it.
+    hyphen: f32 = 0.0
+    wraps: bool = true
+    /// Text that is nothing but a place where a line may end. Spaces in front of it are at the end of the line all the same.
+    is_chance: bool = false
+    /// Open items: whether Chromium measures the element as a box of its own, or as the rectangle around what's in it.
+    own_box: bool = false
+}
+
+/// Everything shaping depends on, besides the text.
+@derive(Copy, Eq) struct Face {
+    font: u32 = 0, size: f32 = 0.0, features: u32 = 0, letter_spacing: f32 = 0.0, word_spacing: f32 = 0.0
+    /// The value of a password field, of which nothing but the length may be seen.
+    secret: bool = false
+}
+
+/// The unit of line breaking: a word with the spaces behind it, or an item that isn't text.
+@derive(Copy) struct Word {
+    item: u32 = 0
+    /// Bytes and glyphs, spaces included.
+    from: u32 = 0, to: u32 = 0, glyph: u32 = 0, glyph_to: u32 = 0
+    /// Text: distance from the start of the item, not rounded.
+    at: f32 = 0.0
+    /// Width without and of the spaces behind.
+    w: f32 = 0.0, space: f32 = 0.0
+    is: u32 = 0
+}
+/// A line may end behind it; must end behind it.
+const CAN_END: u32 = 1
+const MUST_END: u32 = 2
+/// Whether the next CAN_END fits is decided here. Behind a space, end tags that follow don't count, even if they have padding.
+const CHECK: u32 = 512
+/// A line that is too long ends behind it, if lines may end here at all: absolute boxes follow, which stand on the next line then.
+const ENDS_LONG: u32 = 1024
+/// Shows a hyphen if the line ends behind it.
+const HYPHEN: u32 = 4
+/// A tab. `Word.w` is the distance between the places where tabs end then, and `space` the least it takes.
+const TAB: u32 = 8
+/// Its spaces stay at the end of a line, but don't count for its width.
+const HANGS: u32 = 16
+/// There's an ideographic space among them. Those hang in all text that wraps, but the narrowest width includes them.
+const HANGS_WIDE: u32 = 16384
+/// Can be split anywhere if it's too long; SPLITS_MIN: that also counts for the smallest width.
+const SPLITS: u32 = 32
+const SPLITS_MIN: u32 = 64
+/// The end of text that doesn't wrap, inside of text that can be split: a line that is too long ends right behind it.
+const SPLITS_BEHIND: u32 = 2048
+/// A fallback font supplied some glyphs.
+const FALLBACK: u32 = 128
+/// Makes a line exist: text, or an inline element's margin, border or padding.
+const SOLID: u32 = 256
+/// A collapsible space that an item begins with, on its own. At the start of a line it vanishes.
+const SPACE_FIRST: u32 = 4096
+/// If it fits, but not the start of an element that follows in front of a block-level box, the line ends behind it.
+const ENDS_FULL: u32 = 8192
+
+struct Flow {
+    /// `Cell.version` of the owner when it was built.
+    version: u32 = 0, built: bool = false
+    /// First node of the run (the owner itself when a pseudo-element's own text comes first) and the one behind it.
+    first: u32 = 0, after: u32 = 0
+    /// The next run of the same owner.
+    next: u32 = 0
+    text: str = "", items: Vec<Item> = [], glyphs: Vec<dom.Glyph> = [], words: Vec<Word> = []
+    is: u32 = 0
+    wants: Wants = Wants {}, wants_valid: bool = false
+    /// Where the lines ended when `breaks_w` px were available.
+    ends: Vec<End> = [], ends_w: f32 = UNKNOWN
+}
+impl std.Default for Flow { fn default() -> Flow { Flow {} } }
+
+/// Bits of `Flow.is`. Only text directly in the block; atomics or blocks inside, whose sizes aren't in `words`.
+const PLAIN: u32 = 1
+const HAS_BOXES: u32 = 2
+const HAS_ABSOLUTE: u32 = 4
+const HAS_FIXED: u32 = 8
+const HAS_BLOCKS: u32 = 16
+/// Some inline element has percentage margins or padding.
+const HAS_RELATIVE: u32 = 32
+const HAS_TABS: u32 = 64
+
+/// The end of a line: the first word of the next one, and how many of its glyphs were still on this line.
+@derive(Copy, Eq) struct End { word: u32 = 0, glyph: u32 = 0 }
+
+/// Whether the box has text of its own, as a pseudo-element may.
+fn own_text(d: dom.Doc, n: u32) -> bool { d.nodes[n.to_u64()].kind is .Pseudo && d.nodes[n.to_u64()].text.len() > 0 }
+
+/// The element whose style applies to the text of `n`.
+fn styler(d: dom.Doc, n: u32) -> u32 { if d.nodes[n.to_u64()].kind is .Text { d.nodes[n.to_u64()].parent } else { n } }
+
+/// Values of fields keep every space, whatever the style says. Those of inputs are one line.
+fn white_space(d: dom.Doc, n: u32) -> dom.WhiteSpace {
+    let i = styler(d, n).to_u64()
+    match d.nodes[i].role { .Input => .Pre, .TextArea => if d.styles[i].text.white_space is .NoWrap | .Pre { .Pre } else { .PreWrap }, _ => d.styles[i].text.white_space }
+}
+fn wraps(d: dom.Doc, n: u32) -> bool { !(white_space(d, n) is .NoWrap | .Pre) && !(d.styles[styler(d, n).to_u64()].text.text_wrap is .NoWrap) }
+
+fn collapses(w: dom.WhiteSpace) -> bool { w is .Normal | .NoWrap | .PreLine }
+fn keeps_newlines(w: dom.WhiteSpace) -> bool { !(w is .Normal | .NoWrap) }
+
+/// Whether nothing of this text can be seen when it stands between blocks.
+fn is_blank(d: dom.Doc, n: u32) -> bool {
+    let text = d.nodes[n.to_u64()].text
+    let mode = white_space(d, n)
+    if !collapses(mode) { return text.len() == 0 }
+    for i in 0..text.len() {
+        let c = std.text.byte(text, i)
+        if !(c == 32 || c == 9 || c == 10 || c == 13 || c == 12) || c == 10 && mode is .PreLine { return false }
+    }
+    true
+}
+
+/// The owner's flow after `last` (0: its first one), which starts at `first`. Built again if something in it changed.
+/// `text_only`: the run ends at the first child that isn't text or a line break, as in flex and grid containers.
+fn next_flow(mut l: Layout, d: dom.Doc, owner: u32, last: u32, first: u32, text_only: bool) -> u32 needs { dom.Text } {
+    let k = if last == 0 { l.cells[owner.to_u64()].flow } else { l.flows[last.to_u64()].next }
+    if k == 0 {
+        if l.free_flows.len() > 0 { k = l.free_flows.pop() ?? 0 }
+        if k == 0 { k = l.flows.len().to_u32(); l.flows.push(Flow {}) }
+        l.flows[k.to_u64()].next = 0
+        l.flows[k.to_u64()].built = false
+        if last == 0 { l.cells[owner.to_u64()].flow = k } else { l.flows[last.to_u64()].next = k }
+    }
+    let version = l.cells[owner.to_u64()].version
+    if !l.flows[k.to_u64()].built || l.flows[k.to_u64()].version != version || l.flows[k.to_u64()].first != first {
+        collect(mut l, d, owner, k, first, text_only)
+        l.flows[k.to_u64()].version = version
+        l.flows[k.to_u64()].built = true
+    }
+    k
+}
+
+/// Gives back the owner's flows behind `last`, 0 for all of them.
+fn drop_flows(mut l: Layout, owner: u32, last: u32) {
+    let k = if last == 0 { l.cells[owner.to_u64()].flow } else { l.flows[last.to_u64()].next }
+    if last == 0 { l.cells[owner.to_u64()].flow = 0 } else { l.flows[last.to_u64()].next = 0 }
+    while k != 0 {
+        l.free_flows.push(k)
+        let next = l.flows[k.to_u64()].next
+        l.flows[k.to_u64()].next = 0
+        l.flows[k.to_u64()].built = false
+        k = next
+    }
+}
+
+/// What the text collected so far ends with, for the rules on white space.
+@derive(Copy) struct Tail {
+    /// A space that following spaces join. True at the start, where spaces vanish.
+    space: bool = true
+    /// Whether that space is in text that doesn't wrap.
+    fixed: bool = false
+    /// The last character, 0 at the start and behind boxes. Capitals and newlines between ideographs depend on it.
+    code: u32 = 0
+    inside: u32 = 0
+}
+
+fn collect(mut l: Layout, d: dom.Doc, owner: u32, k: u32, first: u32, text_only: bool) needs { dom.Text } {
+    // Written into spare buffers, because most glyphs of the previous content can be used again.
+    let flow = std.mem.take(mut l.spare_flow)
+    flow.next = l.flows[k.to_u64()].next
+    flow.first = first
+    flow.text.clear()
+    flow.items.clear()
+    flow.glyphs.clear()
+    flow.words.clear()
+    flow.ends.clear()
+    flow.ends_w = UNKNOWN
+    flow.wants_valid = false
+    flow.is = PLAIN
+
+    let tail = Tail {}
+    let n = first
+    if first == owner {
+        add_text(d, mut flow, owner, mut tail)
+        // The caret can stand below a newline at the end of a text area, so there's a line for it.
+        let to = flow.text.len().to_u32()
+        if d.nodes[owner.to_u64()].role is .TextArea && to > 0 && std.text.byte(flow.text, to.to_u64() - 1) == 10 {
+            flow.text.push("\n")
+            flow.items.push(Item { kind: .Break, node: owner, from: to, to: to + 1 })
+        }
+        n = first_child(l, d, owner)
+        if text_only { n = dom.NONE }
+    }
+    // The run ends at a block-level child of the owner; inside an inline element there can't be one.
+    while n != dom.NONE {
+        let t = traits(l, n)
+        if t & TEXT != 0 {
+            if tail.inside != 0 && has_other_font(d, styler(d, n), flow.items[tail.inside.to_u64() - 1].node) { mark_own_box(mut flow, tail.inside) }
+            add_text(d, mut flow, n, mut tail)
+        }
+        else if tail.inside == 0 && (if text_only { t & (BREAK | WORD_BREAK) == 0 } else { t & (INLINE_LEVEL | OUT) == 0 }) { break }
+        else if t & BREAK != 0 {
+            drop_last_space(mut flow, tail)
+            flow.items.push(Item { kind: .Break, node: n, inside: tail.inside, from: flow.text.len().to_u32(), to: flow.text.len().to_u32() + 1 })
+            flow.text.push("\n")
+            tail.space = true
+            tail.code = 0
+        }
+        else if t & WORD_BREAK != 0 {
+            // Like a zero width space.
+            let from = flow.text.len().to_u32()
+            flow.text.push("\u{200B}")
+            flow.items.push(Item { node: n, inside: tail.inside, from, to: from + 3, face: face_of(d, n), wraps: wraps(d, n), is_chance: true })
+        }
+        else if t & INLINE != 0 {
+            let at = flow.text.len().to_u32()
+            if is_unlike(d, n) { mark_own_box(mut flow, tail.inside) }
+            flow.items.push(Item { kind: .Open, node: n, inside: tail.inside, from: at, to: at, own_box: has_own_box(d.styles[n.to_u64()]) })
+            tail.inside = flow.items.len().to_u32()
+            flow.is &= ~PLAIN
+            if own_text(d, n) { add_text(d, mut flow, n, mut tail) }
+            let inner = d.nodes[n.to_u64()].first
+            if inner != dom.NONE { n = inner_or_behind(l, d, mut flow, mut tail, n, inner, owner); continue }
+            close(mut flow, mut tail, n)
+        }
+        else {
+            // A box: absolute, atomic, or block-level inside an inline element.
+            let kind: ItemKind = if t & OUT != 0 { .Absolute } else if t & ATOMIC != 0 { .Atomic } else { .Block }
+            if kind is .Block { drop_last_space(mut flow, tail) }
+            let from = flow.text.len().to_u32()
+            flow.is &= ~PLAIN
+            if kind is .Absolute { flow.is |= if t & FIXED != 0 { HAS_FIXED } else { HAS_ABSOLUTE } }
+            else {
+                // Line breaking treats a box like this character.
+                flow.text.push("\u{FFFC}")
+                mark_own_box(mut flow, tail.inside)
+                flow.is |= HAS_BOXES | if kind is .Block { HAS_BLOCKS } else { 0 }
+                tail.space = kind is .Block
+                tail.code = 0
+            }
+            flow.items.push(Item { kind, node: n, inside: tail.inside, from, to: flow.text.len().to_u32() })
+        }
+        n = step_out(l, d, mut flow, mut tail, n, owner)
+    }
+    flow.after = n
+    drop_last_space(mut flow, tail)
+    shape(l.flows[k.to_u64()], mut flow, mut l.glyphs)
+    if std.text.contains(flow.text, "\u{AD}") {
+        for i in 0..flow.items.len() {
+            let item = flow.items[i]
+            if item.kind is .Text && std.text.contains(flow.text[item.from.to_u64()..item.to.to_u64()], "\u{AD}") {
+                flow.items[i].hyphen = snap_up(mark_of(mut l, face_of_style(d.styles[styler(d, item.node).to_u64()].text), .Hyphen).w)
+            }
+        }
+    }
+    cut_words(d, mut flow, owner, mut l.may_break, mut l.chars)
+    if flow.is & HAS_TABS != 0 { measure_tabs(mut l, d, mut flow, owner) }
+    std.mem.swap(mut flow, mut l.flows[k.to_u64()])
+    l.spare_flow = move flow
+}
+
+fn mark_own_box(mut flow: Flow, item: u32) { if item != 0 { flow.items[item.to_u64() - 1].own_box = true } }
+
+/// Whether something about the inline element itself can be seen, or moves it.
+fn has_own_box(s: dom.Style) -> bool {
+    s.background.a > 0.0 || s.backgrounds.len() > 0 || s.shadows.len() > 0 || s.filters.len() > 0 || s.masks.len() > 0
+        || border_width(s.border_top) + border_width(s.border_right) + border_width(s.border_bottom) + border_width(s.border_left) + border_width(s.outline) > 0.0
+        || has_size(s, s.padding_top) || has_size(s, s.padding_right) || has_size(s, s.padding_bottom) || has_size(s, s.padding_left)
+        || has_margin(s) || s.opacity < 1.0 || !(s.position is .Static)
+}
+fn has_size(s: dom.Style, l: dom.Len) -> bool { l.expr != 0 || l.px != 0.0 || l.pct != 0.0 }
+fn has_margin(s: dom.Style) -> bool {
+    for m in [s.margin_top, s.margin_right, s.margin_bottom, s.margin_left] { match m { .Fixed(v) => { if has_size(s, v) { return true } }, .Auto => { return true }, _ => {} } }
+    false
+}
+
+/// Whether an inline element stands differently in the line than the one around it.
+fn is_unlike(d: dom.Doc, n: u32) -> bool {
+    let s = d.styles[n.to_u64()]
+    !(s.vertical_align is .Baseline) || has_other_font(d, n, d.nodes[n.to_u64()].parent) || has_margin(s)
+}
+
+fn has_other_font(d: dom.Doc, a: u32, b: u32) -> bool { d.styles[a.to_u64()].text.font != d.styles[b.to_u64()].text.font || d.styles[a.to_u64()].text.size != d.styles[b.to_u64()].text.size }
+
+fn close(mut flow: Flow, mut tail: Tail, n: u32) {
+    let at = flow.text.len().to_u32()
+    flow.items.push(Item { kind: .Close, node: n, inside: tail.inside, from: at, to: at })
+    tail.inside = flow.items[tail.inside.to_u64() - 1].inside
+}
+
+/// The first node with a box or text inside the inline element `n`, or if there is none, what follows `n`.
+fn inner_or_behind(l: Layout, d: dom.Doc, mut flow: Flow, mut tail: Tail, n: u32, inner: u32, owner: u32) -> u32 {
+    let at = shown_from(l, d, n, inner)
+    if at != dom.NONE { return at }
+    close(mut flow, mut tail, n)
+    step_out(l, d, mut flow, mut tail, n, owner)
+}
+
+/// The next node behind `n`, closing the inline elements that end there.
+fn step_out(l: Layout, d: dom.Doc, mut flow: Flow, mut tail: Tail, n: u32, owner: u32) -> u32 {
+    let at = n
+    loop {
+        let around = if tail.inside == 0 { owner } else { flow.items[tail.inside.to_u64() - 1].node }
+        at = next_child(l, d, around, at)
+        if at != dom.NONE || tail.inside == 0 { return at }
+        close(mut flow, mut tail, around)
+        at = around
+    }
+}
+
+fn face_of(d: dom.Doc, n: u32) -> Face {
+    let t = d.styles[styler(d, n).to_u64()].text
+    let letter_spacing = within_limits(t.letter_spacing)
+    // Spaced letters don't join into ligatures.
+    Face { font: t.font, size: font_size(t), features: if letter_spacing != 0.0 { t.features | dom.FEATURE_NO_LIGATURES } else { t.features }
+        letter_spacing, word_spacing: within_limits(t.word_spacing) }
+}
+
+/// Appends the text of `n` with its white space processed and its case changed.
+fn add_text(d: dom.Doc, mut flow: Flow, n: u32, mut tail: Tail) {
+    let source = d.nodes[n.to_u64()].text
+    let t = d.styles[styler(d, n).to_u64()].text
+    let mode = white_space(d, n)
+    let collapse = collapses(mode)
+    let newlines = keeps_newlines(mode)
+    let item = Item { node: n, inside: tail.inside, from: flow.text.len().to_u32(), face: face_of(d, n), wraps: wraps(d, n) }
+    item.face.secret = d.nodes[n.to_u64()].role is .Input && (d.nodes[n.to_u64()].attr("type") ?? "") == "password"
+    let at: u64 = 0
+    let size = source.len()
+    // Spaces that were read but not written yet, and whether a newline was among them.
+    let pending = false
+    let newline = false
+    while at < size {
+        let next = std.text.decode_char(source, at)
+        let c: u32 = next.c
+        at += next.len
+        if c == 13 { if !collapse { continue }; c = 32 }
+        if c == 10 && newlines {
+            // Spaces around it vanish when spaces collapse.
+            push_item(mut flow, item)
+            drop_last_space(mut flow, tail)
+            let from = flow.text.len().to_u32()
+            flow.text.push("\n")
+            flow.items.push(Item { kind: .Break, node: n, inside: tail.inside, from, to: from + 1 })
+            item.from = from + 1
+            pending = false
+            tail.space = true
+            tail.code = 10
+            continue
+        }
+        if collapse && (c == 32 || c == 9 || c == 10 || c == 12) {
+            pending = true
+            newline = newline || c == 10
+            continue
+        }
+        if pending {
+            if tail.space && tail.fixed && item.wraps { add_chance(mut flow, item, mut tail); item.from = flow.text.len().to_u32() }
+            // A newline between two ideographs isn't a space, nor is one next to a zero width space.
+            if !tail.space && !(newline && (is_ideograph(tail.code) && is_ideograph(c) || tail.code == 0x200B || c == 0x200B)) { flow.text.push(" "); tail.code = 32; tail.fixed = !item.wraps }
+            pending = false
+            newline = false
+        }
+        let start_of_word = tail.code == 0 || tail.code == 32 || tail.code == 10 || tail.code == 9 || tail.code == 0xA0 || is_opening(tail.code)
+        push_cased(mut flow.text, next.c, t.transform, start_of_word)
+        tail.space = false
+        tail.code = c
+    }
+    if pending && !tail.space { flow.text.push(" "); tail.space = true; tail.code = 32; tail.fixed = !item.wraps }
+    else if pending && tail.fixed && item.wraps { add_chance(mut flow, item, mut tail); return }
+    push_item(mut flow, item)
+}
+
+/// A space that joins one in text that doesn't wrap still lets the line end.
+fn add_chance(mut flow: Flow, item: Item, mut tail: Tail) {
+    let from = flow.text.len().to_u32()
+    flow.text.push("\u{200B}")
+    flow.items.push(Item { from, to: from + 3, is_chance: true, ..item })
+    tail.fixed = false
+}
+
+/// A collapsible space at the end of a paragraph isn't there. Its byte stays in the text, but belongs to nothing.
+fn drop_last_space(mut flow: Flow, tail: Tail) {
+    let size = flow.text.len()
+    let k = flow.items.len()
+    for i in 0..k { let item = flow.items[k - 1 - i]; if item.is_chance { size = item.from.to_u64() } else if item.kind is .Text | .Atomic | .Break | .Block { break } }
+    if !tail.space || size == 0 || std.text.byte(flow.text, size - 1) != 32 { return }
+    while k > 0 {
+        k -= 1
+        if flow.items[k].kind is .Text && !flow.items[k].is_chance { if flow.items[k].to.to_u64() == size { flow.items[k].to -= 1 }; return }
+    }
+}
+
+fn push_item(mut flow: Flow, item: Item) {
+    let to = flow.text.len().to_u32()
+    if to > item.from { flow.items.push(Item { to, ..item }) }
+}
+
+fn is_ideograph(c: u32) -> bool { c >= 0x2E80 && c < 0xAC00 || c >= 0xF900 && c < 0xFB00 || c >= 0xFF00 && c < 0xFF61 || c >= 0x20000 && c < 0x40000 }
+
+/// Punctuation that may stand in front of the first letter of a word.
+fn is_opening(c: u32) -> bool {
+    c < 128 && c > 32 && !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 39 || c == 95 || c == 46 || c == 58) || c == 0x2018 || c == 0x201C || c == 0xAB || c == 0x2014 || c == 0x2013
+}
+
+fn push_cased(mut out: str, c: std.text.Char, how: dom.TextTransform, start_of_word: bool) {
+    let upper = match how { .Uppercase => true, .Capitalize => start_of_word, .None | .Lowercase => false }
+    if upper {
+        // The one common letter whose capital is longer.
+        if c == 0xDF { out.push(if how is .Uppercase { "SS" } else { "Ss" }) } else { out.push_scalar(std.text.upper_char(c)) }
+    }
+    else if how is .Lowercase { out.push_scalar(std.text.lower_char(c)) }
+    else { out.push_scalar(c) }
+}
+
+/// Characters that only steer line breaking. They stay in the text, but fonts never see them.
+fn is_invisible(c: u32) -> bool { c == 0x200B || c == 0xAD || c == 9 }
+
+/// Fills the glyphs of every text item, from `old` where the same node still has the same text and face.
+fn shape(old: Flow, mut flow: Flow, mut shaped: Vec<dom.Glyph>) needs { dom.Text } {
+    let o: u64 = 0
+    for k in 0..flow.items.len() {
+        let item = flow.items[k]
+        if !(item.kind is .Text) { continue }
+        let glyph = flow.glyphs.len().to_u32()
+        // Items keep their order, so the search goes on where it last found something.
+        let found = old.items.len()
+        let steps: u64 = 0
+        while steps < old.items.len() && steps < 16 {
+            let at = (o + steps) % old.items.len()
+            if old.items[at].kind is .Text && old.items[at].node == item.node { found = at; break }
+            steps += 1
+        }
+        let reused = false
+        if found < old.items.len() {
+            let was = old.items[found]
+            o = found + 1
+            if was.face == item.face && was.to - was.from == item.to - item.from
+                && old.text[was.from.to_u64()..was.to.to_u64()] == flow.text[item.from.to_u64()..item.to.to_u64()] {
+                for g in was.glyph..was.glyph_to {
+                    let glyph = old.glyphs[g.to_u64()]
+                    flow.glyphs.push(dom.Glyph { at: glyph.at - was.from + item.from, ..glyph })
+                }
+                reused = true
+            }
+        }
+        if !reused { shape_item(mut flow, item, mut shaped) }
+        flow.items[k].glyph = glyph
+        flow.items[k].glyph_to = flow.glyphs.len().to_u32()
+    }
+}
+
+/// A bullet for every character. They keep the places that their characters have in the value, so the caret knows nothing of this.
+fn shape_secret(mut flow: Flow, item: Item, mut shaped: Vec<dom.Glyph>) needs { dom.Text } {
+    shaped.clear()
+    dom.Text.shape(item.face.font, item.face.size, item.face.features, "\u{2022}", mut shaped)
+    let at = item.from.to_u64()
+    while at < item.to.to_u64() {
+        for k in 0..shaped.len() {
+            let g = shaped[k]
+            let advance = if g.advance > -LIMIT && g.advance < LIMIT { g.advance } else { 0.0 }
+            flow.glyphs.push(dom.Glyph { at: at.to_u32(), advance: advance + if k + 1 == shaped.len() { item.face.letter_spacing } else { 0.0 }, ..g })
+        }
+        at = std.text.cluster_at(flow.text, at).end
+    }
+}
+
+fn shape_item(mut flow: Flow, item: Item, mut shaped: Vec<dom.Glyph>) needs { dom.Text } {
+    if item.face.secret { shape_secret(mut flow, item, mut shaped); return }
+    let at = item.from.to_u64()
+    let to = item.to.to_u64()
+    while at < to {
+        let end = at
+        while end < to {
+            let c = std.text.decode_char(flow.text, end)
+            if is_invisible(c.c) { break }
+            end += c.len
+        }
+        if end > at {
+            shaped.clear()
+            dom.Text.shape(item.face.font, item.face.size, item.face.features, flow.text[at..end], mut shaped)
+            let count = shaped.len()
+            for k in 0..count {
+                let g = shaped[k]
+                // Never trust a service with an index.
+                let from = at + std.num.min(g.at.to_u64(), end - at - 1)
+                let advance = if g.advance > -LIMIT && g.advance < LIMIT { g.advance } else { 0.0 }
+                // Spacing goes behind the last glyph of each cluster.
+                if k + 1 == count || shaped[k + 1].at != g.at {
+                    advance += item.face.letter_spacing
+                    let c = std.text.byte(flow.text, from)
+                    if item.face.word_spacing != 0.0 && (c == 32 || c == 0xC2 && std.text.byte(flow.text, from + 1) == 0xA0) { advance += item.face.word_spacing }
+                }
+                flow.glyphs.push(dom.Glyph { at: from.to_u32(), advance, ..g })
+            }
+        }
+        at = end
+        if at < to { at += std.text.decode_char(flow.text, at).len }
+    }
+}
+
+/// Splits the text items into words and marks where lines may end.
+fn cut_words(d: dom.Doc, mut flow: Flow, owner: u32, mut may_break: Vec<u8>, mut chars: Vec<layout.breaks.Char>) {
+    layout.breaks.find(flow.text, mut may_break, mut chars)
+    // The last word with text or a box in it.
+    let last: u64 = 0
+    let has_last = false
+    // A break needs `white-space` to allow it in the text in front, or behind the end of its element.
+    let wraps_near = false
+    let rule = layout.breaks.NORMAL
+    for k in 0..flow.items.len() {
+        let item = flow.items[k]
+        let word = Word { item: k.to_u32(), from: item.from, to: item.to, glyph: item.glyph, glyph_to: item.glyph }
+        match item.kind {
+            .Open | .Close => {
+                let parent = holder_of(flow, if item.kind is .Close { flow.items[item.inside.to_u64() - 1] } else { item }, owner)
+                let around = wraps(d, parent)
+                wraps_near = wraps_near || item.kind is .Close && around && !wraps(d, item.node)
+                word.w = tag_width(d, item, UNKNOWN)
+                if word.w != 0.0 || has_edge(d, item) { word.is = SOLID }
+                if tag_is_relative(d, item) { flow.is |= HAS_RELATIVE }
+                let before = flow.words.len()
+                if item.kind is .Close && before > 0 && flow.words[before - 1].is & MUST_END != 0 && flow.items[flow.words[last].item.to_u64()].kind is .Break {
+                    // Elements that end right behind a line break end on its line.
+                    flow.words[before - 1].is &= ~MUST_END
+                    word.is |= MUST_END
+                }
+                if item.kind is .Close {
+                    if around && !wraps(d, item.node) && has_last && !ends_in_kept_space(flow, last) { word.is |= splits_behind(d, parent) }
+                    else if before > 0 && flow.items[flow.words[before - 1].item.to_u64()].kind is .Close {
+                        word.is |= flow.words[before - 1].is & (SPLITS_BEHIND | SPLITS_MIN)
+                        flow.words[before - 1].is &= ~(SPLITS_BEHIND | SPLITS_MIN)
+                    }
+                }
+                flow.words.push(word)
+                continue
+            }
+            .Absolute => { flow.words.push(word); continue }
+            .Text | .Break | .Atomic | .Block => {}
+        }
+        if item.kind is .Text && item.from == item.to { continue }
+        let wraps_here = if item.kind is .Text { item.wraps } else { wraps(d, holder_of(flow, item, owner)) }
+        if has_last {
+            let count = flow.words.len()
+            let before = flow.items[flow.words[last].item.to_u64()].kind
+            let on_space = item.kind is .Text && std.text.byte(flow.text, item.from.to_u64()) == 32
+            let after_box = before is .Atomic && on_space
+            // With `break-spaces` one can end between a box and a space, and between spaces.
+            let near_space = before is .Atomic && item.kind is .Text && white_space(d, item.node) is .BreakSpaces
+                || before is .Text && white_space(d, flow.items[flow.words[last].item.to_u64()].node) is .BreakSpaces && ends_in_space(flow.text[0..flow.words[last].to.to_u64()])
+            // A box in a `display: contents` element belongs to what's around that, unlike the text there.
+            if before is .Text && item.kind is .Atomic && wraps_here && flow.items[flow.words[last].item.to_u64()].inside == item.inside { wraps_near = true }
+            let stops_wrapping = on_space && closes_wrapping(d, flow, owner)
+            // A space that takes room everywhere can begin a line behind another space.
+            let behind_space = before is .Text && item.kind is .Text && keeps_every_space(d, item) && ends_in_space(flow.text[0..flow.words[last].to.to_u64()])
+            if stops_wrapping { wraps_near = true }
+            // No line ends in front of a space, except between a box and text that doesn't wrap, or where wrapping stops.
+            let can_end = may_break[item.from.to_u64()] & rule != 0 || after_box && !item.wraps || stops_wrapping || near_space || behind_space
+            // Or text that does, if the padding in between doesn't fit.
+            if after_box && wraps_near && item.wraps && item.to > item.from + 1 && collapses(white_space(d, item.node)) && flow.items[flow.words[count - 1].item.to_u64()].kind is .Open { flow.words[last].is |= ENDS_LONG }
+            if before is .Break | .Block {}
+            else if item.kind is .Break | .Block {
+                mark_check(mut flow, last, count)
+                let end = behind(flow, last, false)
+                if item.kind is .Block && wraps_near && end < count { flow.words[end - 1].is |= ENDS_FULL; flow.words[count - 1].is |= CHECK }
+            }
+            else if can_end && wraps_near && !ends_in_kept_space(flow, last) { mark_end(mut flow, last) }
+        }
+        // A block-level box is alone on its line, even when an element with padding begins right in front of it.
+        if item.kind is .Block && flow.words.len() > 0 { flow.words[flow.words.len() - 1].is |= MUST_END }
+        if item.kind is .Text { cut_item(d, mut flow, item, word, may_break) }
+        else {
+            word.is = if item.kind is .Atomic { SOLID } else { SOLID | MUST_END }
+            flow.words.push(word)
+        }
+        last = flow.words.len() - 1
+        if item.kind is .Text && !item.wraps && !ends_in_kept_space(flow, last) {
+            // Text of a `display: contents` element that doesn't wrap, in one that does.
+            let holder = holder_of(flow, item, owner)
+            if styler(d, item.node) != holder && wraps(d, holder) { flow.words[last].is |= splits_behind(d, holder) & ~SPLITS_MIN }
+        }
+        has_last = true
+        wraps_near = wraps_here
+        rule = break_rule(d, if item.kind is .Text { item.node } else { holder_of(flow, item, owner) })
+    }
+    if !has_last || flow.items[flow.words[last].item.to_u64()].kind is .Break | .Block { return }
+    mark_check(mut flow, last, flow.words.len())
+    if wraps_near && !ends_in_kept_space(flow, last) { mark_end(mut flow, last) }
+}
+
+/// Whether the last words are ends of elements, and text wraps in one of them but not around it.
+fn closes_wrapping(d: dom.Doc, flow: Flow, owner: u32) -> bool {
+    let k = flow.words.len()
+    while k > 0 {
+        k -= 1
+        let item = flow.items[flow.words[k].item.to_u64()]
+        if !(item.kind is .Close) { return false }
+        if wraps(d, item.node) && !wraps(d, holder_of(flow, flow.items[item.inside.to_u64() - 1], owner)) { return true }
+    }
+    false
+}
+
+fn ends_in_space(text: view str) -> bool { std.text.ends_with(text, " ") || std.text.ends_with(text, "\t") || std.text.ends_with(text, "\u{3000}") }
+
+/// Whether spaces always take room, wherever the line ends.
+fn keeps_every_space(d: dom.Doc, item: Item) -> bool { let mode = white_space(d, item.node); mode is .BreakSpaces || !collapses(mode) && !item.wraps }
+
+/// Whether the word is text that doesn't wrap and ends with a space. Then no line ends there, whatever follows.
+fn ends_in_kept_space(flow: Flow, word: u64) -> bool {
+    let w = flow.words[word]
+    let item = flow.items[w.item.to_u64()]
+    item.kind is .Text && !item.wraps && w.to > w.from && ends_in_space(flow.text[0..w.to.to_u64()])
+}
+
+/// Where the next line begins when one ends behind the word `last`: behind the ends of elements that follow, and behind
+/// elements without anything in them. Absolute boxes that follow directly stay too, if the line isn't too long.
+fn behind(flow: Flow, last: u64, takes_absolutes: bool) -> u64 {
+    let end = last + 1
+    while end < flow.words.len() {
+        let kind = flow.items[flow.words[end].item.to_u64()].kind
+        if !(kind is .Close) && !(takes_absolutes && kind is .Absolute) { break }
+        end += 1
+    }
+    let open: u32 = 0
+    for k in end..flow.words.len() {
+        match flow.items[flow.words[k].item.to_u64()].kind {
+            .Open => { open += 1 }
+            .Close => { if open > 0 { open -= 1 } }
+            _ => { break }
+        }
+        if open == 0 { end = k + 1 }
+    }
+    end
+}
+
+/// Allows a line to end between the word `last` and the end of what was collected so far.
+fn mark_end(mut flow: Flow, last: u64) {
+    let end = behind(flow, last, true)
+    flow.words[end - 1].is |= CAN_END
+    let long = behind(flow, last, false)
+    if long < end && flow.items[flow.words[last].item.to_u64()].wraps { flow.words[long - 1].is |= ENDS_LONG }
+    mark_check(mut flow, last, end)
+}
+
+fn mark_check(mut flow: Flow, last: u64, end: u64) {
+    let check = last
+    let counts = flow.words[last].space == 0.0
+    for k in last + 1..end {
+        match flow.items[flow.words[k].item.to_u64()].kind { .Close => { if counts { check = k } }, .Absolute => { counts = true }, _ => { break } }
+    }
+    flow.words[check].is |= CHECK
+}
+
+/// Tabs are measured in spaces of the block, whatever the font around them is.
+fn measure_tabs(mut l: Layout, d: dom.Doc, mut flow: Flow, owner: u32) needs { dom.Text } {
+    let face = face_of(d, owner)
+    let space = mark_of(mut l, Face { letter_spacing: 0.0, word_spacing: 0.0, ..face }, .Space).w
+    let step = space + face.letter_spacing + face.word_spacing
+    for k in 0..flow.words.len() {
+        if flow.words[k].is & TAB == 0 { continue }
+        let count = d.styles[styler(d, flow.items[flow.words[k].item.to_u64()].node).to_u64()].text.tab_size
+        flow.words[k].space = space / 2.0
+        flow.words[k].w = if count > 0.0 && step > 0.0 { min(count * step, LIMIT) } else { 0.0 }
+    }
+}
+
+/// Width of the start or end of an inline element: margin, border and padding on that side.
+fn tag_width(d: dom.Doc, item: Item, base: f32) -> f32 {
+    let s = d.styles[item.node.to_u64()]
+    if item.kind is .Open { margin(s, s.margin_left, base) + border_width(s.border_left) + max(px(s, s.padding_left, base), 0.0) }
+    else { margin(s, s.margin_right, base) + border_width(s.border_right) + max(px(s, s.padding_right, base), 0.0) }
+}
+
+fn has_edge(d: dom.Doc, item: Item) -> bool {
+    let s = d.styles[item.node.to_u64()]
+    if item.kind is .Open { border_width(s.border_left) != 0.0 || px(s, s.padding_left, 1.0) != 0.0 || margin(s, s.margin_left, 1.0) != 0.0 }
+    else { border_width(s.border_right) != 0.0 || px(s, s.padding_right, 1.0) != 0.0 || margin(s, s.margin_right, 1.0) != 0.0 }
+}
+
+fn tag_is_relative(d: dom.Doc, item: Item) -> bool {
+    let s = d.styles[item.node.to_u64()]
+    if item.kind is .Open { relative_size(s, s.margin_left) || relative(s, s.padding_left) } else { relative_size(s, s.margin_right) || relative(s, s.padding_right) }
+}
+
+/// The inline element or the block an item is directly in.
+fn holder_of(flow: Flow, item: Item, owner: u32) -> u32 { if item.inside == 0 { owner } else { flow.items[item.inside.to_u64() - 1].node } }
+
+/// Which of the bits that `breaks.find` returns counts for this text.
+fn break_rule(d: dom.Doc, n: u32) -> u8 {
+    match d.styles[styler(d, n).to_u64()].text.word_break { .BreakAll => layout.breaks.BREAK_ALL, .KeepAll => layout.breaks.KEEP_ALL, _ => layout.breaks.NORMAL }
+}
+
+/// Whether lines that are too long may end anywhere in such text.
+fn splits(t: dom.Inherited) -> u32 {
+    if t.overflow_wrap is .Anywhere || t.word_break is .BreakWord { SPLITS | SPLITS_MIN } else if t.overflow_wrap is .BreakWord { SPLITS } else { 0 }
+}
+
+fn splits_behind(d: dom.Doc, n: u32) -> u32 {
+    let t = splits(d.styles[n.to_u64()].text)
+    if t & SPLITS != 0 { (t & ~SPLITS) | SPLITS_BEHIND } else { 0 }
+}
+
+fn cut_item(d: dom.Doc, mut flow: Flow, item: Item, start: Word, may_break: Vec<u8>) {
+    let t = d.styles[styler(d, item.node).to_u64()].text
+    let mode = white_space(d, item.node)
+    let every_space = keeps_every_space(d, item)
+    let rule = break_rule(d, item.node)
+    let flags = SOLID
+    if item.wraps { flags |= splits(t) }
+    if !collapses(mode) && !every_space { flags |= HANGS }
+
+    let word = Word { is: flags, ..start }
+    let g = item.glyph
+    let at = item.from.to_u64()
+    let to = item.to.to_u64()
+    let x: f32 = 0.0
+    let in_spaces = false
+    while at < to {
+        let c = std.text.decode_char(flow.text, at)
+        let code: u32 = c.c
+        let wide = code == 0x3000 && item.wraps
+        let space = code == 32 || wide
+        let begins = at.to_u32() > word.from
+        let split = begins && item.wraps && (may_break[at] & rule != 0 || every_space && in_spaces)
+        let space_first = begins && word.from == item.from && word.w == 0.0 && in_spaces && collapses(mode) && word.is & HANGS_WIDE == 0
+        if split || space_first && !item.wraps || begins && (code == 9 || word.is & TAB != 0) {
+            if split { word.is |= CAN_END | CHECK }
+            if space_first { word.is |= SPACE_FIRST }
+            word.to = at.to_u32()
+            word.glyph_to = g
+            flow.words.push(word)
+            word = Word { item: word.item, from: at.to_u32(), glyph: g, at: x, is: flags }
+            in_spaces = false
+        }
+        if code == 9 { word.is |= TAB; flow.is |= HAS_TABS }
+        // Glyphs of this character. A ligature's all belong to its first one.
+        let w: f32 = 0.0
+        while g < item.glyph_to && flow.glyphs[g.to_u64()].at.to_u64() < at + c.len {
+            w += flow.glyphs[g.to_u64()].advance
+            if flow.glyphs[g.to_u64()].font != item.face.font { word.is |= FALLBACK }
+            g += 1
+        }
+        x += w
+        if space && !every_space { word.space += w; in_spaces = true; if wide { word.is |= HANGS | HANGS_WIDE } }
+        else {
+            word.w += word.space + w
+            word.space = 0.0
+            in_spaces = space || code == 9
+            word.is = word.is & ~(HANGS | HANGS_WIDE) | flags & HANGS
+        }
+        if code == 0xAD { word.is |= HYPHEN } else { word.is &= ~HYPHEN }
+        at += c.len
+    }
+    word.to = item.to
+    word.glyph_to = g
+    // Nothing but a space.
+    if word.from == item.from && word.w == 0.0 && in_spaces && collapses(mode) && !item.wraps { word.is |= SPACE_FIRST }
+    flow.words.push(word)
+}

@@ -1,0 +1,76 @@
+namespace core
+
+fn change(mut s: Store, path: str, value: str, splice: Option<Splice>) -> str {
+    let done = false
+    try { done = s.fulfil(read_wish(path, value, splice)?)? } catch { Refused { why } => return why }
+    if done { "changed" } else { "the same" }
+}
+fn set(mut s: Store, path: str, value: str) -> str { change(mut s, path, value, .None) }
+fn splice(mut s: Store, path: str, index: u64, remove: u64, items: str) -> str { change(mut s, path, items, .Some(Splice { index, remove })) }
+fn sent(mut s: Store) -> str { std.text.from_utf8_lossy(s.take_changes()) }
+
+test "changes are sent once, in their last version" {
+    let s = Store.new(test_contract()?)
+    assert set(mut s, "volume", "0.5") == "changed"
+    assert set(mut s, "volume", "0.6") == "changed"
+    assert sent(mut s) == r#"{"t":"set","p":"volume","v":0.6}"#
+    assert set(mut s, "volume", "0.60") == "the same"
+    assert sent(mut s) == ""
+    let _ = set(mut s, "tracks", r#"[{"id":"a","liked":false},{"id":"b","liked":false},{"id":"c","liked":false}]"#)
+    let _ = set(mut s, "tracks[1].liked", "true")
+    assert sent(mut s) == r#"{"t":"set","p":"tracks","v":[{"id":"a","liked":false},{"id":"b","liked":true},{"id":"c","liked":false}]}"#
+    let _ = set(mut s, "tracks[1].liked", "false")
+    let _ = set(mut s, "tracks[2].liked", "true")
+    let _ = set(mut s, "tracks[1].liked", "true")
+    let _ = set(mut s, "tracks[1].liked", "false")
+    assert sent(mut s) == r#"{"t":"batch","m":[{"t":"set","p":"tracks[1].liked","v":false},{"t":"set","p":"tracks[2].liked","v":true}]}"#
+    // After a splice the same path is another item.
+    let _ = set(mut s, "tracks[1].liked", "true")
+    let _ = splice(mut s, "tracks", 0, 1, "[]")
+    let _ = set(mut s, "tracks[1].liked", "false")
+    assert sent(mut s) == r#"{"t":"batch","m":[{"t":"set","p":"tracks[1].liked","v":true},{"t":"splice","p":"tracks","i":0,"n":1,"v":[]},{"t":"set","p":"tracks[1].liked","v":false}]}"#
+    // A value replaces what was set inside it before.
+    let _ = set(mut s, "tracks[0].liked", "false")
+    let _ = set(mut s, "tracks[0]", r#"{"id":"z"}"#)
+    assert sent(mut s) == r#"{"t":"set","p":"tracks[0]","v":{"id":"z"}}"#
+}
+
+test "a UI only gets paths it can read" {
+    let s = Store.new(test_contract()?)
+    let _ = set(mut s, "scores", r#"{"a.b":1,"x":{"y.z":{"n":1}}}"#)
+    let _ = sent(mut s)
+    assert set(mut s, r#"scores["a.b"]"#, "2") == "changed"
+    assert sent(mut s) == r#"{"t":"set","p":"scores","v":{"a.b":2,"x":{"y.z":{"n":1}}}}"#
+    assert set(mut s, r#"scores.x["y.z"].n"#, "2") == "changed"
+    assert sent(mut s) == r#"{"t":"set","p":"scores.x","v":{"y.z":{"n":2}}}"#
+}
+
+test "mistakes are explained" {
+    let s = Store.new(test_contract()?)
+    assert set(mut s, "nope", "1") == "the contract has no data called 'nope'"
+    assert set(mut s, "volume", "1,") == "volume: unexpected text after the value at byte 1"
+    assert set(mut s, "a..b", "1") == "'a..b' isn't a path"
+    assert set(mut s, "tracks[0]", "1") == "'tracks' has no value yet, so nothing inside it can be changed"
+    let _ = set(mut s, "tracks", "[{}]")
+    assert set(mut s, "tracks[1]", "1") == "'tracks[1]' isn't an existing item"
+    assert set(mut s, "tracks[1].x", "1") == "tracks has only 1 items"
+    assert set(mut s, "tracks[0].a.b", "1") == "tracks[0] has no 'a'"
+    assert splice(mut s, "tracks", 2, 0, "[]") == "'tracks' has only 1 items"
+    assert splice(mut s, "tracks", 0, 2, "[]") == "'tracks' has only 1 items"
+    assert splice(mut s, "tracks", 0, 0, "{}") == "the new items must be an array"
+    assert s.never_set() == "currentId, volume, repeat, scores"
+}
+
+test "a UI that slept catches up" {
+    let s = Store.new(test_contract()?)
+    let _ = set(mut s, "volume", "1")
+    let _ = set(mut s, "tracks", "[]")
+    let _ = sent(mut s)
+    let slept = s.version
+    assert std.text.from_utf8_lossy(s.catch_up(slept)) == ""
+    let _ = set(mut s, "volume", "2")
+    let _ = sent(mut s)
+    let _ = set(mut s, "volume", "3")
+    let _ = sent(mut s)
+    assert std.text.from_utf8_lossy(s.catch_up(slept)) == r#"{"t":"set","p":"volume","v":3}"#
+}

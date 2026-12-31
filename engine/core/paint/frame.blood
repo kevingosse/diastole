@@ -1,0 +1,154 @@
+/// One finished frame: the arrays of `dia_frame` in engine/include/dia_gpu.h, field for field. That header explains
+/// every value. `frame_tests.blood` checks that both stay the same.
+namespace paint
+
+
+/// `simd<f16, 4>`, half floats, is for radii and colours.
+pub const NONE4: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+pub const NONE4H: simd<f16, 4> = std.simd.f32x4.to_f16(std.simd.f32x4.splat(0.0))
+
+@inline(always) pub fn f4(x: f32, y: f32, z: f32, w: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([x, y, z, w]) }
+@inline(always) pub fn all(x: f32) -> simd<f32, 4> { std.simd.f32x4.splat(x) }
+@inline(always) pub fn halves(v: simd<f32, 4>) -> simd<f16, 4> { std.simd.f32x4.to_f16(v) }
+@inline(always) pub fn half_color(c: dom.Color) -> simd<f16, 4> { halves(f4(c.r, c.g, c.b, c.a)) }
+
+// dia_kind
+pub const BOX: u32 = 0
+pub const SHADOW: u32 = 1
+pub const INSET: u32 = 2
+pub const GLYPH: u32 = 3
+pub const MASK: u32 = 4
+pub const IMAGE: u32 = 5
+pub const ARC: u32 = 6
+pub const LINE: u32 = 7
+// Flags above the kind.
+pub const DASHED: u32 = 0x100
+pub const DOTTED: u32 = 0x200
+pub const DOUBLE: u32 = 0x400
+pub const SIDE_TOP: u32 = 0x1000
+pub const SIDE_RIGHT: u32 = 0x2000
+pub const SIDE_BOTTOM: u32 = 0x4000
+pub const SIDE_LEFT: u32 = 0x8000
+pub const NO_FILL: u32 = 0x1_0000
+pub const COLOR_PAGE: u32 = 0x2_0000
+pub const NO_AA: u32 = 0x4_0000
+
+@derive(Copy) @repr(C) pub struct Inst {
+    pub rect: simd<f32, 4> = NONE4, pub a: simd<f32, 4> = NONE4, pub b: simd<f32, 4> = NONE4
+    pub rx: simd<f16, 4> = NONE4H, pub ry: simd<f16, 4> = NONE4H, pub color: simd<f16, 4> = NONE4H, pub color2: simd<f16, 4> = NONE4H
+    pub kind: u32 = 0, pub xform: u32 = 0, pub clip: u32 = 0, pub paint: u32 = 0
+    pub opacity: f32 = 1.0, pub pad0: u32 = 0, pub pad1: u32 = 0, pub pad2: u32 = 0
+}
+
+@derive(Copy, Eq) @repr(C) pub struct Xform { pub m: dom.Affine = dom.Affine {}, pub pad0: f32 = 0.0, pub pad1: f32 = 0.0 }
+
+pub const CLIP_BOX: u32 = 0
+pub const CLIP_POLYGON: u32 = 1
+pub const CLIP_MASK: u32 = 2
+pub const EVEN_ODD: u32 = 0x8000_0000
+
+@derive(Copy) @repr(C) pub struct ClipShape {
+    pub inverse: dom.Affine = dom.Affine {}, pub kind: u32 = 0, pub parent: u32 = 0
+    pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0
+    pub rx: simd<f16, 4> = NONE4H, pub ry: simd<f16, 4> = NONE4H
+    pub first: u32 = 0, pub count: u32 = 0
+    pub u: f32 = 0.0, pub v: f32 = 0.0
+    pub pad0: f32 = 0.0, pub pad1: f32 = 0.0, pub pad2: f32 = 0.0, pub pad3: f32 = 0.0
+}
+
+pub const LINEAR: u32 = 1
+pub const RADIAL: u32 = 2
+pub const CONIC: u32 = 3
+pub const REPEATING: u32 = 1
+pub const OKLAB: u32 = 2
+
+/// Inside a `Drawing`, `pad0` is 1 if the gradient belongs to an instance with a transform of its own.
+@derive(Copy) @repr(C) pub struct GradientPaint {
+    pub kind: u32 = 0, pub flags: u32 = 0, pub first: u32 = 0, pub count: u32 = 0
+    pub p: simd<f32, 4> = NONE4, pub tile: simd<f32, 4> = NONE4
+    pub gap_x: f32 = 0.0, pub gap_y: f32 = 0.0, pub pad0: f32 = 0.0, pub pad1: f32 = 0.0
+}
+
+/// The colour is premultiplied.
+@derive(Copy) @repr(C) pub struct ColorStop { pub color: simd<f32, 4> = NONE4, pub at: f32 = 0.0, pub pad0: f32 = 0.0, pub pad1: f32 = 0.0, pub pad2: f32 = 0.0 }
+
+pub const BLEND_NORMAL: u32 = 0
+pub const BLEND_MULTIPLY: u32 = 1
+pub const BLEND_SCREEN: u32 = 2
+pub const BLEND_PLUS_LIGHTER: u32 = 16
+pub const BLEND_DEST_IN: u32 = 17
+pub const BLEND_DEST_OUT: u32 = 18
+pub const BLEND_XOR: u32 = 19
+pub const BLEND_SOURCE_OUT: u32 = 20
+
+pub const DRAW: u32 = 0
+pub const PUSH: u32 = 1
+pub const POP: u32 = 2
+pub const BACKDROP: u32 = 3
+
+@derive(Copy) @repr(C) pub struct Cmd {
+    pub op: u32 = 0, pub first: u32 = 0, pub count: u32 = 0, pub blend: u32 = 0
+    pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0
+    pub opacity: f32 = 1.0, pub clip: u32 = 0, pub pad0: u32 = 0, pub pad1: u32 = 0
+}
+
+fn Cmd.over(c: Cmd, b: Bounds) -> Cmd { Cmd { x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0, ..c } }
+
+pub const BLUR: u32 = 0
+pub const COLOR_MATRIX: u32 = 1
+pub const DROP_SHADOW: u32 = 2
+pub const SHEET: u32 = 3
+
+@derive(Copy) @repr(C) pub struct FilterStep {
+    pub kind: u32 = 0, pub sigma: f32 = 0.0, pub dx: f32 = 0.0, pub dy: f32 = 0.0
+    pub m: [f32; 20] = [0.0; 20]
+}
+
+/// The same after a transform: offsets turn with it, and a blur grows.
+fn FilterStep.through(f: FilterStep, m: dom.Affine) -> FilterStep {
+    FilterStep { sigma: f.sigma * size_of(m), dx: f.dx * m.a + f.dy * m.c, dy: f.dx * m.b + f.dy * m.d, ..f }
+}
+
+pub struct Frame {
+    pub width: u32 = 0, pub height: u32 = 0
+    pub insts: Vec<Inst> = [], pub xforms: Vec<Xform> = [], pub clips: Vec<ClipShape> = [], pub paints: Vec<GradientPaint> = []
+    pub stops: Vec<ColorStop> = [], pub points: Vec<dom.Point> = [], pub cmds: Vec<Cmd> = [], pub filters: Vec<FilterStep> = []
+    /// What changed since the frame before, in device pixels. A width of 0 means everything, a negative one nothing.
+    pub damage: dom.Rect = dom.Rect {}
+}
+
+/// Entry 0 of the tables means "none" (or, for transforms, "device pixels").
+pub fn Frame.clear(mut f: Frame, width: u32, height: u32) {
+    f.width = width
+    f.height = height
+    f.insts.clear()
+    f.xforms.clear()
+    f.clips.clear()
+    f.paints.clear()
+    f.stops.clear()
+    f.points.clear()
+    f.cmds.clear()
+    f.filters.clear()
+    f.xforms.push(Xform {})
+    f.clips.push(ClipShape {})
+    f.paints.push(GradientPaint {})
+}
+
+/// The colour of the lowest box that fills the window, or of the end of its gradient. Transparent if there is none.
+pub fn Frame.page_color(f: Frame) -> simd<f32, 4> {
+    for i in 0..std.num.min(f.insts.len(), 4) {
+        let b = f.insts[i]
+        let m = f.xforms[b.xform.to_u64()].m
+        let fills = b.kind & 0xff == BOX && b.kind & NO_FILL == 0 && b.clip == 0 && m.a == 1.0 && m.d == 1.0 && b.rect.lane(0) + m.e <= 0.0 && b.rect.lane(1) + m.f <= 0.0
+            && b.rect.lane(0) + m.e + b.rect.lane(2) >= f.width.to_f32() && b.rect.lane(1) + m.f + b.rect.lane(3) >= f.height.to_f32()
+        if !fills { continue }
+        let c = b.color.to_f32()
+        if b.paint != 0 {
+            let g = f.paints[b.paint.to_u64()]
+            if g.count == 0 || g.flags & OKLAB != 0 { continue }
+            c = f.stops[(g.first + g.count - 1).to_u64()].color
+        }
+        if c.lane(3) >= 0.99 { return c }
+    }
+    NONE4
+}

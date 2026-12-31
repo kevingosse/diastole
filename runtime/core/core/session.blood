@@ -1,0 +1,1360 @@
+/// The heart of the runtime: which UI is on screen, how a new one replaces it, and how the old one comes back.
+///
+/// Session is a state machine. It never waits and has no thread. Events come in through its functions. What the host has to
+/// do about them collects in `effects`, and the host does it after the call. One alarm covers every time limit.
+namespace core
+
+/// Time limits in ms, see docs/architecture.md. For a surface, before its script begins:
+const CREATE_MS: f64 = 30000.0
+const HELLO_MS: f64 = 5000.0
+/// After an error while loading, hello isn't likely to come any more.
+const LOAD_ERROR_MS: f64 = 250.0
+/// For the state of the UI on screen. During a swap that only delays the new one, and a lost state would be worse.
+const STATE_MS: f64 = 2000.0
+const MOUNT_MS: f64 = 3000.0
+const PAINT_MS: f64 = 3000.0
+/// For a sleeping UI to paint again, before its package is loaded instead.
+const WAKE_MS: f64 = 1000.0
+const CAPTURE_MS: f64 = 10000.0
+const PING_MS: f64 = 1000.0
+/// Pings in a row.
+const MOST_MISSED: u64 = 3
+/// A healthy browser process answers in 1 ms, whatever its pages do.
+const SLOW_MS: f64 = 1000.0
+const HUNG_MS: f64 = 3000.0
+/// How long a covered UI stays in place, in case the system is a frame behind.
+const SETTLE_MS: f64 = 100.0
+/// After that, for what the user did with it until then.
+const FINISH_MS: f64 = 2000.0
+/// UIs on their way out. More than one only when they're replaced very quickly.
+const MOST_LEAVING: u64 = 4
+const STANDBY_MS: f64 = 30000.0
+/// After this long on screen, a UI counts as running well.
+const GOOD_MS: f64 = 3000.0
+/// Between two presses of the reserved key.
+const TWICE_MS: f64 = 2000.0
+
+/// For the built-in UI, and for a browser that keeps ending.
+const MOST_TRIES: u64 = 3
+/// Between two tries.
+const LONGEST_PAUSE_MS: f64 = 30000.0
+
+/// What a UI may send. In one second it's far more than any real one needs, but too little to keep the app's thread busy.
+const MOST_MESSAGES: u64 = 5000
+const MOST_BYTES: u64 = 64 << 20
+const LARGEST_MESSAGE: u64 = 16 << 20
+const MOST_OPEN_CALLS: u64 = 1000
+const MOST_HELD_CALLS: u64 = 1000
+
+const MOST_LOG_LINES: u64 = 1000
+const LONGEST_LOG_TEXT: u64 = 4000
+
+const HANGS: str = "it blocked the browser process, maybe with requests in an endless loop"
+
+pub const NEVER: f64 = std.f64.INFINITY
+const LONG_AGO: f64 = std.f64.NEG_INFINITY
+
+// ---- what the host does --------------------------------------------------------------------------------------------
+
+/// number() is what the C interface calls them.
+@derive(Copy, Eq) pub enum Do {
+    /// Starts a UI that nobody sees yet, in a process or script engine of its own. `flag`: our own engine may draw it.
+    /// `number`: a UI that has the same package, or 0. Then `text` is the package and `more` its table of contents.
+    Create
+    Destroy
+    /// Ends its script at once, but keeps its place on screen until something else is there.
+    Stop
+    /// `text` is a message to the UI.
+    Send
+    /// Gives the UI the shared memory with the streams.
+    Streams
+    /// Once the browser has answered: `browser_answered(number)`.
+    AskBrowser
+    /// Once everything the UI has done so far is ready to be on screen: `painted(ui, number)`.
+    AfterPaint
+    /// `flag`: awake or asleep.
+    Awake
+    /// Writes a picture to the file `text`, then `captured(number)`.
+    Capture
+    /// Watches the frames for `value` ms, then `measured(number)`.
+    Measure
+    /// Puts the UI in front of `number`, which is 0 at the start, in one step: no frame may show neither of them.
+    Show
+    /// The browser hangs. End it. No surface in it works after that, but new ones do.
+    EndBrowser
+    /// `tick()` at the time `value`. There is only one alarm.
+    Alarm
+    /// An event for the app: `ui` is its type, `number` the call's id, `text` the name and `more` the JSON.
+    Emit
+    /// `text` is a line for the client `number` of the control pipe.
+    Answer
+    /// After `value` ms, `usage(number)`.
+    AskUsage
+}
+pub fn Do.number(d: Do) -> u32 {
+    match d {
+        .Create => 1, .Destroy => 2, .Stop => 3, .Send => 4, .Streams => 5, .AskBrowser => 6, .AfterPaint => 7, .Awake => 8
+        .Capture => 9, .Measure => 10, .Show => 11, .EndBrowser => 12, .Alarm => 13, .Emit => 14, .Answer => 15, .AskUsage => 16
+    }
+}
+pub struct Effect { pub what: Do, pub flag: bool = false, pub ui: u64 = 0, pub number: u64 = 0, pub value: f64 = 0.0, pub text: Vec<u8> = [], pub more: Vec<u8> = [] }
+
+pub const EVENT_CALL: u64 = 1
+pub const EVENT_SWAPPED: u64 = 2
+pub const EVENT_REJECTED: u64 = 3
+pub const EVENT_ROLLED_BACK: u64 = 4
+pub const EVENT_LOG: u64 = 5
+struct Event { kind: u64, call_id: u64 = 0, name: str = "", json: Vec<u8> }
+
+/// What is gone when a surface is lost.
+@derive(Copy, Eq) pub enum Loss {
+    /// Only this one: its process ended, or couldn't be started.
+    Surface
+    /// The browser, and every surface in it.
+    Browser
+    /// Our own engine: it can't draw anything on this PC.
+    Engine
+}
+
+// ---- the state -----------------------------------------------------------------------------------------------------
+
+/// A time limit for somebody else's answer.
+@derive(Copy) struct Deadline { at: f64 = NEVER, ms: f64 = 0.0, extended: bool = false }
+
+fn after(now: f64, ms: f64) -> Deadline { Deadline { at: now + ms, ms } }
+
+/// If one looks much too late, the app's own thread was busy, and the answer may be waiting right behind this call. So
+/// nobody is blamed, and the time starts again. Once: a UI can keep that thread busy, too.
+fn Deadline.is_over(mut d: Deadline, now: f64) -> bool {
+    if now < d.at { return false }
+    if d.extended || now - d.at <= d.ms / 5.0 { return true }
+    d.at = now + d.ms
+    d.extended = true
+    false
+}
+
+/// How much a UI asks of the app's thread.
+struct Meter { second_began: f64 = 0.0, messages: u64 = 0, bytes: u64 = 0 }
+
+fn Meter.is_too_much(mut m: Meter, bytes: u64, now: f64) -> bool {
+    if now - m.second_began >= 1000.0 { m = Meter { second_began: now } }
+    m.bytes += bytes
+    m.messages += 1
+    m.messages > MOST_MESSAGES || m.bytes > MOST_BYTES
+}
+
+@derive(Copy, Eq) enum Phase {
+    /// The surface is being set up.
+    Creating
+    /// Waiting for hello.
+    Loading
+    /// Waiting for the old UI's state.
+    Asking
+    /// Waiting for mounted.
+    Mounting
+    /// Waiting for its first frame, or the first one after it slept.
+    Painting
+    /// On screen.
+    Live
+    /// Just covered by another one, and maybe still at work on the user's last clicks.
+    Leaving
+    /// Asleep, ready to come back.
+    Standby
+}
+
+/// One UI, from the first try to load it until it's gone.
+struct Ui {
+    serial: u64, builtin: bool
+    /// Without its bytes once it has been on screen. The host has them.
+    package: Package
+    phase: Phase = .Creating
+    in_browser: bool = false
+    /// The last view state we know of, as JSON: at first the one it started with. Nothing before that.
+    state: Vec<u8> = []
+    awake: bool = true
+    /// Gets every data change.
+    synced: bool = false
+    /// Of the data it knows.
+    version: u64 = 0
+    /// Commands it called before it was on screen.
+    held: Vec<Event> = []
+    /// Commands that wait for the app's answer.
+    open_calls: u64 = 0
+    load_error: str = ""
+    /// When its script could start.
+    began: f64 = NEVER
+    ping_open: bool = false
+    missed: u64 = 0
+    ping: u64 = 0
+    meter: Meter = Meter {}
+}
+
+@derive(Copy, Eq) pub enum JobKind { Launch, Push, Back, Reset, Restart }
+
+/// Who wants to hear how a request ended: a client of the control pipe, or nobody. `id`: its own name for the request, as JSON.
+pub struct Asker { pub client: u64 = 0, pub id: Vec<u8> = [] }
+
+/// `path` for Push, `why` for Back and Reset. `without_state`: the UI failed with the old view state already.
+/// `at_once`: the user is in trouble, so the old UI doesn't get to finish anything.
+pub struct Job { pub kind: JobKind, pub path: str = "", pub why: str = "", pub asker: Asker = Asker {}, pub without_state: bool = false, pub at_once: bool = false }
+
+/// A covered UI. With `may_finish` it can still call the app. It's done when it has answered two pings in a row and hasn't
+/// called anything before either: the clicks of a busy web view may come after its answer, and WebKit even hands them over one
+/// by one, so that a ping gets in between. At `last` its time is over.
+@derive(Copy) struct Leaver { ui: u64, may_finish: bool, deadline: Deadline, last: f64, asked: bool = false, called: bool = false, quiet: u64 = 0 }
+
+/// What is left to do as soon as a UI is on screen. `old`: the one before.
+struct Arrival { over: Swap, old: u64, old_runs: bool }
+
+struct Swap {
+    job: Job = Job { kind: .Launch }
+    began: f64 = 0.0
+    /// Its id is empty until one was read.
+    package: Package = no_package()
+    builtin: bool = false
+    /// The old UI was still there.
+    woken: bool = false
+    state: Vec<u8> = no_state()
+    /// The state comes from the UI on screen.
+    ask_live: bool = false
+    state_reset: bool = false
+    /// What the new UI logged while starting.
+    log: Vec<Json> = []
+    /// The new UI, or 0.
+    next: u64 = 0
+    deadline: Deadline = Deadline {}
+}
+
+/// How a request to change the UI ended. `reason`: why it was refused, or why the UI went back. `package`: the UI on screen
+/// now. `state_reset`: there was an old view state, but the new UI started without it.
+pub struct Outcome { pub swapped: bool, pub reason: str, pub package: str, pub ms: f64, pub state_reset: bool = false, pub log: Vec<Json> = [] }
+
+/// What the UI on screen was asked for and hasn't delivered yet.
+struct Request { number: u64, ui: u64, deadline: Deadline, needs_frames: bool, asker: Asker, want: Want }
+enum Want { State, Picture { path: str }, Frames { cpu: f64, memory: f64, asleep: bool } }
+
+pub struct LogLine { pub number: u64, pub level: str, pub text: str, pub package: str, pub at: f64 }
+struct Remembered { key: str, state: Vec<u8> }
+
+pub struct Session {
+    /// The box with the Desk.
+    desk: u64
+    contract: Contract
+    library: Library
+    builtin_ui: str
+    app_id: str
+    /// Begin with the built-in UI, whatever was on screen last time.
+    fresh: bool
+    /// Our own engine may draw UIs that bring a part for it.
+    use_engine: bool
+    /// Milliseconds on a clock that only runs while the PC is awake. The same during a whole call.
+    pub now: f64 = 0.0
+    pub effects: Vec<Effect> = []
+
+    jobs: Vec<Job> = []
+    /// Every UI there is. The others name them by their serial number, 0 means none.
+    uis: Vec<Ui> = []
+    swapping: bool = false
+    swap: Swap = Swap {}
+    arrival: Option<Arrival> = .None
+    live: u64 = 0
+    /// The one that was covered last is at the end.
+    leaving: Vec<Leaver> = []
+    standby: u64 = 0
+    trash: Vec<u64> = []
+
+    closed: bool = false
+    visible: bool = true
+    live_failed: bool = false
+    live_failure: str = ""
+    builtin_failures: u64 = 0
+    retries: u64 = 0
+    last_retry: f64 = LONG_AGO
+    /// Waits for its next chance while nothing is on screen. Any other UI that makes it there puts an end to this.
+    retry: Option<Job> = .None
+    retry_at: f64 = NEVER
+    /// Every UI up to this one that was in a browser went away with it.
+    lost_serial: u64 = 0
+
+    /// The browser was asked something then, and hasn't answered yet.
+    asked_at: f64 = NEVER
+    asked_through: u64 = 0
+    asked_number: u64 = 0
+    /// It took long for an answer lately.
+    slow_since: f64 = NEVER
+    slow_until: f64 = LONG_AGO
+    /// A UI went away, and the browser hasn't answered since. If it hangs now, that may be because of work the UI left behind.
+    leftovers: bool = false
+    /// The last tick for the UI on screen came late.
+    was_behind: bool = false
+    last_rescue: f64 = LONG_AGO
+    serial: u64 = 0
+
+    standby_until: f64 = NEVER
+    good_at: f64 = NEVER
+    next_ping: f64 = NEVER
+
+    /// The last view state of UIs one can go back to.
+    states: Vec<Remembered> = []
+
+    requests: Vec<Request> = []
+    request_number: u64 = 0
+    perfs: Vec<Perf> = []
+
+    log: Vec<LogLine> = []
+    log_number: u64 = 0
+}
+
+pub fn no_package() -> Package { Package { id: "", name: "", created: "", contract: "", uses: Uses {}, files: [], bytes: [] } }
+fn no_state() -> Vec<u8> { std.bytes.of_str("null") }
+
+/// An empty state can't be the reason why a UI fails, and one that hasn't started yet has none.
+fn has_content(state: [u8]) -> bool { state.len != 0 && state != b"null" && state != b"{}" }
+
+fn again_after(pause: f64) -> str { if pause == 0.0 { ", trying again" } else { ", trying again in ${(pause / 1000.0).round().to_u64()} s" } }
+
+fn shorten(text: str) -> str {
+    if text.len <= LONGEST_LOG_TEXT { return text.clone() }
+    let bytes: [u8] = text
+    let end = LONGEST_LOG_TEXT
+    while end > 0 && bytes[end] & 0xC0 == 0x80 { end -= 1 }  // not in the middle of a character
+    "${text[0..end]} [cut off]"
+}
+
+fn rounded(value: f64, steps: f64) -> f64 { (value * steps).round() / steps }
+
+pub fn Session.new(desk: u64, move contract: Contract, move library: Library, move builtin_ui: str, move app_id: str, fresh: bool, use_engine: bool) -> Session {
+    Session { desk, contract, library, builtin_ui, app_id, fresh, use_engine }
+}
+
+// ---- helpers -------------------------------------------------------------------------------------------------------
+
+/// Where a UI is in the list. Only for one that exists.
+fn Session.at(s: Session, serial: u64) -> u64 { s.uis.find_index({ u => u.serial == serial }) ?? s.uis.len() }
+
+fn Session.ask(mut s: Session, what: Do, ui: u64) { s.effects.push(Effect { what, ui }) }
+fn Session.send(mut s: Session, ui: u64, move text: Vec<u8>) { s.effects.push(Effect { what: .Send, ui, text }) }
+fn Session.emit(mut s: Session, move e: Event) {
+    s.effects.push(Effect { what: .Emit, ui: e.kind, number: e.call_id, text: std.bytes.of_str(e.name), more: e.json })
+}
+fn reason(why: str) -> Vec<u8> { object([member("reason", Json.of(why))]).to_bytes() }
+
+/// Dead, because its browser ended.
+fn Session.is_gone(s: Session, ui: u64) -> bool { ui <= s.lost_serial && s.uis[s.at(ui)].in_browser }
+fn Session.live_runs(s: Session) -> bool { s.live != 0 && !s.live_failed && !s.is_gone(s.live) }
+fn Session.is_in_browser(s: Session, ui: u64) -> bool { ui != 0 && s.uis[s.at(ui)].in_browser }
+
+fn Session.write_log(mut s: Session, level: str, text: str, who: u64 = 0) {
+    let text = shorten(text)
+    if who != 0 && s.swapping && s.swap.next == who && s.swap.log.len() < 200 {
+        s.swap.log.push(object([member("l", Json.of(level)), member("m", Json.of(text))]))
+    }
+    s.emit(Event { kind: EVENT_LOG, name: level.clone(), json: quoted(text) })
+    s.log_number += 1
+    let package = if who != 0 { s.uis[s.at(who)].package.id.clone() } else { "" }
+    s.log.push(LogLine { number: s.log_number, level: level.clone(), text, package, at: s.now })
+    // Not one by one: that would move all others each time.
+    if s.log.len() >= 2 * MOST_LOG_LINES {
+        let first = s.log_number - MOST_LOG_LINES
+        s.log.retain { l => l.number > first }
+    }
+}
+
+// ---- requests ------------------------------------------------------------------------------------------------------
+
+/// Brings up the first UI.
+pub fn Session.launch(mut s: Session) { s.jobs.push(Job { kind: .Launch }) }
+
+/// Replaces the UI with the package at `path`.
+pub fn Session.push(mut s: Session, path: str, move asker: Asker) { s.jobs.push(Job { kind: .Push, path: path.clone(), asker }) }
+
+/// Back to the UI before this one. False if there is none.
+pub fn Session.rollback(mut s: Session, why: str, move asker: Asker) -> bool {
+    // A push that hasn't finished may still become the UI to go back from.
+    if s.library.back.is_empty() && !s.swapping && s.jobs.is_empty() { return false }
+    s.jobs.push(Job { kind: .Back, why: why.clone(), asker })
+    true
+}
+
+/// Back to the UI that comes with the app.
+pub fn Session.reset(mut s: Session, why: str, move asker: Asker) { s.jobs.push(Job { kind: .Reset, why: why.clone(), asker }) }
+
+/// The reserved key: back once, or to the built-in UI if it's pressed twice.
+pub fn Session.rescue(mut s: Session) {
+    let twice = s.now - s.last_rescue < TWICE_MS
+    s.last_rescue = s.now
+    if s.swapping && (s.swap.job.kind == .Reset || (s.swap.job.kind == .Back && !twice)) { return }
+    // Someone is in trouble. Whatever is going on has to wait for the next request.
+    let why = "the reserved key was pressed"
+    if s.swapping { s.abandon(why) }
+    let waiting = std.mem.take(mut s.jobs)
+    for job in waiting { s.refuse(Swap { began: s.now, job: job.clone() }, why) }
+    s.builtin_failures = 0
+    s.jobs.push(Job { kind: if twice { .Reset } else { .Back }, why, at_once: true })
+}
+
+/// The app is closing. If the UI was fine, it will be there next time.
+pub fn Session.close(mut s: Session) needs { Disk } {
+    if s.live_runs() && s.uis[s.at(s.live)].missed == 0 { s.library.mark_good() }
+    s.closed = true
+}
+
+/// A remark by the platform, for the log.
+pub fn Session.warn(mut s: Session, text: str) { s.write_log("warn", text) }
+
+// ---- turns ---------------------------------------------------------------------------------------------------------
+
+/// After every event: finished UIs go away, the next job begins, the alarm is set.
+pub fn Session.end_turn(mut s: Session) needs { Disk } {
+    if s.arrival is .Some(_) { return }  // the next turn follows at once
+    while !s.closed && !s.swapping && !s.jobs.is_empty() {
+        let .Some(job) = s.jobs.try_remove(0) else { break }
+        s.begin(job)
+    }
+    // What a UI was asked for goes with it.
+    let i: u64 = 0
+    while i < s.requests.len() {
+        if s.live_runs() && s.live == s.requests[i].ui { i += 1 } else { s.fail_request(i, "the UI was replaced meanwhile") }
+    }
+    if s.live_runs() {
+        let wanted = s.visible || s.requests.any { r => r.needs_frames }
+        let awake = s.uis[s.at(s.live)].awake
+        if wanted && !awake { s.wake(s.live) }
+        if !wanted && awake { s.sleep(s.live) }
+    }
+    let trash = std.mem.take(mut s.trash)
+    for ui in trash { s.ask(.Destroy, ui) }
+    if s.closed { return }
+    let next = s.standby_until.min(s.good_at).min(s.next_ping).min(if s.swapping { s.swap.deadline.at } else { s.retry_at })
+    for r in s.requests { next = next.min(r.deadline.at) }
+    for l in s.leaving { next = next.min(l.deadline.at) }
+    s.effects.push(Effect { what: .Alarm, value: next })
+}
+
+/// Takes a UI away. The host destroys it at the end of the turn.
+fn Session.discard(mut s: Session, ui: u64) {
+    if ui == 0 { return }
+    if ui == s.asked_through { s.asked_at = NEVER }  // its answer won't come any more
+    if s.is_in_browser(ui) && !s.is_gone(ui) { s.leftovers = true }
+    let _ = s.uis.try_remove(s.at(ui))
+    s.trash.push(ui)
+}
+fn Session.discard_standby(mut s: Session) { s.discard(std.mem.replace(mut s.standby, 0)) }
+fn Session.discard_next(mut s: Session) { s.discard(std.mem.replace(mut s.swap.next, 0)) }
+
+/// The alarm went off.
+pub fn Session.tick(mut s: Session) needs { Disk } {
+    let now = s.now
+    if s.swapping && s.swap.deadline.is_over(now) { s.next_is_late() }
+    if !s.swapping && now >= s.retry_at {
+        s.retry_at = NEVER
+        match move std.mem.replace(mut s.retry, .None) { .Some(job) => s.push_front(job), .None => {} }
+    }
+    if now >= s.next_ping { s.watch_live() }
+    if now >= s.good_at {
+        if s.live_runs() && s.uis[s.at(s.live)].missed == 0 {
+            s.good_at = NEVER
+            if s.uis[s.at(s.live)].builtin { s.builtin_failures = 0 }
+            s.library.mark_good()
+        } else {
+            s.good_at = now + PING_MS
+        }
+    }
+    let k: u64 = 0
+    while k < s.leaving.len() { if s.leaving[k].deadline.is_over(now) && s.settle(k) { continue } else { k += 1 } }
+    if now >= s.standby_until {
+        s.standby_until = NEVER
+        s.discard_standby()
+    }
+    let i: u64 = 0
+    while i < s.requests.len() {
+        if s.requests[i].deadline.is_over(now) { s.fail_request(i, "the UI didn't answer in time: its script is stuck, or very busy") } else { i += 1 }
+    }
+}
+
+fn Session.push_front(mut s: Session, move job: Job) { s.jobs.insert(0, job) catch { _ => {} } }
+
+// ---- a swap, from the start ----------------------------------------------------------------------------------------
+
+fn Session.begin(mut s: Session, move job: Job) needs { Disk } {
+    let kind = job.kind
+    let swap = Swap { began: s.now, job }
+    match kind {
+        .Push => {
+            let error = ""
+            swap.package = Disk.open_package(swap.job.path) catch { Refused { why } => { error = why; no_package() } }
+            if error.is_empty() { error = s.contract.missing_for(swap.package.uses) }
+            if !error.is_empty() { s.refuse(swap, error); return }
+            swap.ask_live = s.live_runs()
+            swap.state_reset = s.live != 0 && !swap.ask_live
+        }
+        .Restart => {
+            let live: view Ui = s.uis[s.at(s.live)]
+            swap.package = live.package.outline()
+            swap.builtin = live.builtin
+            swap.state = live.state.clone()
+        }
+        _ => {
+            let id = ""  // the built-in UI
+            if kind == .Launch && !s.fresh { id = s.library.choose_first() }
+            if kind == .Back && !s.library.back.is_empty() { id = s.library.previous() }
+            if kind == .Back {
+                // It may still be there: only just covered, or asleep.
+                let old: u64 = 0
+                let limit = WAKE_MS
+                let k = s.leaving.len()
+                if k != 0 && s.leaving[k - 1].may_finish && s.key_of(s.leaving[k - 1].ui) == id {
+                    if s.leaving.try_remove(k - 1) is .Some(l) { old = l.ui }
+                    limit = FINISH_MS  // it may have clicks to work on first
+                }
+                if old == 0 && s.standby != 0 && s.key_of(s.standby) == id {
+                    s.standby_until = NEVER
+                    old = std.mem.replace(mut s.standby, 0)
+                }
+                if old != 0 {
+                    s.swap = swap
+                    s.swapping = true
+                    s.bring_back(old, limit)
+                    return
+                }
+            }
+            swap.builtin = id.is_empty()
+            let error = ""
+            let read = if swap.builtin { Disk.open_package(s.builtin_ui) catch { Refused { why } => { error = why; no_package() } } } else {
+                s.library.read(id) catch { Refused { why } => { error = why; no_package() } }
+            }
+            swap.package = read
+            if error.is_empty() { error = s.contract.missing_for(swap.package.uses) }
+            if !error.is_empty() {
+                if swap.builtin {
+                    let why = "the built-in UI can't be used: $error"
+                    s.write_log("error", why)
+                    s.emit(Event { kind: EVENT_REJECTED, json: reason(why) })
+                    swap.package = no_package()
+                    s.refuse(swap, why)
+                    return
+                }
+                s.write_log("warn", "the UI $id can't come back: $error")
+                s.library.mark_bad(id, error)
+                s.push_front(swap.job)  // picks the one before
+                return
+            }
+            if kind == .Back { if s.states.find_index({ r => r.key == id }) is .Some(i) { swap.state = s.states[i].state.clone() } }
+        }
+    }
+    if swap.job.without_state {
+        swap.ask_live = false
+        swap.state = no_state()
+        swap.state_reset = true
+    }
+    s.swap = swap
+    s.swapping = true
+    s.create_next()
+}
+
+/// What the library and the states know a UI as: its id, or nothing for the built-in one.
+fn Session.key_of(s: Session, ui: u64) -> str {
+    let i = s.at(ui)
+    if s.uis[i].builtin { "" } else { s.uis[i].package.id.clone() }
+}
+
+fn Session.create_next(mut s: Session) {
+    s.serial += 1
+    s.swap.next = s.serial
+    s.uis.push(Ui { serial: s.serial, builtin: s.swap.builtin, package: s.swap.package.outline() })
+    // After a crash of the browser the package is the one on screen. The host has it, we haven't kept its bytes.
+    let twin = if s.swap.package.bytes.is_empty() { s.live } else { 0 }
+    s.effects.push(Effect {
+        what: .Create, ui: s.serial, flag: s.use_engine, number: twin, text: s.swap.package.bytes.clone(), more: s.swap.package.table()
+    })
+}
+
+/// The host has done it. `limit`: how long it may take until the UI starts loading. The very first one may have to wait for
+/// a browser.
+pub fn Session.created(mut s: Session, ui: u64, in_browser: bool, limit: f64) {
+    if !s.swapping || s.swap.next != ui { return }
+    let i = s.at(ui)
+    s.uis[i].in_browser = in_browser
+    // If the UI on screen uses the same browser, we hear of it when that hangs. So on a busy PC the new one can take its time.
+    let watched = in_browser && s.live_runs() && s.is_in_browser(s.live)
+    s.swap.deadline = after(s.now, if watched { CREATE_MS } else { limit })
+    if s.live_runs() { s.ask_browser(s.live) }
+}
+
+/// The old UI still exists, so it only has to learn what it missed and paint again.
+fn Session.bring_back(mut s: Session, old: u64, limit: f64) {
+    s.swap.woken = true
+    s.swap.next = old
+    let i = s.at(old)
+    s.swap.package = s.uis[i].package.outline()
+    s.swap.builtin = s.uis[i].builtin
+    s.uis[i].phase = .Painting
+    s.ask_browser(old)  // if it doesn't wake up, we want to know why
+    s.swap.deadline = after(s.now, limit)
+    s.wake(old)
+    s.ask(.AfterPaint, old)
+}
+
+/// Everything is set up and the UI's script starts loading.
+pub fn Session.loading(mut s: Session, ui: u64) {
+    if !s.swapping || s.swap.next != ui { return }
+    let i = s.at(ui)
+    if s.uis[i].phase != .Creating { return }
+    s.uis[i].phase = .Loading
+    s.uis[i].began = s.now
+    s.swap.deadline = after(s.now, HELLO_MS)
+    s.ask_browser(ui)
+}
+
+fn Session.start_next(mut s: Session, move state: Vec<u8>) {
+    let ui = s.swap.next
+    let missing = never_set(s.desk)
+    if !missing.is_empty() { s.write_log("warn", "the app hasn't set all its data yet: $missing") }
+
+    let kind = s.swap.job.kind
+    let why = match kind { .Push => "swap", .Back | .Reset => "rollback", _ => "launch" }
+    let start = std.bytes.of_str("{\"t\":\"start\",\"data\":")
+    // The copy of the data and the changes before it belong to the same moment. From here on both UIs get everything.
+    let update = take_update(s.desk, .None, mut start)
+    s.send_changes(update.changes, update.version)
+    start.push_str(",\"state\":")
+    start.push_bytes(state)
+    start.push_str(",\"reason\":\"$why\"}")
+
+    let i = s.at(ui)
+    s.uis[i].synced = true
+    s.uis[i].version = update.version
+    s.uis[i].state = state
+    s.uis[i].phase = .Mounting
+    s.swap.deadline = after(s.now, MOUNT_MS)
+    s.ask(.Streams, ui)
+    s.send(ui, start)
+}
+
+/// Everything the UI has done so far is ready to be on screen. `number` belongs to a request for a picture, or is 0.
+pub fn Session.painted(mut s: Session, ui: u64, number: u64) needs { Disk } {
+    if number == 0 {
+        if s.swapping && s.swap.next == ui { s.present() }
+        return
+    }
+    let .Some(i) = s.requests.find_index({ r => r.number == number }) else { return }
+    if s.requests[i].want is .Picture { path } { s.effects.push(Effect { what: .Capture, ui: s.live, number, text: std.bytes.of_str(path) }) }
+}
+
+/// Puts the new UI on screen. The rest has to wait until the host has done that and calls in again: writing files can take
+/// long, and all that time the old UI would stay on screen and take clicks that nobody hears any more.
+fn Session.present(mut s: Session) {
+    let over = std.mem.replace(mut s.swap, Swap {})
+    s.swapping = false
+    let old_runs = s.live_runs()
+    s.retry = .None
+    s.retry_at = NEVER
+
+    let old = s.live
+    s.live = over.next
+    s.effects.push(Effect { what: .Show, ui: s.live, number: old })
+    s.arrival = .Some(Arrival { over, old, old_runs })
+}
+
+/// The new UI is on screen now. Every turn begins with this, so that nothing else can come before it.
+pub fn Session.arrived(mut s: Session) needs { Disk } {
+    let .Some(arrival) = std.mem.replace(mut s.arrival, .None) else { return }
+    let Arrival { over, old, old_runs } = arrival
+    let i = s.at(s.live)
+    s.uis[i].phase = .Live
+    s.uis[i].missed = 0
+    s.uis[i].ping_open = false
+    s.send(s.live, std.bytes.of_str("{\"t\":\"shown\"}"))
+
+    let kind = over.job.kind
+    let back = kind == .Back || kind == .Reset
+    let old_name = ""
+    if old != 0 {
+        let k = s.at(old)
+        old_name = s.uis[k].package.id.clone()
+        s.uis[k].phase = .Leaving
+        s.uis[k].synced = false
+        s.leaving.push(Leaver { ui: old, may_finish: old_runs && !over.job.at_once, deadline: after(s.now, SETTLE_MS), last: s.now + SETTLE_MS + FINISH_MS })
+        if s.leaving.len() > MOST_LEAVING { s.dismiss(0) }
+    }
+    s.live_failed = false
+    s.live_failure = ""
+    // One that was asleep has no bytes here any more, but its file was written when it was on screen before.
+    s.library.shown(over.package, over.builtin, back || (kind == .Launch && over.builtin))
+    let known = [e.id.clone() for e in s.library.entries]
+    s.states.retain { r => r.key.is_empty() || known.contains(r.key) }
+
+    s.next_ping = if s.visible { s.now } else { NEVER }
+    s.good_at = if s.visible { s.now + GOOD_MS } else { NEVER }
+
+    let ms = rounded(s.now - over.began, 10.0)
+    let name = over.package.name.clone()
+    let details: Vec<Member> = [member("name", Json.of(name))]
+    if back {
+        details.push(member("reason", Json.of(over.job.why)))
+        details.push(member("from", Json.of(old_name)))
+        s.write_log("warn", "back to the UI \"$name\": ${over.job.why}")
+    } else {
+        details.push(member("reason", Json.of(match kind { .Push => "swap", .Launch => "launch", _ => "restart" })))
+        details.push(member("stateReset", Json.truth(over.state_reset)))
+    }
+    details.push(member("ms", Json.number(ms)))
+    s.emit(Event { kind: if back { EVENT_ROLLED_BACK } else { EVENT_SWAPPED }, name: over.package.id.clone(), json: object(details).to_bytes() })
+    let Swap { job, state_reset, log, package, .. } = over
+    s.finish(job.kind, job.asker, Outcome { swapped: true, reason: job.why, package: package.id, ms, state_reset, log })
+    s.release_held(s.live)
+}
+
+/// The time of covered UI number `k` is over. Returns whether it's off the list.
+fn Session.settle(mut s: Session, k: u64) -> bool {
+    let l = s.leaving[k]
+    if !l.may_finish || l.asked { s.dismiss(k); return true }
+    // Asleep already: the window was hidden, so nobody can have clicked. At the end of its time: it has answered every
+    // ping, but always calls something, from a timer maybe.
+    if !s.uis[s.at(l.ui)].awake || s.now >= l.last { s.finished(k); return true }
+    s.leaving[k].asked = true
+    s.leaving[k].deadline = after(s.now, l.last - s.now)
+    s.send_ping(l.ui)
+    false
+}
+
+/// Takes covered UI number `k` away.
+fn Session.dismiss(mut s: Session, k: u64) { if s.leaving.try_remove(k) is .Some(l) { s.discard(l.ui) } }
+
+/// Covered UI number `k` has done everything the user wanted from it. If it's the one before the UI on screen, it goes to
+/// sleep, so that it can come back quickly.
+fn Session.finished(mut s: Session, k: u64) {
+    let ui = s.leaving[k].ui
+    let key = s.key_of(ui)
+    if key != s.key_before() || key == s.key_of(s.live) { s.dismiss(k); return }
+    let _ = s.leaving.try_remove(k)
+    s.discard_standby()
+    s.standby = ui
+    s.uis[s.at(ui)].phase = .Standby
+    s.sleep(ui)
+    s.standby_until = s.now + STANDBY_MS
+}
+
+/// The key of the UI that a way back leads to.
+fn Session.key_before(s: Session) -> str { if s.library.back.is_empty() { "" } else { s.library.previous() } }
+
+// ---- failures ------------------------------------------------------------------------------------------------------
+
+fn Session.next_is_late(mut s: Session) needs { Disk } {
+    let i = s.at(s.swap.next)
+    let in_browser = s.uis[i].in_browser
+    match s.uis[i].phase {
+        .Creating => {
+            // Its script hasn't even begun. If the UI on screen is fine in the same browser, it's only this one surface.
+            let browser_works = s.live_runs() && s.is_in_browser(s.live) && !s.browser_hangs()
+            if !in_browser || browser_works { s.next_failed("its surface didn't start") } else {
+                s.start_over("the browser process hangs, because no surface starts any more", true)
+            }
+        }
+        .Asking => {
+            s.write_log("warn", "the old UI didn't hand over its view state in time")
+            s.swap.state_reset = true
+            s.start_next(no_state())
+        }
+        phase => {
+            if in_browser && s.browser_hangs() { s.start_over(HANGS, true); return }
+            let error = s.uis[i].load_error.clone()
+            s.next_failed(match phase {
+                .Loading => if error.is_empty() { "it didn't say hello within 5 s: its script didn't load, or never got to the end" } else { "its script failed while loading: $error" }
+                .Mounting => "it didn't mount within 3 s: its script is stuck, or waits for something"
+                _ => "it mounted, but never drew a frame"
+            })
+        }
+    }
+}
+
+fn Session.failed(mut s: Session, ui: u64, why: str) needs { Disk } {
+    if s.swapping && s.swap.next == ui { s.next_failed(why); return }
+    if s.live == ui { s.live_ui_failed(why); return }
+    // Nobody sees the others. They just won't be there any more.
+    if s.leaving.find_index({ l => l.ui == ui }) is .Some(k) {
+        s.leaving[k].may_finish = false
+        if s.leaving[k].asked { s.dismiss(k) }
+    }
+    if s.standby == ui {
+        s.standby_until = NEVER
+        s.discard_standby()
+    }
+}
+
+fn Session.next_failed(mut s: Session, why: str) needs { Disk } {
+    let name = "\"${s.swap.package.name}\""
+    let i = s.at(s.swap.next)
+    if has_content(s.uis[i].state) && !s.swap.job.without_state && !s.swap.woken {
+        s.write_log("warn", "the UI $name failed with the old view state, trying again without it: $why")
+        s.swap.job.without_state = true
+        s.swap.state_reset = true
+        s.swap.ask_live = false
+        s.swap.state = no_state()
+        s.discard_next()
+        s.create_next()
+        return
+    }
+
+    let began = s.uis[i].phase != .Creating
+    s.discard_next()
+    let over = std.mem.replace(mut s.swap, Swap {})
+    s.swapping = false
+    let kind = over.job.kind
+    if kind == .Push {
+        s.refuse(over, why)
+        if s.live_failed { s.push_front(Job { kind: .Back, why: s.live_failure.clone() }) }
+        return
+    }
+    if !began {
+        // It can't be the UI's fault, so nobody is marked as bad for it.
+        let pause = s.pause_before_retry()
+        s.write_log("warn", "the UI $name couldn't start${again_after(pause)}: $why")
+        s.try_again(over, why, pause)
+        return
+    }
+    if over.woken {
+        // It's gone now, so the next attempt loads its package.
+        s.write_log("warn", "the UI $name didn't wake up, loading it again: $why")
+        s.push_front(over.job)
+        return
+    }
+    if !over.builtin {
+        // Take the one before it.
+        s.library.mark_bad(over.package.id, why)
+        s.write_log("error", "the UI $name didn't start: $why")
+        if kind == .Launch { s.emit(Event { kind: EVENT_REJECTED, name: over.package.id.clone(), json: reason(why) }) }
+        let job = if kind == .Restart { Job { kind: .Back, why: why.clone() } } else { over.job.clone() }
+        job.without_state = false
+        s.push_front(job)
+        return
+    }
+    s.builtin_failures += 1
+    if s.builtin_failures < MOST_TRIES {
+        s.write_log("error", "the built-in UI didn't start, trying again: $why")
+        s.push_front(over.job)
+        return
+    }
+    s.refuse(over, "the built-in UI doesn't start: $why")
+}
+
+fn Session.live_ui_failed(mut s: Session, why: str) needs { Disk } {
+    if s.live_failed { return }
+    s.live_failed = true
+    s.live_failure = why.clone()
+    let i = s.at(s.live)
+    s.uis[i].synced = false
+    s.next_ping = NEVER
+    s.good_at = NEVER
+    let what = "the UI \"${s.uis[i].package.name}\" failed: $why"
+    s.write_log("error", what)
+    while s.requests.find_index({ r => r.ui == s.live }) is .Some(n) { s.fail_request(n, what) }
+    if !s.uis[i].builtin {
+        s.library.mark_bad(s.uis[i].package.id, why)
+    } else {
+        s.builtin_failures += 1
+        if s.builtin_failures >= MOST_TRIES {
+            s.write_log("error", "the built-in UI keeps failing, so it isn't loaded again")
+            s.stop(s.live)  // it may be stuck, and would keep the PC busy for nothing
+            return
+        }
+    }
+    if s.swapping {
+        // Its successor is on the way already. If that one works out, all is well.
+        if s.uis[s.at(s.swap.next)].phase == .Asking {
+            s.swap.state_reset = true
+            s.start_next(no_state())
+        }
+        return
+    }
+    s.push_front(Job { kind: .Back, why: why.clone() })
+}
+
+fn Session.refuse(mut s: Session, move over: Swap, why: str) {
+    let known = !over.package.id.is_empty()
+    if known || over.job.kind == .Push {
+        let name = if known { "\"${over.package.name}\"" } else { over.job.path.clone() }
+        s.write_log("error", "the UI $name was refused: $why")
+        s.emit(Event { kind: EVENT_REJECTED, name: over.package.id.clone(), json: reason(why) })
+    }
+    let on_screen = if s.live != 0 { s.uis[s.at(s.live)].package.id.clone() } else { "" }
+    let ms = rounded(s.now - over.began, 10.0)
+    let Swap { job, log, .. } = over
+    s.finish(job.kind, job.asker, Outcome { swapped: false, reason: why.clone(), package: on_screen, ms, log })
+}
+
+fn Session.abandon(mut s: Session, why: str) {
+    s.discard_next()
+    let over = std.mem.replace(mut s.swap, Swap {})
+    s.swapping = false
+    if over.job.kind != .Push { over.package = no_package() }  // not the UI's fault: only tell who asked
+    s.refuse(over, why)
+}
+
+/// Nothing more will come from this surface.
+pub fn Session.lost(mut s: Session, ui: u64, loss: Loss, why: str) needs { Disk } {
+    if s.at(ui) == s.uis.len() || s.is_gone(ui) { return }  // another one has told it already
+    if loss == .Browser { s.start_over(why, false); return }
+    s.stop(ui)  // it may still be at work
+    if loss == .Engine && std.mem.replace(mut s.use_engine, false) && s.swapping && s.swap.next == ui {
+        // No fault of this UI, so the same swap goes on with a browser.
+        s.write_log("warn", "$why, so a web view draws the UI")
+        s.discard_next()
+        s.create_next()
+        return
+    }
+    s.failed(ui, why)
+}
+
+/// The browser process ended and took every UI in it along. Or it hangs, and then it has to end. The UIs load again as if
+/// nothing had happened, except for the one that made it hang.
+fn Session.start_over(mut s: Session, why: str, hangs: bool) needs { Disk } {
+    let live_ran = s.live_runs() && s.is_in_browser(s.live)
+    let next = if s.swapping { s.swap.next } else { 0 }
+    // The newest UI is the likely reason, unless the trouble was there before its script.
+    let next_did_it = false
+    if hangs && next != 0 && !s.swap.woken && s.is_in_browser(next) {
+        let began = s.uis[s.at(next)].began
+        next_did_it = began != NEVER && began <= s.trouble_since()
+    }
+    let live_did_it = hangs && !s.swapping && live_ran && !s.leftovers
+
+    if hangs { s.ask(.EndBrowser, 0) }
+    s.lost_serial = s.serial
+    s.asked_at = NEVER
+    s.slow_until = LONG_AGO
+    let k: u64 = 0
+    while k < s.leaving.len() { if s.is_in_browser(s.leaving[k].ui) { s.dismiss(k) } else { k += 1 } }
+    if s.is_in_browser(s.standby) {
+        s.standby_until = NEVER
+        s.discard_standby()
+    }
+    if s.is_in_browser(s.live) {
+        let i = s.at(s.live)
+        s.uis[i].synced = false
+        s.next_ping = NEVER
+        s.good_at = NEVER
+    }
+    s.leftovers = false
+    if live_did_it { s.live_ui_failed(why); return }
+
+    let pause = if next_did_it { 0.0 } else { s.pause_before_retry() }
+    let what = if hangs { "the browser process didn't answer any more and had to be ended" } else { why }
+    s.write_log("warn", "$what${again_after(pause)}")
+    if next_did_it {
+        s.swap.job.without_state = true  // once is enough
+        s.next_failed(why)
+    } else if s.swapping && (s.is_in_browser(next) || s.is_in_browser(s.live)) {
+        s.discard_next()
+        let over = std.mem.replace(mut s.swap, Swap {})
+        s.swapping = false
+        s.try_again(over, why, pause)
+    }
+
+    // The one that was on screen, unless it was about to go anyway.
+    if !live_ran || (!s.jobs.is_empty() && goes_back(s.jobs[0])) { return }
+    if s.retry is .Some(job) { if goes_back(job) { return } }
+    let package = s.uis[s.at(s.live)].package.outline()
+    s.try_again(Swap { began: s.now, job: Job { kind: .Restart }, package }, why, pause)
+}
+fn goes_back(job: Job) -> bool { job.kind == .Back || job.kind == .Reset }
+
+/// After trouble that isn't a UI's fault: how long to wait before the next try. Not at all for the first few in a minute.
+fn Session.pause_before_retry(mut s: Session) -> f64 {
+    if s.now - s.last_retry > 60000.0 { s.retries = 0 }
+    s.last_retry = s.now
+    s.retries += 1
+    if s.retries <= MOST_TRIES { return 0.0 }
+    let pause: f64 = 1000.0
+    for _ in MOST_TRIES + 1..s.retries { if pause < LONGEST_PAUSE_MS { pause = pause * 2.0 } }
+    pause.min(LONGEST_PAUSE_MS)
+}
+
+/// Another go at something that failed through no fault of a UI. While nothing is on screen this never ends: without a UI
+/// the app is of no use, and the trouble may be over at any time.
+fn Session.try_again(mut s: Session, move over: Swap, why: str, pause: f64) {
+    if pause == 0.0 { s.push_front(over.job); return }
+    // Whoever sent a UI wants an answer now, not some time.
+    let later = over.job.kind != .Push && !s.live_runs()
+    if later {
+        let job = over.job.clone()
+        job.asker = Asker {}
+        s.retry = .Some(job)
+        s.retry_at = s.now + pause
+    }
+    if !later || over.job.asker.client != 0 || s.retries == MOST_TRIES + 1 { s.refuse(over, why) }  // tells the app, but only once
+}
+
+/// Ends a UI's script, while its picture may still be needed.
+fn Session.stop(mut s: Session, ui: u64) {
+    s.ask(.Stop, ui)
+    if ui == s.asked_through { s.asked_at = NEVER }
+}
+
+// ---- messages from a UI --------------------------------------------------------------------------------------------
+
+/// Untrusted text, maybe not even JSON.
+pub fn Session.message(mut s: Session, ui: u64, text: [u8]) needs { Disk } {
+    let i = s.at(ui)
+    if i == s.uis.len() { return }
+    if s.uis[i].meter.is_too_much(text.len, s.now) {
+        // Even ignoring its messages would take all of this thread's time, and the previous UI couldn't come back.
+        s.stop(ui)
+        s.failed(ui, "it flooded the app with messages")
+        return
+    }
+
+    let starting = s.swapping && s.swap.next == ui
+    // The user may have clicked something just before the UI was covered. Otherwise it has no say any more.
+    let leaving = s.leaving.any { l => l.ui == ui && l.may_finish }
+    let asleep = s.standby == ui
+    if !starting && !leaving && !asleep && (s.live != ui || !s.live_runs()) { return }
+    if text.len > LARGEST_MESSAGE { s.write_log("error", "it sent a message of ${text.len >> 20} MB, which was ignored", ui); return }
+
+    let m = parse_json(text) catch { e => { s.write_log("error", "it sent something that isn't a message: ${e.text()}", ui); return } }
+    if !m.is_object() { s.write_log("error", "it sent something that isn't a message: not an object", ui); return }
+
+    let kind = m.text("t")
+    if asleep {
+        // A timer, maybe. If it waits for an answer, it would wait for ever.
+        if kind == "call" { s.send_failure(ui, m.find("id"), "the UI isn't on screen any more") }
+        return
+    }
+    if leaving && kind != "call" && kind != "pong" { return }
+    if leaving && kind == "call" { if s.leaving.find_index({ l => l.ui == ui }) is .Some(k) { s.leaving[k].called = true } }
+    match kind {
+        "pong" => if m.num("n") == s.uis[i].ping.to_f64() {
+            s.uis[i].ping_open = false
+            s.uis[i].missed = 0
+            if s.leaving.find_index({ l => l.ui == ui && l.asked }) is .Some(k) {
+                s.leaving[k].quiet = if s.leaving[k].called { 0 } else { s.leaving[k].quiet + 1 }
+                if s.leaving[k].quiet == 2 {
+                    s.finished(k)
+                } else {
+                    s.leaving[k].called = false
+                    s.leaving[k].asked = false
+                    s.leaving[k].deadline = after(s.now, SETTLE_MS)
+                }
+            }
+        }
+        "call" => s.on_call(ui, m)
+        "state" => s.on_state(ui, m)
+        "log" => {
+            let level = m.text("l")
+            s.write_log(if level == "error" || level == "warn" { level } else { "info" }, m.text("m"), ui)
+        }
+        "fatal" => s.failed(ui, "it gave up: ${shorten(m.text("m", "without saying why"))}")
+        "blank" => s.failed(ui, "it went blank")
+        "_warn" => s.write_log("warn", m.text("m"), ui)
+        _ => if starting { s.on_progress(ui, kind, m) }
+    }
+}
+
+/// The steps of a UI on its way to the screen.
+fn Session.on_progress(mut s: Session, ui: u64, kind: str, m: Json) needs { Disk } {
+    let i = s.at(ui)
+    let phase = s.uis[i].phase
+    match kind {
+        "_error" => {
+            // Comes from the surface, not from the UI: until hello, the UI can't report errors itself.
+            if phase != .Loading { return }
+            s.write_log("error", m.text("m"), ui)
+            if s.uis[i].load_error.is_empty() {
+                s.uis[i].load_error = shorten(m.text("m"))
+                if s.now + LOAD_ERROR_MS < s.swap.deadline.at { s.swap.deadline = after(s.now, LOAD_ERROR_MS) }
+            }
+        }
+        "hello" => {
+            if phase != .Loading { return }
+            if m.num("v") != 1.0 { s.failed(ui, "it was built for another version of the runtime"); return }
+            if !s.swap.ask_live || !s.live_runs() { s.start_next(s.swap.state.clone()); return }
+            s.uis[i].phase = .Asking
+            s.swap.deadline = after(s.now, STATE_MS)
+            s.send(s.live, std.bytes.of_str("{\"t\":\"keep\"}"))
+        }
+        "mounted" => {
+            if phase != .Mounting { return }
+            if !(m.num("marks") >= 1.0) { s.failed(ui, "it mounted, but shows nothing"); return }
+            s.uis[i].phase = .Painting
+            s.swap.deadline = after(s.now, PAINT_MS)
+            s.ask(.AfterPaint, ui)
+        }
+        _ => {}
+    }
+}
+
+fn Session.on_state(mut s: Session, ui: u64, m: Json) {
+    if ui != s.live { return }
+    let state = if m.find("v") is .Some(v) { v.to_bytes() } else { no_state() }
+    let key = s.key_of(ui)
+    s.uis[s.at(ui)].state = state.clone()
+    match s.states.find_index({ r => r.key == key }) { .Some(i) => s.states[i].state = state.clone(), .None => s.states.push(Remembered { key, state: state.clone() }) }
+    if s.swapping && s.uis[s.at(s.swap.next)].phase == .Asking { s.start_next(state.clone()) }
+    let i: u64 = 0
+    while i < s.requests.len() {
+        if !(s.requests[i].want is .State) { i += 1; continue }
+        let .Some(r) = s.requests.try_remove(i) else { break }
+        let fields = std.bytes.of_str("\"state\":")
+        fields.push_bytes(state)
+        s.answer_fields(r.asker, true, fields)
+    }
+}
+
+fn Session.deny(mut s: Session, ui: u64, id: Option<view Json>, why: str) {
+    s.write_log("warn", why, ui)
+    s.send_failure(ui, id, why)
+}
+fn Session.send_failure(mut s: Session, ui: u64, id: Option<view Json>, why: str) {
+    if id is .Some(id) {
+        let text = std.bytes.of_str("{\"t\":\"fail\",\"id\":")
+        id.write(mut text)
+        text.push_str(",\"e\":")
+        write_string(mut text, why)
+        text.push('}')
+        s.send(ui, text)
+    }
+}
+
+fn Session.on_call(mut s: Session, ui: u64, m: Json) needs { Disk } {
+    let name = m.text("m")
+    let id = m.find("id")
+    if id is .Some(given) {
+        let fine = match given { .Number { .. } => true, .Text { text } => text.len <= 100, _ => false }
+        if !fine { s.write_log("warn", "it made a call with a bad id", ui); return }
+    }
+    let .Some(command) = s.contract.find_command(name) else { s.deny(ui, id, "it called '${shorten(name)}', which the app doesn't have"); return }
+    let args = if m.find("a") is .Some(a) { a.to_owned() } else { Json.list() }
+    let wrong = ""
+    s.contract.check_call(s.contract.commands[command], mut args) catch { Refused { why } => wrong = "it made a wrong call: ${shorten(why)}" }
+    if !wrong.is_empty() { s.deny(ui, id, wrong); return }
+
+    let event = Event { kind: EVENT_CALL, name, json: args.to_bytes() }
+    let i = s.at(ui)
+    if id is .Some(id) {
+        if s.contract.commands[command].returns is .Some(_) {
+            if s.uis[i].open_calls >= MOST_OPEN_CALLS { s.deny(ui, .Some(id), "too many commands are waiting for an answer"); return }
+            s.uis[i].open_calls += 1
+            event.call_id = await_answer(s.desk, ui, id.to_bytes(), command)
+        } else {
+            // Nobody will answer this one.
+            let text = std.bytes.of_str("{\"t\":\"ret\",\"id\":")
+            id.write(mut text)
+            text.push_str(",\"v\":null}")
+            s.send(ui, text)
+        }
+    }
+
+    // One that is on its way back was on screen before, and what it calls now may be the user's last clicks from then.
+    let came_back = s.swapping && s.swap.next == ui && s.swap.woken
+    if s.uis[i].phase == .Live || s.uis[i].phase == .Leaving || came_back { s.emit(event); return }
+    // It isn't on screen yet, and may never be. What it only wants done can wait, so that a UI that is refused, or started
+    // twice, changes nothing. A question can't wait, and the commands before it have to come first.
+    let is_question = event.call_id != 0
+    s.uis[i].held.push(event)
+    if is_question { s.release_held(ui); return }
+    if s.uis[i].held.len() > MOST_HELD_CALLS { s.failed(ui, "it called too many commands while starting") }
+}
+
+fn Session.release_held(mut s: Session, ui: u64) {
+    let held = std.mem.take(mut s.uis[s.at(ui)].held)
+    while !held.is_empty() {
+        let .Some(e) = held.try_remove(0) else { break }
+        s.emit(e)
+    }
+}
+
+/// Sends the app's answers to the UIs that wait for them.
+pub fn Session.flush_answers(mut s: Session) {
+    let answers = take_answers(s.desk)
+    if answers.is_empty() { return }
+    s.flush()  // what the app changed before it answered should be there when the answer arrives
+    for a in answers {
+        let i = s.at(a.ui)
+        if i != s.uis.len() {  // the UI that asked may be gone
+            s.uis[i].open_calls -= 1
+            s.send(a.ui, a.text.clone())
+        }
+    }
+}
+
+// ---- questions to the UI on screen ---------------------------------------------------------------------------------
+
+/// They always get an answer: an error if there is no UI, if it's stuck, or if it's replaced meanwhile. Pictures and
+/// measurements work while the view is hidden, too.
+fn Session.expect(mut s: Session, ms: f64, needs_frames: bool, move asker: Asker, move want: Want) -> u64 {
+    s.request_number += 1
+    s.requests.push(Request { number: s.request_number, ui: s.live, deadline: after(s.now, ms), needs_frames, asker, want })
+    if needs_frames && !s.uis[s.at(s.live)].awake { s.wake(s.live) }
+    s.request_number
+}
+fn Session.fail_request(mut s: Session, i: u64, why: str) {
+    let .Some(r) = s.requests.try_remove(i) else { return }
+    s.answer_error(r.asker, why)
+}
+
+pub fn Session.ask_state(mut s: Session, move asker: Asker) {
+    if !s.live_runs() { s.answer_error(asker, "no UI is running"); return }
+    let _ = s.expect(STATE_MS, false, asker, .State)
+    s.send(s.live, std.bytes.of_str("{\"t\":\"keep\"}"))
+}
+
+pub fn Session.capture(mut s: Session, path: str, move asker: Asker) {
+    if !s.live_runs() { s.answer_error(asker, "no UI is running"); return }
+    let number = s.expect(CAPTURE_MS, true, asker, .Picture { path: path.clone() })
+    // A UI that was asleep has to paint what it missed.
+    s.effects.push(Effect { what: .AfterPaint, ui: s.live, number })
+}
+/// The picture is there, or an error.
+pub fn Session.captured(mut s: Session, number: u64, error: str) {
+    let .Some(i) = s.requests.find_index({ r => r.number == number }) else { return }
+    let .Some(r) = s.requests.try_remove(i) else { return }
+    if !error.is_empty() { s.answer_error(r.asker, error); return }
+    if r.want is .Picture { path } { s.answer_ok(r.asker, [member("path", Json.of(path))]) }
+}
+
+fn Session.measure(mut s: Session, ms: f64, cpu: f64, memory: f64, asleep: bool, move asker: Asker) {
+    if !s.live_runs() { s.answer_error(asker, "no UI is running"); return }
+    let number = s.expect(ms + CAPTURE_MS, true, asker, .Frames { cpu, memory, asleep })
+    s.effects.push(Effect { what: .Measure, ui: s.live, number, value: ms })
+}
+
+// ---- the live UI ---------------------------------------------------------------------------------------------------
+
+fn Session.watch_live(mut s: Session) needs { Disk } {
+    if !s.live_runs() || !s.visible {
+        s.next_ping = NEVER
+        return
+    }
+    let now = s.now
+    // If this tick is late, the app's own thread was busy, and the answers may be waiting right behind it. But not twice in
+    // a row: then it may be the UI that keeps the thread busy.
+    let behind = now - s.next_ping > PING_MS / 2.0
+    let late = behind && !s.was_behind
+    s.was_behind = behind
+    if !late && now - s.asked_at >= HUNG_MS {
+        s.start_over(HANGS, true)
+        if !s.live_runs() || s.next_ping > now { return }
+    }
+    let i = s.at(s.live)
+    if s.uis[i].ping_open && !late {
+        s.uis[i].missed += 1
+        if s.uis[i].missed >= MOST_MISSED {
+            if s.browser_hangs() && s.uis[i].in_browser { s.start_over(HANGS, true) } else { s.live_ui_failed("it didn't answer for 3 s: its script seems to be stuck") }
+            return
+        }
+    }
+    s.uis[i].ping_open = true
+    s.send_ping(s.live)
+    // The browser may be in use by the new UI only.
+    let through_next = s.swapping && s.uis[s.at(s.swap.next)].began != NEVER && !s.uis[i].in_browser
+    s.ask_browser(if through_next { s.swap.next } else { s.live })
+    s.next_ping = now + PING_MS
+}
+
+/// It answers after everything that came before.
+fn Session.send_ping(mut s: Session, ui: u64) {
+    let i = s.at(ui)
+    s.uis[i].ping += 1
+    s.send(ui, std.bytes.of_str("{\"t\":\"ping\",\"n\":${s.uis[i].ping}}"))
+}
+
+/// A UI can keep the browser process so busy that no other one gets through. Then it isn't enough to replace the UI.
+fn Session.ask_browser(mut s: Session, ui: u64) {
+    if s.asked_at != NEVER || !s.is_in_browser(ui) { return }
+    s.asked_at = s.now
+    s.asked_through = ui
+    s.asked_number += 1
+    s.effects.push(Effect { what: .AskBrowser, ui, number: s.asked_number })
+}
+pub fn Session.browser_answered(mut s: Session, number: u64) {
+    if number != s.asked_number || s.asked_at == NEVER { return }
+    if s.now - s.asked_at >= SLOW_MS {
+        s.slow_since = s.asked_at
+        s.slow_until = s.now + HUNG_MS
+    }
+    s.asked_at = NEVER
+    s.leftovers = false
+}
+
+/// Since when the browser has been too busy to answer, or NEVER if it's fine.
+fn Session.trouble_since(s: Session) -> f64 {
+    if s.now - s.asked_at >= SLOW_MS { s.asked_at } else if s.now < s.slow_until { s.slow_since } else { NEVER }
+}
+fn Session.browser_hangs(s: Session) -> bool { s.trouble_since() != NEVER }
+
+pub fn Session.set_visible(mut s: Session, visible: bool) {
+    if s.visible == visible { return }
+    s.visible = visible
+    if !s.live_runs() { return }
+    let i = s.at(s.live)
+    s.uis[i].missed = 0
+    s.uis[i].ping_open = false
+    s.next_ping = if visible { s.now } else { NEVER }
+    s.good_at = if visible { s.now + GOOD_MS } else { NEVER }
+}
+
+/// Asleep, a UI gets no data either. It catches up when it wakes.
+fn Session.sleep(mut s: Session, ui: u64) {
+    let i = s.at(ui)
+    s.uis[i].awake = false
+    s.uis[i].synced = false
+    s.ask(.Awake, ui)
+}
+
+fn Session.wake(mut s: Session, ui: u64) {
+    let i = s.at(ui)
+    s.uis[i].awake = true
+    s.effects.push(Effect { what: .Awake, ui, flag: true })
+    let nowhere: Vec<u8> = []
+    let update = take_update(s.desk, .Some(s.uis[i].version), mut nowhere)
+    s.send_changes(update.changes, update.version)
+    if !update.catch_up.is_empty() { s.send(ui, update.catch_up.clone()) }
+    s.uis[i].synced = true
+    s.uis[i].version = update.version
+}
+
+/// Sends what changed in the store.
+pub fn Session.flush(mut s: Session) {
+    let heard = s.uis.any { u => u.synced && (u.serial == s.live || (s.swapping && u.serial == s.swap.next)) }
+    if !heard { return }  // the store keeps it
+    let nowhere: Vec<u8> = []
+    let update = take_update(s.desk, .None, mut nowhere)
+    s.send_changes(update.changes, update.version)
+}
+
+fn Session.send_changes(mut s: Session, changes: Vec<u8>, version: u64) {
+    let both = [s.live, if s.swapping { s.swap.next } else { 0 }]
+    for ui in both {
+        if ui == 0 { continue }
+        let i = s.at(ui)
+        if !s.uis[i].synced { continue }
+        if !changes.is_empty() { s.send(ui, changes.clone()) }
+        s.uis[i].version = version
+    }
+}
+
+// ---- the desk ------------------------------------------------------------------------------------------------------
+
+// Each of these opens the desk's box for a moment only, so that it's closed if something else here goes wrong.
+
+/// Messages for the UIs, or nothing, and the version of the data they lead to.
+struct Update { changes: Vec<u8> = [], catch_up: Vec<u8> = [], version: u64 = 0 }
+
+/// What changed, what a UI with the version `late` needs to catch up, and all data at the end of `all`, unless that's empty.
+fn take_update(desk: u64, late: Option<u64>, mut all: Vec<u8>) -> Update {
+    std.hot.try_with_box_mut<Desk, Update>(desk, { mut d =>
+        let changes = d.store.take_changes()
+        if !all.is_empty() { d.store.write_all(mut all) }
+        Update { changes, catch_up: if late is .Some(v) { d.store.catch_up(v) } else { [] }, version: d.store.version }
+    }) ?? Update {}
+}
+fn never_set(desk: u64) -> str { std.hot.try_with_box_mut<Desk, str>(desk, { mut d => d.store.never_set() }) ?? "" }
+fn await_answer(desk: u64, ui: u64, move id: Vec<u8>, command: u64) -> u64 {
+    std.hot.try_with_box_mut<Desk, u64>(desk, { mut d => d.await_answer(ui, id.clone(), command) }) ?? 0
+}
+fn take_answers(desk: u64) -> Vec<Answer> { std.hot.try_with_box_mut<Desk, Vec<Answer>>(desk, { mut d => std.mem.take(mut d.answers) }) ?? [] }
+pub fn all_data(desk: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    std.hot.try_with_box_mut<Desk, ()>(desk, { mut d => d.store.write_all(mut out) }) ?? ()
+    out
+}

@@ -1,0 +1,196 @@
+namespace layout
+
+// What style, role and parent say about a box, as bits that are cheap to ask. Kept in `Cell.traits`.
+const SEEN: u32 = 1
+const TEXT: u32 = 1 << 1
+/// display: none.
+const HIDDEN: u32 = 1 << 2
+/// display: contents.
+const CONTENTS: u32 = 1 << 3
+/// An inline element: split over lines, everything in it is laid out by the block around it.
+const INLINE: u32 = 1 << 4
+/// Stands in a line as one piece: inline-block, inline-flex, inline-grid, replaced.
+const ATOMIC: u32 = 1 << 5
+/// Absolute or fixed. With FIXED, fixed. With INLINE_OUT, it would have been inline-level.
+const OUT: u32 = 1 << 6
+const FIXED: u32 = 1 << 7
+const INLINE_OUT: u32 = 1 << 8
+const FLEX: u32 = 1 << 9
+const GRID: u32 = 1 << 10
+const REPLACED: u32 = 1 << 11
+const BUTTON: u32 = 1 << 12
+/// Input or text area.
+const FIELD: u32 = 1 << 13
+const BREAK: u32 = 1 << 14
+/// The <wbr> element.
+const WORD_BREAK: u32 = 1 << 15
+/// Margins of children stay inside: what CSS calls a formatting context of its own.
+const CLOSED: u32 = 1 << 16
+/// Absolute (fixed) boxes inside are placed in this box.
+const HOLDS_ABSOLUTE: u32 = 1 << 17
+const HOLDS_FIXED: u32 = 1 << 18
+/// Content is cut off at the padding edge; SCROLLER: and can be scrolled to, if only by a script.
+const SCROLLER: u32 = 1 << 19
+const CLIPS_X: u32 = 1 << 20
+const CLIPS_Y: u32 = 1 << 21
+/// On which axis it scrolls. There, it may be smaller than its content.
+const SCROLLS_X: u32 = 1 << 29
+const SCROLLS_Y: u32 = 1 << 30
+/// Child of a flex or grid container.
+const ITEM: u32 = 1 << 22
+const SHIFTED: u32 = 1 << 23
+/// The answer depends on what percentages refer to, horizontally and vertically.
+const USES_BASE_W: u32 = 1 << 24
+const USES_BASE_H: u32 = 1 << 25
+/// The width follows from the style alone.
+const FIXED_WIDTH: u32 = 1 << 26
+/// Has an aspect ratio from the style.
+const RATIO: u32 = 1 << 27
+/// The placeholder of an input.
+const IN_FIELD: u32 = 1 << 28
+
+/// The <legend> in the border of its <fieldset>. For the content around it, it isn't there.
+const LEGEND: u32 = 1 << 31
+
+const INLINE_LEVEL: u32 = TEXT | INLINE | ATOMIC | BREAK | WORD_BREAK
+
+/// Traits of a node whose nearest ancestor with a box has the traits `around`.
+fn traits_of(d: dom.Doc, n: u32, around: u32) -> u32 {
+    let node = d.nodes[n.to_u64()]
+    match node.kind {
+        .Text => { return SEEN | TEXT }
+        .Free => { return SEEN | HIDDEN }
+        .Element | .Pseudo => {}
+    }
+    let s = d.styles[n.to_u64()]
+    if s.display is .None || node.role is .SvgChild { return SEEN | HIDDEN }
+    if node.role is .Break { return SEEN | BREAK }
+    if node.tag == "wbr" { return SEEN | WORD_BREAK }
+    let special = !(node.role is .Plain)
+    if s.display is .Contents && n != dom.ROOT { return SEEN | if special { HIDDEN } else { CONTENTS } }
+
+    let t = SEEN
+    let item = around & (FLEX | GRID) != 0
+    if item { t |= ITEM | CLOSED }
+    if around & FIELD != 0 { return SEEN | ITEM | CLOSED | IN_FIELD | overflow_traits(s) | base_traits(s) }
+    let inside_line = false
+    match s.display {
+        .Inline => { inside_line = true }
+        .InlineBlock => { inside_line = true; t |= CLOSED }
+        .FlowRoot => { t |= CLOSED }
+        .Flex => { t |= FLEX | CLOSED }
+        .InlineFlex => { inside_line = true; t |= FLEX | CLOSED }
+        .Grid => { t |= GRID | CLOSED }
+        .InlineGrid => { inside_line = true; t |= GRID | CLOSED }
+        .Block | .Contents | .None => {}
+    }
+    match node.role {
+        .Image | .Canvas | .Svg => { t = (t & ~(FLEX | GRID)) | REPLACED | CLOSED }
+        .Button => { t |= BUTTON | CLOSED; if node.tag == "select" { t &= ~(FLEX | GRID) } }
+        .Input | .TextArea => { t = (t & ~(FLEX | GRID)) | FIELD | CLOSED }
+        .Plain | .Break | .SvgChild => {}
+    }
+    match s.position {
+        .Absolute => { t |= OUT | CLOSED | HOLDS_ABSOLUTE }
+        .Fixed => { t |= OUT | FIXED | CLOSED | HOLDS_ABSOLUTE }
+        .Relative => { t |= SHIFTED | HOLDS_ABSOLUTE }
+        // Laid out like `static`, offsets ignored: painting does the sticking, because it depends on scroll positions.
+        .Sticky => { t |= HOLDS_ABSOLUTE }
+        .Static => {}
+    }
+    if node.tag == "fieldset" { t |= CLOSED }
+    if t & OUT == 0 && is_legend(d, n) {
+        t = (t & ~ITEM) | LEGEND | CLOSED
+        inside_line = false
+    }
+    if n == dom.ROOT { return (t & ~(OUT | FIXED | SHIFTED)) | CLOSED | HOLDS_ABSOLUTE | HOLDS_FIXED | overflow_traits(s) | base_traits(s) }
+    if inside_line {
+        if t & OUT != 0 { t |= INLINE_OUT }
+        else if !item {
+            // Nothing that sizes, clips or transforms applies to an inline element.
+            if s.display is .Inline && !special && node.tag != "fieldset" { return t | INLINE }
+            t |= ATOMIC | CLOSED
+        }
+    }
+    if lifts(s) { t |= HOLDS_ABSOLUTE | HOLDS_FIXED }
+    if s.container != 0 || s.line_clamp != 0 || !(s.align_content is .Normal) { t |= CLOSED }
+    t | overflow_traits(s) | base_traits(s)
+}
+
+/// Whether the box is moved or filtered as a whole, which makes it the frame of everything inside, fixed boxes too.
+fn lifts(s: dom.Style) -> bool {
+    s.transforms.len() > 0 || s.translate is .Some(_) || s.rotate is .Some(_) || s.scale is .Some(_) || s.perspective is .Some(_) || s.keeps_3d
+        || s.filters.len() > 0 || s.backdrop_filters.len() > 0 || s.will_change
+}
+
+fn scrolls(o: dom.Overflow) -> bool { o is .Hidden | .Auto | .Scroll }
+
+/// When one axis scrolls, `visible` on the other means `auto`.
+fn overflow_x(s: dom.Style) -> dom.Overflow { if s.overflow_x is .Visible && scrolls(s.overflow_y) { .Auto } else { s.overflow_x } }
+fn overflow_y(s: dom.Style) -> dom.Overflow { if s.overflow_y is .Visible && scrolls(s.overflow_x) { .Auto } else { s.overflow_y } }
+
+fn overflow_traits(s: dom.Style) -> u32 {
+    let x = overflow_x(s)
+    let y = overflow_y(s)
+    let t: u32 = 0
+    if scrolls(x) { t |= SCROLLER | SCROLLS_X | CLOSED }
+    if scrolls(y) { t |= SCROLLER | SCROLLS_Y | CLOSED }
+    if !(x is .Visible) { t |= CLIPS_X }
+    if !(y is .Visible) { t |= CLIPS_Y }
+    t
+}
+
+/// Which part of the room the box looks at. The rest is left out of the question, so that an old answer fits more often.
+fn base_traits(s: dom.Style) -> u32 {
+    let t: u32 = 0
+    if relative_size(s, s.width) || relative_size(s, s.min_width) || relative_size(s, s.max_width)
+        || relative_size(s, s.margin_left) || relative_size(s, s.margin_right) || relative_size(s, s.margin_top) || relative_size(s, s.margin_bottom)
+        || relative(s, s.padding_top) || relative(s, s.padding_right) || relative(s, s.padding_bottom) || relative(s, s.padding_left) { t |= USES_BASE_W }
+    if relative_size(s, s.height) || relative_size(s, s.min_height) || relative_size(s, s.max_height)
+        || s.height is .Stretch || s.min_height is .Stretch || s.max_height is .Stretch { t |= USES_BASE_H }
+    if t & USES_BASE_W == 0 && s.width is .Fixed(_) && s.min_width is .Fixed(_) | .Auto && s.max_width is .Fixed(_) | .None { t |= FIXED_WIDTH }
+    if s.ratio is .Some(r) { if r > 0.0 { t |= RATIO } }
+    t
+}
+
+fn relative_size(s: dom.Style, size: dom.Size) -> bool { if size is .Fixed(l) { relative(s, l) } else { false } }
+
+@inline fn traits(l: Layout, n: u32) -> u32 { l.cells[n.to_u64()].traits }
+
+/// The first child that has a box or text, looking through display: contents. NONE when there is none.
+fn first_child(l: Layout, d: dom.Doc, parent: u32) -> u32 { shown_from(l, d, parent, d.nodes[parent.to_u64()].first) }
+
+/// The one after `n`, which `first_child` or `next_child` returned for the same `parent`.
+fn next_child(l: Layout, d: dom.Doc, parent: u32, n: u32) -> u32 { shown_from(l, d, parent, node_behind(d, parent, n)) }
+
+/// The next node in document order that isn't inside `n`, staying below `parent`.
+fn node_behind(d: dom.Doc, parent: u32, n: u32) -> u32 {
+    let at = n
+    loop {
+        let next = d.nodes[at.to_u64()].next
+        if next != dom.NONE { return next }
+        at = d.nodes[at.to_u64()].parent
+        if at == parent || at == dom.NONE { return dom.NONE }
+    }
+}
+
+fn shown_from(l: Layout, d: dom.Doc, parent: u32, n: u32) -> u32 {
+    let at = n
+    loop {
+        if at == dom.NONE { return dom.NONE }
+        let t = traits(l, at)
+        if t & (HIDDEN | CONTENTS | LEGEND) == 0 { return at }
+        let inner = if t & CONTENTS != 0 { d.nodes[at.to_u64()].first } else { dom.NONE }
+        at = if inner != dom.NONE { inner } else { node_behind(d, parent, at) }
+    }
+}
+
+/// The box that lays `n` out, and that its position counts from: the nearest ancestor that is neither an inline element
+/// nor display: contents. For something inside a <span> that's the block with the lines, not the span.
+fn layer_of(l: Layout, d: dom.Doc, n: u32) -> u32 {
+    let at = d.nodes[n.to_u64()].parent
+    loop {
+        if at == dom.NONE || traits(l, at) & (INLINE | CONTENTS) == 0 { return at }
+        at = d.nodes[at.to_u64()].parent
+    }
+}

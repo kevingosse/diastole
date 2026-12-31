@@ -1,0 +1,109 @@
+namespace core
+
+/// For all tests here.
+pub fn test_contract() -> Contract fails { Refused } {
+    Contract.parse(r#"
+    {
+      "format": 1, "hash": "abc",
+      "types": {
+        "Track": {"k":"object","fields":{"id":{"k":"string"},"title":{"k":"string"},"liked":{"k":"boolean"},"note":{"k":"string"}},"optional":["note"]},
+        "Tree": {"k":"object","fields":{"name":{"k":"string"},"children":{"k":"array","of":{"k":"ref","name":"Tree"}}},"optional":[]}
+      },
+      "data": {
+        "tracks": {"k":"array","of":{"k":"ref","name":"Track"}},
+        "currentId": {"k":"union","of":[{"k":"string"},{"k":"null"}]},
+        "volume": {"k":"number"},
+        "repeat": {"k":"union","of":[{"k":"literal","value":"off"},{"k":"literal","value":"all"},{"k":"literal","value":"one"}]},
+        "scores": {"k":"record","of":{"k":"number"}}
+      },
+      "streams": {"spectrum": {"length": 48}, "wave": {"length": 100}},
+      "commands": {
+        "play": {"params":[{"name":"id","type":{"k":"string"},"optional":true}],"returns":null},
+        "seek": {"params":[{"name":"sec","type":{"k":"number"}}],"returns":null},
+        "add": {"params":[{"name":"track","type":{"k":"ref","name":"Track"}}],"returns":null},
+        "plant": {"params":[{"name":"tree","type":{"k":"ref","name":"Tree"}}],"returns":null},
+        "setRepeat": {"params":[{"name":"mode","type":{"k":"union","of":[{"k":"literal","value":"off"},{"k":"literal","value":"all"}]}}],"returns":null},
+        "search": {"params":[{"name":"text","type":{"k":"string"}}],"returns":{"k":"array","of":{"k":"ref","name":"Track"}}}
+      },
+      "source": ""
+    }"#)?
+}
+
+fn json(text: str) -> Json fails { Unreadable } { parse_json(text)? }
+
+fn call(command: str, args: str) -> str fails { Refused, Unreadable } {
+    let c = test_contract()?
+    let given = json(args)?
+    let .Some(i) = c.find_command(command) else { return "no such command" }
+    c.check_call(c.commands[i], mut given) catch { Refused { why } => return "refused: $why" }
+    given.to_text()
+}
+
+test "calls are checked, and lose what the contract doesn't name" {
+    assert call("play", "[]")? == "[]"
+    assert call("play", r#"["t1"]"#)? == r#"["t1"]"#
+    assert call("play", "[null]")? == "[]"
+    assert call("play", "[5]")? == "refused: play(): id should be a string, not 5"
+    assert call("play", r#"["a","b"]"#)? == "refused: play() takes 1 arguments, not 2"
+    assert call("seek", "[]")? == "refused: seek() needs 'sec'"
+    assert call("seek", "[null]")? == "refused: seek() needs 'sec'"
+    assert call("seek", r#"["1"]"#)? == r#"refused: seek(): sec should be a number, not "1""#
+    assert call("seek", "{}")? == "refused: the arguments of seek() must be an array"
+    assert call("setRepeat", r#"["one"]"#)? == r#"refused: setRepeat(): mode should be "off" or "all", not "one""#
+    assert call("add", r#"[{"id":"a","title":"b"}]"#)? == "refused: add(): track has no 'liked'"
+    assert call("add", r#"[{"id":"a","title":"b","liked":1}]"#)? == "refused: add(): track.liked should be a boolean, not 1"
+    assert call("add", r#"[{"id":"a","title":"b","liked":true,"evil":{"x":1}}]"#)? == r#"[{"id":"a","title":"b","liked":true}]"#
+    assert call("plant", r#"[{"name":"a","children":[{"name":"b","children":[],"x":1}]}]"#)? == r#"[{"name":"a","children":[{"name":"b","children":[]}]}]"#
+}
+
+fn data(path: str, value: str) -> str fails { Refused, Unreadable } {
+    let .Some(steps) = parse_path(path) else { return "bad test" }
+    let value = json(value)?
+    let c = test_contract()?
+    c.check_at(steps, value) catch { Refused { why } => return why }
+    "ok"
+}
+
+test "data are checked at any place" {
+    assert data("volume", "0.5")? == "ok"
+    assert data("volume", r#""loud""#)? == r#"volume should be a number, not "loud""#
+    assert data("currentId", "null")? == "ok"
+    assert data("currentId", "1")? == "currentId should be a string or null, not 1"
+    assert data("tracks[3].liked", "true")? == "ok"
+    assert data("tracks[3].liked", "1")? == "tracks[3].liked should be a boolean, not 1"
+    assert data("tracks[3].lyrics", "1")? == "the contract has nothing at tracks[3].lyrics"
+    assert data("tracks", r#"[{"id":"a","title":"b","liked":true},{"id":"a"}]"#)? == "tracks[1] has no 'title'"
+    assert data("scores.anna", "3")? == "ok"
+    assert data(r#"scores["a.b"]"#, "3")? == "ok"
+    assert data("nope", "3")? == "the contract has no data called 'nope'"
+}
+
+fn why(contract: str) -> str {
+    let _ = Contract.parse(contract) catch { Refused { why } => return why }
+    "accepted"
+}
+
+test "a contract that makes no sense is refused" {
+    assert why("[]") == "the contract is invalid: 'format' must be 1"
+    assert why(r#"{"format":1,"data":{"a":{"k":"ref","name":"X"}}}"#) == "the contract is invalid: data: unknown type 'X'"
+    let endless = "the contract is invalid: the type A only refers to itself"
+    assert why(r#"{"format":1,"types":{"A":{"k":"ref","name":"B"},"B":{"k":"ref","name":"A"}}}"#) == endless
+    assert why(r#"{"format":1,"types":{"A":{"k":"union","of":[{"k":"null"},{"k":"ref","name":"A"}]}}}"#) == endless
+    assert why(r#"{"format":1,"streams":{"s":{"length":0}}}"#) == "the contract is invalid: the stream s needs a sensible length"
+    assert why(r#"{"format":1}"#) == "accepted"
+    let c = test_contract()?
+    assert c.streams[1].name == "wave" && c.streams[1].offset == 48 && c.streams[1].length == 100
+    assert c.missing_for(Uses { data: ["tracks"], commands: ["play"] }) == ""
+    let greedy = Uses { data: ["tracks", "moods"], streams: ["bass"], commands: ["fly"] }
+    assert c.missing_for(greedy) == "it uses what this app doesn't offer: data 'moods', stream 'bass', command 'fly'"
+}
+
+fn normal(path: str) -> str { if parse_path(path) is .Some(steps) { path_text(steps) } else { "refused" } }
+
+test "a place has one path" {
+    for path in ["a", "a.b", "a[3]", "a[3].b.c[0][1]", r#"scores["a.b"].x"#, "a.b c"] { assert normal(path) == path }
+    assert normal(r#"a["b"]"#) == "a.b"
+    for path in ["", ".", "a.", ".a", "a..b", "[1]", "a[", "a[]", "a[x]", "a[1", "a]", "a[1]b", "a[-1]", r#"a["x]"#, "a[99999999999999999999]"] {
+        assert normal(path) == "refused"
+    }
+}

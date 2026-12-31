@@ -1,0 +1,39 @@
+/// The content of <img>.
+namespace paint
+
+fn draw_picture(d: dom.Doc, n: u32, x: f32, y: f32, mut out: Drawing) needs { Atlas } {
+    out.on_screen = false
+    let s = style_of(d, n)
+    let picture = Atlas.image(node_of(d, n).attr("src") ?? "")
+    if !s.text.visible || picture.texture == 0 || picture.w <= 0.0 || picture.h <= 0.0 { return }
+    let box = box_of(d, n)
+    let k = d.scale
+    let e = borders_px(box.border, k)
+    let room = Bounds {
+        x0: snap(x) + e.left + box.padding.left * k, y0: snap(y) + e.top + box.padding.top * k
+        x1: snap(x + box.w * k) - e.right - box.padding.right * k, y1: snap(y + box.h * k) - e.bottom - box.padding.bottom * k
+    }
+    let rw = room.x1 - room.x0
+    let rh = room.y1 - room.y0
+    if room.empty() { return }
+    let contain = least(rw / picture.w, rh / picture.h)
+    let cover = most(rw / picture.w, rh / picture.h)
+    let (w, h) = match s.object_fit {
+        .Fill => (rw, rh)
+        .Contain => (picture.w * contain, picture.h * contain)
+        .Cover => (picture.w * cover, picture.h * cover)
+        .None => (picture.w * k, picture.h * k)
+        .ScaleDown => { let f = least(contain, k); (picture.w * f, picture.h * f) }
+    }
+    let left = room.x0 + s.resolve(s.object_x, (rw - w) / k) * k
+    let top = room.y0 + s.resolve(s.object_y, (rh - h) / k) * k
+    // Only the part inside of the box, or a large picture would need a clip.
+    let seen = Bounds { x0: left, y0: top, x1: left + w, y1: top + h }.common(room)
+    if seen.empty() { return }
+    let sx = picture.w / w
+    let sy = picture.h / h
+    out.add(Inst {
+        kind: IMAGE, rect: f4(seen.x0, seen.y0, seen.x1 - seen.x0, seen.y1 - seen.y0), a: f4((seen.x0 - left) * sx, (seen.y0 - top) * sy, (seen.x1 - seen.x0) * sx, (seen.y1 - seen.y0) * sy)
+        b: f4(picture.texture.to_f32(), 0.0, 0.0, 0.0), color: half_color(dom.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 })
+    }, seen)
+}

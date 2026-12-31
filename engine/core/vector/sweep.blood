@@ -1,0 +1,533 @@
+/// From runs to coverage, one pixel row after the other.
+namespace vector
+
+/// 8 of the runs that come through the current row. Every property is an array, to move all 8 at once.
+///
+/// The runs are in order from left to right. The last group is filled up with runs that are never reached.
+@derive(Copy) priv struct Group {
+    /// Where they enter the row, and where they leave it.
+    priv x: [f32; 8] = [std.f32.INFINITY; 8], priv to: [f32; 8] = [std.f32.INFINITY; 8]
+    /// Their current lines: where each one starts, and how x changes with y.
+    priv from_x: [f32; 8] = [std.f32.INFINITY; 8], priv from_y: [f32; 8] = [0.0; 8], priv slope: [f32; 8] = [0.0; 8]
+    /// The y at which that line ends. 0 before the first line and OVER after the last one.
+    priv until: [f32; 8] = [std.f32.INFINITY; 8]
+    priv winding: [i32; 8] = [0; 8]
+    /// Which side is inside: 1 the right one, -1 the left one, 0 both or neither.
+    priv sign: [f32; 8] = [0.0; 8]
+    priv run: [u32; 8] = [NONE; 8]
+    /// How far they reach in the row, and 0.5 / (hi - lo).
+    priv lo: [f32; 8] = [0.0; 8], priv hi: [f32; 8] = [0.0; 8], priv half: [f32; 8] = [0.0; 8]
+    /// Index of the `Bend` for those that don't just go straight through the row.
+    priv bend: [u32; 8] = [NONE; 8]
+}
+
+priv const OVER: f32 = -1.0
+
+/// What stays the same for a run when others come before it or leave.
+@derive(Copy) priv struct Walk {
+    priv x: f32 = std.f32.INFINITY
+    priv from_x: f32 = std.f32.INFINITY, priv from_y: f32 = 0.0, priv slope: f32 = 0.0, priv until: f32 = std.f32.INFINITY
+    priv winding: i32 = 0
+    priv run: u32 = NONE
+}
+
+/// A run with a corner in the current row, or one that starts or ends there: the lines `from..to`, between two heights.
+@derive(Copy) priv struct Bend { priv k: u64 = 0, priv from: u64 = 0, priv to: u64 = 0, priv top: f32 = 0.0, priv bottom: f32 = 1.0 }
+
+/// A piece of a line inside one row. y goes from 0 to 1.
+@derive(Copy) priv struct Line { priv x0: f32 = 0.0, priv y0: f32 = 0.0, priv x1: f32 = 0.0, priv y1: f32 = 0.0, priv winding: i32 = 0 }
+
+/// Neighbouring runs that overlap or touch. Next to a cluster, the winding number is the same at every height: where a
+/// run ends inside of the row, the path goes on with another run from the same point, which is in the cluster too.
+@derive(Copy) priv struct Cluster { priv lo: f32 = 0.0, priv hi: f32 = 0.0, priv from: u64 = 0, priv to: u64 = 0, priv whole: bool = false }
+
+/// What one pixel row works with.
+priv struct Row {
+    /// The runs that start in it.
+    priv fresh: Vec<Walk> = []
+    priv bends: Vec<Bend> = []
+    priv lines: Vec<Line> = []
+    priv clusters: Vec<Cluster> = []
+    priv edges: Vec<Edge> = []
+    priv reaching: Vec<Edge> = []
+    priv overlap: Overlap = Overlap {}
+}
+
+/// What the runs do in a row.
+@derive(Copy) priv struct Moves {
+    /// Two of them change places, or come too close to tell without a second look. Then they have to be sorted again.
+    priv crossed: bool = false
+    priv ended: bool = false
+    /// All go straight down.
+    priv still: bool = true
+}
+
+/// Writes `w * h` bytes, and up to SPARE more.
+@overflow(wrap)
+priv fn sweep(mut work: Work, mut coverage: Vec<u8>, w: u64, h: u64, even_odd: bool) {
+    let xs = work.outline.xs.view_of()[0..work.outline.len]
+    let ys = work.outline.ys.view_of()[0..work.outline.len]
+    let count: u64 = 0
+    // False while there are too many runs to keep them in order. Then the next try is some rows later, each time twice
+    // as many.
+    let sorted = true
+    let next_try: u64 = 0
+    let pause: u64 = 1
+    let row: u64 = 0
+    while row < h {
+        if work.starts[row] != NONE {
+            count = enter(mut work.groups, count, mut work.row.fresh, work.runs, work.starts[row], xs, ys)
+            find_signs(mut work.groups, count, even_odd)
+        }
+        let groups = work.groups.slice_mut(0, (count + 7) / 8)
+        let moves = Moves {}
+        // Whether the row above has the same runs, and all of them went straight down.
+        let still = false
+        while true {
+            let out = coverage.slice_mut(row * w, row * w + w + SPARE)
+            if count == 0 {
+                fill_bytes(mut out, 0, w, 0.0)
+            } else {
+                moves = go_down(mut groups, mut work.row, mut work.runs, xs, ys, row.to_u32().to_f32())
+                if sorted && work.row.bends.len() > 0 { moves.crossed = !bends_in_order(groups, count, mut work.row) || moves.crossed }
+                if moves.still && still {
+                    repeat_row(mut coverage.slice_mut(row * w - w, row * w + w + SPARE), w)
+                } else if !sorted {
+                    cover_crowd(groups, count, mut work.row, mut out, w, even_odd)
+                } else if moves.crossed {
+                    cover_touching(groups, count, mut work.row, mut out, w, even_odd)
+                } else {
+                    cover_apart(groups, work.row.bends, work.row.lines, mut work.row.reaching, mut out, w)
+                }
+                still = moves.still
+                for b in work.row.bends { groups[b.k / 8].bend[b.k & 7] = NONE }
+            }
+            row += 1
+            if moves.ended || moves.crossed || !sorted || row == h || work.starts[row] != NONE { break }
+        }
+        if moves.ended { count = leave(mut groups, count) }
+        let changed = moves.ended || moves.crossed || !sorted
+        if moves.crossed || !sorted {
+            sorted = (count <= MANY_RUNS || row >= next_try) && sort(mut groups, count)
+            if sorted {
+                pause = 1
+            } else if row >= next_try {
+                next_try = row + pause
+                pause *= 2
+            }
+        }
+        if changed && sorted { find_signs(mut groups, count, even_odd) }
+    }
+}
+
+/// Copies the first `w` bytes to the next ones, in steps of 32.
+@inline(always) @overflow(wrap)
+priv fn repeat_row(mut rows: [u8], w: u64) {
+    let k: u64 = 0
+    while k < w {
+        std.simd.u8x32.store(std.simd.u8x32.load(rows, k), mut rows, w + k)
+        k += 32
+    }
+}
+
+/// Moves all runs to the bottom of the row.
+///
+/// Straight ones that keep their order from top to bottom have it at every height between.
+@inline(always) @overflow(wrap)
+priv fn go_down(mut groups: [Group], mut row: Row, mut runs: Vec<Run>, xs: [f32], ys: [f32], top: f32) -> Moves {
+    let moves = Moves {}
+    row.bends.clear()
+    row.lines.clear()
+    let bottom = std.simd.f32x8.splat(top + 1.0)
+    let left = std.f32.NEG_INFINITY
+    let left_bent: u32 = 0
+    for i in 0..groups.len {
+        let x0 = std.simd.f32x8.load_slice(groups[i].to, 0)
+        let from_x = std.simd.f32x8.load_slice(groups[i].from_x, 0)
+        let from_y = std.simd.f32x8.load_slice(groups[i].from_y, 0)
+        let x1 = from_x + (bottom - from_y) * std.simd.f32x8.load_slice(groups[i].slope, 0)
+        let lo = std.simd.f32x8.min(x0, x1)
+        let hi = std.simd.f32x8.max(x0, x1)
+        std.simd.f32x8.store_slice(x0, mut groups[i].x, 0)
+        std.simd.f32x8.store_slice(x1, mut groups[i].to, 0)
+        std.simd.f32x8.store_slice(lo, mut groups[i].lo, 0)
+        std.simd.f32x8.store_slice(hi, mut groups[i].hi, 0)
+        std.simd.f32x8.store_slice(std.simd.f32x8.splat(0.5) / std.simd.f32x8.max(hi - lo, std.simd.f32x8.splat(THIN)), mut groups[i].half, 0)
+        let bent = std.simd.boolx8.bitmask(std.simd.f32x8.load_slice(groups[i].until, 0) <= bottom)
+        let t = x1.to_array()
+        let beside = std.simd.f32x8.from_array([left, t[0], t[1], t[2], t[3], t[4], t[5], t[6]])
+        left = t[7]
+        let crossed = std.simd.boolx8.bitmask(beside > x1 + std.simd.f32x8.splat(CLOSE))
+        // Pairs with a bent run are looked at later.
+        if crossed & ~(bent | (bent << 1) | left_bent) != 0 { moves.crossed = true }
+        if (bent | std.simd.boolx8.bitmask(x0 != x1)) != 0 { moves.still = false }
+        left_bent = bent >> 7
+        while bent != 0 {
+            let ends = follow(mut groups[i], bent.trailing_zeros().to_u64() & 7, i * 8, mut row, mut runs, xs, ys, top)
+            moves.ended = moves.ended || ends
+            bent = bent & (bent - 1)
+        }
+    }
+    moves
+}
+
+/// Follows a run to the bottom of the row, or to its end, which returns true. Notes its lines on the way.
+@inline(always) @overflow(wrap)
+priv fn follow(mut g: Group, lane: u64, first: u64, mut row: Row, mut runs: Vec<Run>, xs: [f32], ys: [f32], top: f32) -> bool {
+    let r = runs[g.run[lane].to_u64()]
+    let bottom = top + 1.0
+    let at = r.at
+    let x = g.x[lane]
+    let y = most(ys[(at - r.step).to_u64()], top)
+    let bend = Bend { k: first + lane, from: row.lines.len(), top: y - top }
+    let lo = x
+    let hi = x
+    let until = OVER
+    while true {
+        let to_x = xs[at.to_u64()]
+        let to_y = ys[at.to_u64()]
+        if to_y > bottom {
+            // The line goes on in the next row.
+            let slope = (to_x - x) / (to_y - y)
+            g.from_x[lane] = x
+            g.from_y[lane] = y
+            g.slope[lane] = slope
+            until = to_y
+            if y < bottom {
+                // Rounding must not carry it past the end of the line.
+                let end = least(most(x + (bottom - y) * slope, least(x, to_x)), most(x, to_x))
+                row.lines.push(Line { x0: x, y0: y - top, x1: end, y1: 1.0, winding: r.winding })
+                lo = least(end, lo)
+                hi = most(end, hi)
+                x = end
+                y = bottom
+            }
+            break
+        }
+        // Level lines only matter inside of the row, where they join two others.
+        if to_y > y || (to_x != x && y < bottom && y > top) {
+            row.lines.push(Line { x0: x, y0: y - top, x1: to_x, y1: to_y - top, winding: r.winding })
+            lo = least(to_x, lo)
+            hi = most(to_x, hi)
+        }
+        x = to_x
+        y = to_y
+        if at == r.last { break }
+        at += r.step
+    }
+    runs[g.run[lane].to_u64()].at = at
+    g.until[lane] = until
+    g.to[lane] = x
+    g.lo[lane] = lo
+    g.hi[lane] = hi
+    g.bend[lane] = row.bends.len().to_u32()
+    bend.to = row.lines.len()
+    bend.bottom = y - top
+    row.bends.push(bend)
+    until == OVER
+}
+
+/// Compares the bent runs with their neighbours.
+@inline(always) @overflow(wrap)
+priv fn bends_in_order(groups: [Group], count: u64, mut row: Row) -> bool {
+    let good = true
+    for i in 0..row.bends.len() {
+        let k = row.bends[i].k
+        if k > 0 && !(in_order(groups, mut row, k) && starts_in_order(groups, k)) { good = false }
+        // If the next one is bent too, this is its business.
+        if k + 1 < count && groups[(k + 1) / 8].bend[(k + 1) & 7] == NONE && !(in_order(groups, mut row, k + 1) && starts_in_order(groups, k + 1)) { good = false }
+    }
+    good
+}
+
+/// Whether run k is to the right of run k - 1 where the next row starts. Right between the two rows, a level line can
+/// take a run past others without crossing them in either row.
+@inline(always) @overflow(wrap)
+priv fn starts_in_order(groups: [Group], k: u64) -> bool { groups[(k - 1) / 8].to[(k - 1) & 7] <= groups[k / 8].to[k & 7] + CLOSE }
+
+/// Whether run k is to the right of run k - 1 at every height of the row.
+///
+/// If that is so for all neighbours, it has to be so for any two runs, and those that aren't there all the way must not
+/// change the winding number for others. So neighbours are either apart, or they are there at the same heights and reach
+/// at least as far to the left and to the right in the same order. Then runs that start or end at the same point, one
+/// going down and one going up, are never on different sides of another one.
+@inline(always) @overflow(wrap)
+priv fn in_order(groups: [Group], mut row: Row, k: u64) -> bool {
+    if groups[(k - 1) / 8].hi[(k - 1) & 7] + 10.0 * CLOSE < groups[k / 8].lo[k & 7] { return true }
+    compare(groups, mut row, k)
+}
+
+@inline(never) @overflow(wrap)
+priv fn compare(groups: [Group], mut row: Row, k: u64) -> bool {
+    let g = groups[(k - 1) / 8]
+    let h = groups[k / 8]
+    if g.lo[(k - 1) & 7] > h.lo[k & 7] + CLOSE || g.hi[(k - 1) & 7] > h.hi[k & 7] + CLOSE { return false }
+    let a = bend_of(groups, mut row, k - 1)
+    let b = bend_of(groups, mut row, k)
+    a.top == b.top && a.bottom == b.bottom && stays_left(row.lines, a, b)
+}
+
+/// The lines of a run. For a straight one, its line has to be noted first.
+@overflow(wrap)
+priv fn bend_of(groups: [Group], mut row: Row, k: u64) -> Bend {
+    let bend = groups[k / 8].bend[k & 7]
+    if bend != NONE { return row.bends[bend.to_u64()] }
+    let at = row.lines.len()
+    row.lines.push(straight_line(groups, k))
+    Bend { k, from: at, to: at + 1 }
+}
+
+@inline
+priv fn straight_line(groups: [Group], k: u64) -> Line {
+    Line { x0: groups[k / 8].x[k & 7], y0: 0.0, x1: groups[k / 8].to[k & 7], y1: 1.0, winding: groups[k / 8].winding[k & 7] }
+}
+
+/// Whether `a` is never to the right of `b`. Both are there at the same heights.
+@overflow(wrap)
+priv fn stays_left(lines: [Line], a: Bend, b: Bend) -> bool {
+    let i = a.from
+    let j = b.from
+    if lines[i].x0 > lines[j].x0 + CLOSE { return false }
+    // Between two corners both are straight, so it's enough to compare at the height of every corner.
+    while i < a.to && j < b.to {
+        let l = lines[i]
+        let r = lines[j]
+        if l.y1 <= r.y1 {
+            if l.x1 > x_at(r, l.y1) + CLOSE { return false }
+            i += 1
+        }
+        if r.y1 <= l.y1 {
+            if x_at(l, r.y1) > r.x1 + CLOSE { return false }
+            j += 1
+        }
+    }
+    true
+}
+
+/// Where a line is at a height. For level lines, that is their end. Never use its slope for this: lines can be so flat
+/// that it is infinite.
+@inline(always)
+priv fn x_at(l: Line, y: f32) -> f32 {
+    if y >= l.y1 { l.x1 } else if y <= l.y0 { l.x0 } else { l.x0 + (l.x1 - l.x0) * ((y - l.y0) / (l.y1 - l.y0)) }
+}
+
+/// Covers a row in which all runs keep their order. Nearly all rows are like that.
+@inline(always) @overflow(wrap)
+priv fn cover_apart(groups: [Group], bends: [Bend], lines: [Line], mut reaching: Vec<Edge>, mut out: [u8], w: u64) {
+    let window = open_window(mut out, groups[0].lo[0])
+    for i in 0..groups.len {
+        let visible = std.simd.boolx8.bitmask(std.simd.f32x8.load_slice(groups[i].sign, 0) != std.simd.f32x8.splat(0.0))
+        while visible != 0 {
+            add_run(mut window, mut reaching, mut out, groups[i], visible.trailing_zeros().to_u64() & 7, bends, lines)
+            visible = visible & (visible - 1)
+        }
+    }
+    close_window(mut window, mut reaching, mut out, w)
+}
+
+@inline(always) @overflow(wrap)
+priv fn add_run(mut window: Window, mut reaching: Vec<Edge>, mut out: [u8], g: Group, lane: u64, bends: [Bend], lines: [Line]) {
+    go_to(mut window, mut reaching, mut out, g.lo[lane])
+    if g.bend[lane] == NONE {
+        add_edge(mut window, mut reaching, Edge { lo: g.lo[lane], hi: g.hi[lane], half: g.half[lane], d: g.sign[lane] })
+    } else {
+        let bend = bends[g.bend[lane].to_u64()]
+        for l in lines[bend.from..bend.to] { add_edge(mut window, mut reaching, edge(l.x0, l.x1, (l.y1 - l.y0) * g.sign[lane])) }
+    }
+}
+
+/// Covers a row in which runs cross somewhere.
+@inline(never) @overflow(wrap)
+priv fn cover_touching(groups: [Group], count: u64, mut row: Row, mut out: [u8], w: u64, even_odd: bool) {
+    find_clusters(mut row.clusters, groups, count, row.bends)
+    let window = open_window(mut out, row.clusters[0].lo)
+    let winding: i32 = 0
+    for c in 0..row.clusters.len() {
+        let cluster = row.clusters[c]
+        let simple = true
+        for k in cluster.from + 1..cluster.to { simple = simple && in_order(groups, mut row, k) }
+        if simple {
+            for k in cluster.from..cluster.to {
+                if groups[k / 8].sign[k & 7] != 0.0 { add_run(mut window, mut row.reaching, mut out, groups[k / 8], k & 7, row.bends, row.lines) }
+            }
+        } else {
+            row.edges.clear()
+            row.overlap.runs.clear()
+            for k in cluster.from..cluster.to {
+                let bend = bend_of(groups, mut row, k)
+                row.overlap.runs.push(Span { at: bend.from, end: bend.to })
+            }
+            resolve(mut row.overlap, row.lines, cluster.lo, cluster.hi, winding, even_odd, mut row.edges)
+            add_edges(mut window, mut row.reaching, mut out, mut row.edges)
+        }
+        for k in cluster.from..cluster.to { winding += groups[k / 8].winding[k & 7] }
+    }
+    close_window(mut window, mut row.reaching, mut out, w)
+}
+
+/// Covers a row with very many runs in no order. `row.lines` has those of the bent ones, and only those.
+@inline(never) @overflow(wrap)
+priv fn cover_crowd(groups: [Group], count: u64, mut row: Row, mut out: [u8], w: u64, even_odd: bool) {
+    let lo = std.f32.INFINITY
+    let hi: f32 = 0.0
+    for k in 0..count {
+        lo = least(groups[k / 8].lo[k & 7], lo)
+        hi = most(groups[k / 8].hi[k & 7], hi)
+        if groups[k / 8].bend[k & 7] == NONE { row.lines.push(straight_line(groups, k)) }
+    }
+    row.edges.clear()
+    row.overlap.runs.clear()
+    row.overlap.runs.push(Span { at: 0, end: row.lines.len() })
+    sample(mut row.overlap, row.lines, lo, hi, 0.0, 1.0, 0, even_odd, mut row.edges)
+    let window = open_window(mut out, lo)
+    add_edges(mut window, mut row.reaching, mut out, mut row.edges)
+    close_window(mut window, mut row.reaching, mut out, w)
+}
+
+/// Adds edges in any order. They are further left than all that comes after them.
+@overflow(wrap)
+priv fn add_edges(mut window: Window, mut reaching: Vec<Edge>, mut out: [u8], mut edges: Vec<Edge>) {
+    let sorted = true
+    for k in 1..edges.len() { sorted = sorted && edges[k - 1].lo <= edges[k].lo }
+    if !sorted { edges.sort_unstable_by { a, b => if a.lo < b.lo { .Less } else if a.lo > b.lo { .Greater } else { .Equal } } }
+    for e in edges {
+        go_to(mut window, mut reaching, mut out, e.lo)
+        add_edge(mut window, mut reaching, e)
+    }
+}
+
+/// Groups the runs, which are sorted by where they enter the row, from left to right.
+@overflow(wrap)
+priv fn find_clusters(mut clusters: Vec<Cluster>, groups: [Group], count: u64, bends: [Bend]) {
+    clusters.clear()
+    for k in 0..count {
+        let bend = groups[k / 8].bend[k & 7]
+        let whole = bend == NONE || (bends[bend.to_u64()].top == 0.0 && bends[bend.to_u64()].bottom == 1.0)
+        let new = Cluster { lo: groups[k / 8].lo[k & 7], hi: groups[k / 8].hi[k & 7], from: k, to: k + 1, whole }
+        // A run can reach back over several clusters.
+        while clusters.len() > 0 {
+            let last = clusters[clusters.len() - 1]
+            if new.lo > last.hi || (new.lo == last.hi && new.whole && last.whole) { break }
+            new = Cluster { lo: least(new.lo, last.lo), hi: most(new.hi, last.hi), from: last.from, to: new.to, whole: new.whole && last.whole }
+            clusters.truncate(clusters.len() - 1)
+        }
+        clusters.push(new)
+    }
+}
+
+/// Lets in the runs that start in this row. Returns how many there are now.
+@inline(never) @overflow(wrap)
+priv fn enter(mut groups: Vec<Group>, count: u64, mut fresh: Vec<Walk>, runs: Vec<Run>, first: u32, xs: [f32], ys: [f32]) -> u64 {
+    fresh.clear()
+    let next = first
+    while next != NONE {
+        let r = runs[next.to_u64()]
+        let start = (r.at - r.step).to_u64()
+        let slope = (xs[r.at.to_u64()] - xs[start]) / (ys[r.at.to_u64()] - ys[start])
+        fresh.push(Walk { x: xs[start], slope, until: 0.0, winding: r.winding, run: next })
+        next = r.next
+    }
+    // Where two of them start at the same point, their direction tells which one is on the left.
+    fresh.sort_unstable_by { a, b => if a.x < b.x || (a.x == b.x && a.slope < b.slope) { .Less } else if a.x == b.x && a.slope == b.slope { .Equal } else { .Greater } }
+    let new = fresh.len()
+    while groups.len() * 8 < count + new { groups.push(Group {}) }
+    let all = groups.slice_mut(0, (count + new + 7) / 8)
+    let i = count
+    let j = new
+    while j > 0 {
+        if i > 0 && all[(i - 1) / 8].to[(i - 1) & 7] > fresh[j - 1].x {
+            i -= 1
+            put(mut all, i + j, walk_at(all, i))
+        } else {
+            j -= 1
+            put(mut all, i + j, fresh[j])
+        }
+    }
+    fill_up(mut all, count + new)
+    count + new
+}
+
+@inline(always)
+priv fn walk_at(groups: [Group], k: u64) -> Walk {
+    let i = k / 8
+    let l = k & 7
+    Walk { x: groups[i].to[l], from_x: groups[i].from_x[l], from_y: groups[i].from_y[l], slope: groups[i].slope[l], until: groups[i].until[l], winding: groups[i].winding[l], run: groups[i].run[l] }
+}
+
+@inline(always)
+priv fn put(mut groups: [Group], k: u64, w: Walk) {
+    let i = k / 8
+    let l = k & 7
+    groups[i].to[l] = w.x
+    groups[i].from_x[l] = w.from_x
+    groups[i].from_y[l] = w.from_y
+    groups[i].slope[l] = w.slope
+    groups[i].until[l] = w.until
+    groups[i].winding[l] = w.winding
+    groups[i].run[l] = w.run
+}
+
+/// Fills the last group up with runs that are never reached.
+@inline @overflow(wrap)
+priv fn fill_up(mut groups: [Group], count: u64) {
+    let k = count
+    while k & 7 != 0 {
+        put(mut groups, k, Walk {})
+        groups[k / 8].sign[k & 7] = 0.0
+        k += 1
+    }
+}
+
+/// Removes the runs that are over. Returns how many are left.
+@inline(never) @overflow(wrap)
+priv fn leave(mut groups: [Group], count: u64) -> u64 {
+    let kept: u64 = 0
+    for k in 0..count {
+        if groups[k / 8].until[k & 7] == OVER { continue }
+        if kept != k { put(mut groups, kept, walk_at(groups, k)) }
+        kept += 1
+    }
+    fill_up(mut groups, kept)
+    kept
+}
+
+/// Finds out for every run which side of it is inside.
+@inline(never) @overflow(wrap)
+priv fn find_signs(mut groups: [Group], count: u64, even_odd: bool) {
+    let winding: i32 = 0
+    for k in 0..count {
+        let after = winding + groups[k / 8].winding[k & 7]
+        groups[k / 8].sign[k & 7] = border_sign(winding, after, even_odd)
+        winding = after
+    }
+}
+
+/// Which side of an edge is inside: 1 the right one, -1 the left one, 0 both or neither.
+@inline(always) @overflow(wrap)
+priv fn border_sign(before: i32, after: i32, even_odd: bool) -> f32 {
+    let was = if even_odd { before & 1 != 0 } else { before != 0 }
+    let is_now = if even_odd { after & 1 != 0 } else { after != 0 }
+    if was == is_now { 0.0 } else if is_now { 1.0 } else { -1.0 }
+}
+
+/// Puts the runs in order again after some have crossed. False if there are too many for that.
+@inline(never) @overflow(wrap)
+priv fn sort(mut groups: [Group], count: u64) -> bool {
+    let steps: u64 = 0
+    for i in 1..count {
+        let walk = walk_at(groups, i)
+        let j = i
+        while j > 0 && groups[(j - 1) / 8].to[(j - 1) & 7] > walk.x {
+            put(mut groups, j, walk_at(groups, j - 1))
+            j -= 1
+        }
+        if j == i { continue }
+        put(mut groups, j, walk)
+        steps += i - j
+        if count > MANY_RUNS && steps > 8 * count { return false }
+    }
+    true
+}
+
+/// With more runs than this, sorting them again and again takes too long when they lie across each other.
+priv const MANY_RUNS: u64 = 512

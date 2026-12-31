@@ -1,0 +1,43 @@
+namespace layout
+
+// The <legend> of a <fieldset> stands in the top border. The content begins below it, as if there was more padding, and a
+// fixed height includes it. Its own margin at the top doesn't count. All of this was measured in Chromium.
+
+/// Whether `n` is the legend that its fieldset shows in the border. That's the first one that takes part in the layout.
+fn is_legend(d: dom.Doc, n: u32) -> bool {
+    let up = d.nodes[n.to_u64()].parent
+    if d.nodes[n.to_u64()].tag != "legend" || up == dom.NONE || d.nodes[up.to_u64()].tag != "fieldset" { return false }
+    // Then the fieldset has no border.
+    if d.styles[up.to_u64()].display is .Contents { return false }
+    let at = d.nodes[up.to_u64()].first
+    while at != n {
+        let s = d.styles[at.to_u64()]
+        if d.nodes[at.to_u64()].tag == "legend" && !(s.display is .None | .Contents) && !(s.position is .Absolute | .Fixed) { return false }
+        at = d.nodes[at.to_u64()].next
+    }
+    true
+}
+
+/// The legend of box `n`, or NONE.
+fn legend_of(l: Layout, d: dom.Doc, n: u32) -> u32 {
+    if d.nodes[n.to_u64()].tag != "fieldset" { return dom.NONE }
+    let at = d.nodes[n.to_u64()].first
+    while at != dom.NONE && traits(l, at) & LEGEND == 0 { at = d.nodes[at.to_u64()].next }
+    at
+}
+
+/// Lays out the legend `n` of `f.node`. Returns how much room it takes below the border.
+fn lay_legend(mut l: Layout, d: dom.Doc, f: Frame, n: u32, border: dom.Edges) -> f32 needs { dom.Text } {
+    let s = d.styles[n.to_u64()]
+    let w = max(f.w - sum_x(f.pad), 0.0)
+    let a = lay(mut l, d, n, Space { w, base_w: w, how: FIT_W }, f.mode)
+    let m = margins(s, w)
+    let y = max(snap((border.top - a.h) / 2.0), 0.0)
+    if f.mode is .Place {
+        let free = max(w - a.w - sum_x(m), 0.0)
+        let x = f.pad.left + m.left + if !(s.margin_left is .Auto) { 0.0 } else if s.margin_right is .Auto { snap(free / 2.0) } else { free }
+        let by = if traits(l, n) & SHIFTED == 0 { dom.Point {} } else { relative_shift(s, w, UNKNOWN) }
+        put(mut l, f.node, n, x + by.x, y + by.y)
+    }
+    max(y + a.h + m.bottom - border.top, 0.0)
+}

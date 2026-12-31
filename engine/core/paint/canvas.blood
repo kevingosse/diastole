@@ -1,0 +1,807 @@
+/// Canvas content: the calls of the 2D API, turned into the same instances as everything else.
+///
+/// So a canvas is as sharp as the screen under any transform, and a frame of it costs no more than its calls. Browsers
+/// paint into a bitmap instead. That difference shows only when a call removes something that is already there, or
+/// blends in a special way: then the whole canvas is drawn into a layer first.
+namespace paint
+
+/// What a canvas last drew: `dia_canvas_op` words from dia_script.h, and the text that they refer to.
+pub struct CanvasContent { pub words: Vec<u32> = [], pub text: str = "" }
+
+/// The two things in canvas calls that are written in CSS. Supplied by the engine, which has a parser and remembers the
+/// answers.
+pub service Words {
+    fn color(text: str) -> dom.Color
+    /// The `font` and `letterSpacing` properties.
+    fn font(text: str, spacing: str) -> CanvasFont
+}
+@derive(Copy, Eq, Show) pub struct CanvasFont { pub font: u32 = 0, pub size: f32 = 10.0, pub spacing: f32 = 0.0, pub features: u32 = 0 }
+
+// dia_canvas_op
+const V_SAVE: u32 = 1
+const V_RESTORE: u32 = 2
+const V_TRANSFORM: u32 = 3
+const V_SET_TRANSFORM: u32 = 4
+const V_ALPHA: u32 = 5
+const V_BLEND: u32 = 6
+const V_FILL_COLOR: u32 = 7
+const V_STROKE_COLOR: u32 = 8
+const V_FILL_GRADIENT: u32 = 9
+const V_STROKE_GRADIENT: u32 = 10
+const V_LINE_WIDTH: u32 = 11
+const V_CAP: u32 = 12
+const V_JOIN: u32 = 13
+const V_MITER: u32 = 14
+const V_DASH: u32 = 15
+const V_DASH_OFFSET: u32 = 16
+const V_SHADOW: u32 = 17
+const V_FONT: u32 = 18
+const V_ALIGN: u32 = 19
+const V_BASELINE: u32 = 20
+const V_CLEAR_RECT: u32 = 21
+const V_FILL_RECT: u32 = 22
+const V_STROKE_RECT: u32 = 23
+const V_FILL_TEXT: u32 = 24
+const V_STROKE_TEXT: u32 = 25
+const V_FILL: u32 = 26
+const V_STROKE: u32 = 27
+const V_CLIP: u32 = 28
+const V_WITH_PATH: u32 = 29
+const V_BEGIN: u32 = 40
+const V_CLOSE: u32 = 41
+const V_MOVE: u32 = 42
+const V_LINE: u32 = 43
+const V_QUAD: u32 = 44
+const V_CUBIC: u32 = 45
+const V_ARC: u32 = 46
+const V_ARC_TO: u32 = 47
+const V_ELLIPSE: u32 = 48
+const V_RECT: u32 = 49
+const V_ROUND_RECT: u32 = 50
+const V_SVG: u32 = 51
+
+@derive(Copy) struct Ink { color: dom.Color = dom.Color { a: 1.0 }, gradient: u32 = 0 }
+
+@derive(Copy) struct CanvasState {
+    /// Index in `Artist.matrices`.
+    m: u32 = 0
+    alpha: f32 = 1.0, blend: u32 = 0, fill: Ink = Ink {}, stroke: Ink = Ink {}
+    width: f32 = 1.0, cap: dom.Cap = .Butt, join: dom.Join = .Miter, miter: f32 = 10.0
+    dash_from: u32 = 0, dash_count: u32 = 0, dash_offset: f32 = 0.0
+    blur: f32 = 0.0, shadow_x: f32 = 0.0, shadow_y: f32 = 0.0, shadow: dom.Color = dom.Color {}
+    font: CanvasFont = CanvasFont {}, align: u32 = 0, baseline: u32 = 0
+    /// Number of a clip in the drawing.
+    clip: u32 = 0
+}
+
+/// One call that adds to the path: where its numbers are, and the transform at that moment.
+@derive(Copy) struct Part { op: u32 = 0, at: u64 = 0, m: u32 = 0 }
+
+/// A gradient as given: its numbers in canvas units, and its stops in the drawing.
+@derive(Copy) struct RawGradient { kind: u32 = 0, p: simd<f32, 4> = NONE4, from: simd<f32, 4> = NONE4, first: u32 = 0, count: u32 = 0 }
+
+/// A shape the renderer draws by itself.
+@derive(Copy) enum Figure {
+    /// x, y, width, height, and the corners' radii from the top left one.
+    Rect(f32, f32, f32, f32, [f32; 4])
+    /// Centre, radii, rotation in radians.
+    Oval(f32, f32, f32, f32, f32)
+    /// Centre, radius, first angle, sweep.
+    Arc(f32, f32, f32, f32, f32)
+    Line(f32, f32, f32, f32)
+}
+@derive(Copy) struct Placed { figure: Figure, m: u32 = 0, backwards: bool = false }
+
+/// Keeps its memory between canvases.
+pub struct Artist {
+    now: CanvasState = CanvasState {}, saved: Vec<CanvasState> = []
+    /// From canvas units after a transform to canvas units before all transforms.
+    matrices: Vec<dom.Affine> = []
+    /// From there to the drawing's pixels.
+    root: dom.Affine = dom.Affine {}
+    /// The current path, and one passed as an argument.
+    parts: Vec<Part> = [], given: Vec<Part> = [], use_given: bool = false
+    dashes: Vec<f32> = [], gradients: Vec<RawGradient> = [], figures: Vec<Placed> = [], glyphs: Vec<dom.Glyph> = []
+    path: vector.Path = vector.Path.new(), other: vector.Path = vector.Path.new(), mask: vector.Mask = vector.Mask.new()
+    /// Something was removed, or blended with what's in the canvas.
+    layered: bool = false
+    hot: bool = false
+    /// The canvas on screen.
+    room: Bounds = Bounds {}
+    k: f32 = 1.0, onto: Onto = Onto {}
+}
+
+@inline fn word(c: CanvasContent, mut at: u64) -> u32 {
+    let v = if at < c.words.len() { c.words[at] } else { 0 }
+    at += 1
+    v
+}
+@inline fn float(c: CanvasContent, mut at: u64) -> f32 { std.f32.from_bits(word(c, mut at)) }
+fn floats(c: CanvasContent, mut at: u64) -> simd<f32, 4> {
+    let x = float(c, mut at)
+    let y = float(c, mut at)
+    let z = float(c, mut at)
+    f4(x, y, z, float(c, mut at))
+}
+fn said(c: CanvasContent, mut at: u64) -> str {
+    let start = word(c, mut at).to_u64()
+    let end = start + word(c, mut at).to_u64()
+    if end > c.text.len() || !c.text.is_char_boundary(start) || !c.text.is_char_boundary(end) { return "" }
+    c.text[start..end].clone()
+}
+
+/// Replays `c` as the content of canvas `n`.
+fn Artist.draw(mut a: Artist, c: CanvasContent, d: dom.Doc, n: u32, onto: Onto, hot: bool, mut out: Drawing) needs { Atlas, dom.Text, Words } {
+    out.on_screen = true
+    if !style_of(d, n).text.visible { return }
+    let b = box_of(d, n)
+    let k = onto.k
+    a.now = CanvasState {}
+    a.saved.clear()
+    a.matrices.clear()
+    a.matrices.push(dom.Affine {})
+    a.parts.clear()
+    a.use_given = false
+    a.dashes.clear()
+    a.gradients.clear()
+    a.layered = false
+    a.hot = hot
+    a.k = k
+    a.onto = onto
+    a.root = onto.matrix().mul(dom.Affine { a: k, d: k, e: (b.border.left + b.padding.left) * k, f: (b.border.top + b.padding.top) * k })
+    a.room = Bounds { x1: b.w - b.border.left - b.border.right - b.padding.left - b.padding.right, y1: b.h - b.border.top - b.border.bottom - b.padding.top - b.padding.bottom }.through(a.root)
+
+    let at: u64 = 0
+    while at < c.words.len() { a.call(c, mut at, mut out) }
+
+    if a.layered && out.insts.len() != 0 {
+        out.settle()
+        out.cmds.insert(0, Cmd { op: PUSH }) ?? ()
+        out.wrap(0, 0, a.room.whole(), Cmd { op: POP }.over(a.room.whole()))
+    }
+    out.settle_all()
+}
+
+fn Artist.call(mut a: Artist, c: CanvasContent, mut at: u64, mut out: Drawing) needs { Atlas, dom.Text, Words } {
+    let op = word(c, mut at)
+    match op {
+        V_SAVE => a.saved.push(a.now)
+        V_RESTORE => { let s = a.saved.pop() ?? a.now; a.now = s }
+        V_TRANSFORM | V_SET_TRANSFORM => {
+            let v = floats(c, mut at)
+            let e = float(c, mut at)
+            let m = dom.Affine { a: v.lane(0), b: v.lane(1), c: v.lane(2), d: v.lane(3), e, f: float(c, mut at) }
+            a.matrices.push(if op == V_TRANSFORM { a.matrices[a.now.m.to_u64()].mul(m) } else { m })
+            a.now.m = (a.matrices.len() - 1).to_u32()
+        }
+        V_ALPHA => a.now.alpha = float(c, mut at)
+        V_BLEND => { let b = word(c, mut at); a.now.blend = if b == 100 { BLEND_DEST_OUT } else { b } }
+        V_FILL_COLOR => a.now.fill = Ink { color: Words.color(said(c, mut at)) }
+        V_STROKE_COLOR => a.now.stroke = Ink { color: Words.color(said(c, mut at)) }
+        V_FILL_GRADIENT => a.now.fill = Ink { gradient: a.gradient(c, mut at, mut out) }
+        V_STROKE_GRADIENT => a.now.stroke = Ink { gradient: a.gradient(c, mut at, mut out) }
+        V_LINE_WIDTH => a.now.width = float(c, mut at)
+        V_CAP => a.now.cap = match word(c, mut at) { 1 => .Round, 2 => .Square, _ => .Butt }
+        V_JOIN => a.now.join = match word(c, mut at) { 1 => .Round, 2 => .Bevel, _ => .Miter }
+        V_MITER => a.now.miter = float(c, mut at)
+        V_DASH => {
+            a.now.dash_count = word(c, mut at)
+            a.now.dash_from = a.dashes.len().to_u32()
+            let sum: f32 = 0.0
+            for _ in 0..a.now.dash_count {
+                let v = float(c, mut at)
+                a.dashes.push(v)
+                sum += v
+            }
+            if !(sum > 0.0) { a.now.dash_count = 0 }
+        }
+        V_DASH_OFFSET => a.now.dash_offset = float(c, mut at)
+        V_SHADOW => {
+            a.now.blur = float(c, mut at)
+            a.now.shadow_x = float(c, mut at)
+            a.now.shadow_y = float(c, mut at)
+            a.now.shadow = Words.color(said(c, mut at))
+        }
+        V_FONT => {
+            let font = said(c, mut at)
+            a.now.font = Words.font(font, said(c, mut at))
+        }
+        V_ALIGN => a.now.align = word(c, mut at)
+        V_BASELINE => a.now.baseline = word(c, mut at)
+        V_CLEAR_RECT | V_FILL_RECT | V_STROKE_RECT => {
+            let r = floats(c, mut at)
+            a.figures.clear()
+            a.figures.push(Placed { figure: upright(r.lane(0), r.lane(1), r.lane(2), r.lane(3)), m: a.now.m })
+            if op == V_CLEAR_RECT { a.clear(mut out) } else if r.lane(2) != 0.0 || r.lane(3) != 0.0 { a.draw_figures(op == V_FILL_RECT, mut out) }
+        }
+        V_FILL_TEXT | V_STROKE_TEXT => {
+            let text = said(c, mut at)
+            let x = float(c, mut at)
+            let y = float(c, mut at)
+            a.text(text, x, y, float(c, mut at), op == V_FILL_TEXT, mut out)
+        }
+        V_FILL => {
+            let rule: dom.FillRule = if word(c, mut at) == 1 { .EvenOdd } else { .NonZero }
+            a.fill(c, rule, mut out)
+        }
+        V_STROKE => a.stroke(c, mut out)
+        V_CLIP => {
+            let rule: dom.FillRule = if word(c, mut at) == 1 { .EvenOdd } else { .NonZero }
+            a.clip(c, rule, mut out)
+        }
+        V_WITH_PATH => {
+            let end = word(c, mut at).to_u64() + at
+            a.given.clear()
+            a.use_given = true
+            while at < end { let part = path_call(c, mut at, a.now.m); a.given.push(part) }
+        }
+        V_BEGIN => a.parts.clear()
+        _ => {
+            at -= 1
+            let part = path_call(c, mut at, a.now.m)
+            // Something unknown: nothing after it can be trusted.
+            if part.op == 0 { at = c.words.len() } else { a.parts.push(part) }
+        }
+    }
+}
+
+/// Reads past one path operation.
+fn path_call(c: CanvasContent, mut at: u64, m: u32) -> Part {
+    let op = word(c, mut at)
+    let part = Part { op, at, m }
+    at += match op {
+        V_CLOSE | V_BEGIN => 0
+        V_MOVE | V_LINE | V_SVG => 2
+        V_QUAD | V_RECT => 4
+        V_CUBIC | V_ARC => 6
+        V_ARC_TO => 5
+        V_ELLIPSE | V_ROUND_RECT => 8
+        _ => {
+            at = c.words.len()
+            return Part {}
+        }
+    }
+    part
+}
+
+/// A rectangle with positive width and height.
+fn upright(x: f32, y: f32, w: f32, h: f32) -> Figure { .Rect(least(x, x + w), least(y, y + h), w.abs(), h.abs(), [0.0; 4]) }
+
+fn Artist.gradient(mut a: Artist, c: CanvasContent, mut at: u64, mut out: Drawing) -> u32 needs { Words } {
+    let kind = word(c, mut at)
+    let v = floats(c, mut at)
+    let v4 = float(c, mut at)
+    let v5 = float(c, mut at)
+    let count = word(c, mut at)
+    let g = RawGradient { kind, p: v, first: out.stops.len().to_u32() }
+    // Stops are fractions of the way between two circles. With the same centre it's a plain radial gradient.
+    let from: f32 = 0.0
+    let to: f32 = 1.0
+    if kind == RADIAL {
+        let r0 = v.lane(2)
+        let r1 = v5
+        let largest = most(most(r0, r1), 0.0001)
+        from = r0 / largest
+        to = r1 / largest
+        g.p = if r1 >= r0 { f4(v.lane(3), v4, largest, largest) } else { f4(v.lane(0), v.lane(1), largest, largest) }
+    }
+    if kind == CONIC { g.p = f4(v.lane(1), v.lane(2), v.lane(0) + std.f32.PI * 0.5, 0.0) }
+    for _ in 0..count {
+        let t = float(c, mut at)
+        let color = Words.color(said(c, mut at))
+        let stop = ColorStop { color: f4(color.r * color.a, color.g * color.a, color.b * color.a, color.a), at: from + (to - from) * t }
+        // In order, those at the same place as they were added.
+        let i = out.stops.len()
+        out.stops.push(stop)
+        while i > g.first.to_u64() && (if to >= from { out.stops[i - 1].at > stop.at } else { out.stops[i - 1].at >= stop.at }) {
+            out.stops[i] = out.stops[i - 1]
+            i -= 1
+        }
+        out.stops[i] = stop
+    }
+    g.count = count
+    a.gradients.push(g)
+    a.gradients.len().to_u32()
+}
+
+// ---------------------------------------------------------------- finding simple shapes
+
+/// Whether the path consists of shapes that the renderer draws by itself, which are then in `a.figures`.
+fn Artist.find_figures(mut a: Artist, c: CanvasContent, filling: bool) -> bool {
+    a.figures.clear()
+    let count = if a.use_given { a.given.len() } else { a.parts.len() }
+    if count > 512 { return false }
+    // 0: no point yet. 1: at the start of a line, given by moveTo. 2: somewhere at the end of a shape.
+    let pen: u32 = 0
+    let start = dom.Point {}
+    let closed = false
+    for i in 0..count {
+        let part = if a.use_given { a.given[i] } else { a.parts[i] }
+        let before = if i == 0 { Part {} } else if a.use_given { a.given[i - 1] } else { a.parts[i - 1] }
+        let after = if i + 1 >= count { 0 } else if a.use_given { a.given[i + 1].op } else { a.parts[i + 1].op }
+        let at = part.at
+        match part.op {
+            V_MOVE => {
+                start.x = float(c, mut at)
+                start.y = float(c, mut at)
+                pen = 1
+            }
+            V_LINE => {
+                // One line on its own.
+                if pen != 1 || before.m != part.m || !(after == 0 || after == V_MOVE || after == V_RECT || after == V_ROUND_RECT) { return false }
+                let x = float(c, mut at)
+                a.figures.push(Placed { figure: .Line(start.x, start.y, x, float(c, mut at)), m: part.m })
+                pen = 2
+                closed = false
+            }
+            V_RECT | V_ROUND_RECT => {
+                let r = floats(c, mut at)
+                let figure = upright(r.lane(0), r.lane(1), r.lane(2), r.lane(3))
+                if part.op == V_ROUND_RECT {
+                    let q = floats(c, mut at)
+                    if r.lane(2) < 0.0 || r.lane(3) < 0.0 { return false }
+                    // Corners that don't fit next to each other shrink together, as in CSS.
+                    let fit: f32 = 1.0
+                    fit = share(fit, q.lane(0) + q.lane(1), r.lane(2))
+                    fit = share(fit, q.lane(3) + q.lane(2), r.lane(2))
+                    fit = share(fit, q.lane(0) + q.lane(3), r.lane(3))
+                    fit = share(fit, q.lane(1) + q.lane(2), r.lane(3))
+                    figure = .Rect(r.lane(0), r.lane(1), r.lane(2), r.lane(3), [q.lane(0) * fit, q.lane(1) * fit, q.lane(2) * fit, q.lane(3) * fit])
+                }
+                a.figures.push(Placed { figure, m: part.m, backwards: (r.lane(2) < 0.0) != (r.lane(3) < 0.0) })
+                pen = 2
+                closed = true
+                // Whatever continues from here starts at the rectangle's corner.
+                if after == V_LINE || after == V_ARC || after == V_ELLIPSE { return false }
+            }
+            V_ARC | V_ELLIPSE => {
+                let x = float(c, mut at)
+                let y = float(c, mut at)
+                let rx = float(c, mut at)
+                let ry = if part.op == V_ELLIPSE { float(c, mut at) } else { rx }
+                let turn = if part.op == V_ELLIPSE { float(c, mut at) } else { 0.0 }
+                let from = float(c, mut at)
+                let to = float(c, mut at)
+                let backwards = word(c, mut at) != 0
+                let sweep = sweep_of(from, to, backwards)
+                let whole = sweep.abs() >= std.f32.TAU
+                if (part.op == V_ELLIPSE && !whole) || (filling && !whole) { return false }
+                if pen == 1 {
+                    // moveTo to where the circle starts anyway.
+                    let (sin, cos) = from.sin_cos()
+                    if part.op == V_ELLIPSE || before.m != part.m || (x + rx * cos - start.x).abs() + (y + rx * sin - start.y).abs() > 0.001 * rx + 0.0001 { return false }
+                } else if pen == 2 && !(filling && closed) { return false }
+                a.figures.push(Placed { figure: if whole { .Oval(x, y, rx, ry, turn) } else { .Arc(x, y, rx, from, sweep) }, m: part.m, backwards })
+                pen = 2
+                closed = whole
+            }
+            V_CLOSE => { if pen == 2 && !closed { return false } }
+            _ => return false
+        }
+    }
+    true
+}
+
+/// How far an arc goes, negative when counterclockwise.
+fn sweep_of(from: f32, to: f32, backwards: bool) -> f32 {
+    let far = if backwards { from - to } else { to - from }
+    let sweep = if far >= std.f32.TAU - 0.0001 { std.f32.TAU } else { far.rem_euclid(std.f32.TAU) }
+    if backwards { -sweep } else { sweep }
+}
+
+/// The box around a figure in the drawing's pixels, without a stroke.
+fn Artist.box_around(a: Artist, p: Placed) -> Bounds {
+    let b = match p.figure {
+        .Rect(x, y, w, h, _) => Bounds { x0: x, y0: y, x1: x + w, y1: y + h }
+        .Oval(x, y, rx, ry, turn) => { let r = if turn == 0.0 { ry } else { most(rx, ry) }; let q = if turn == 0.0 { rx } else { r }; Bounds { x0: x - q, y0: y - r, x1: x + q, y1: y + r } }
+        .Arc(x, y, r, _, _) => Bounds { x0: x - r, y0: y - r, x1: x + r, y1: y + r }
+        .Line(x0, y0, x1, y1) => Bounds { x0: least(x0, x1), y0: least(y0, y1), x1: most(x0, x1), y1: most(y0, y1) }
+    }
+    b.through(a.root.mul(a.matrices[p.m.to_u64()]))
+}
+
+/// Whether none of the figures touches another one. `reach`: how much a stroke adds on each side.
+fn Artist.figures_apart(a: Artist, reach: f32) -> bool {
+    let n = a.figures.len()
+    let by = 2.0 * reach + 1.0
+    // Bars and dots usually come one after the other.
+    let in_a_row = true
+    for i in 1..n {
+        let p = a.box_around(a.figures[i - 1])
+        let q = a.box_around(a.figures[i])
+        if q.x0 < p.x1 + by && q.y0 < p.y1 + by { in_a_row = false }
+    }
+    if in_a_row && n > 1 {
+        // Each is to the right of the one before, or each is below it. Mixed, they could meet again.
+        let right = true
+        let below = true
+        for i in 1..n {
+            let p = a.box_around(a.figures[i - 1])
+            let q = a.box_around(a.figures[i])
+            if q.x0 < p.x1 + by { right = false }
+            if q.y0 < p.y1 + by { below = false }
+        }
+        if right || below { return true }
+    }
+    if n > 32 { return false }
+    for i in 0..n {
+        let p = a.box_around(a.figures[i])
+        let wide = Bounds { x0: p.x0 - by, y0: p.y0 - by, x1: p.x1 + by, y1: p.y1 + by }
+        for j in i + 1..n { if !wide.common(a.box_around(a.figures[j])).empty() { return false } }
+    }
+    true
+}
+
+// ---------------------------------------------------------------- drawing
+
+/// The transform from the units of the next call to the drawing's pixels.
+fn Artist.total(a: Artist) -> dom.Affine { a.root.mul(a.matrices[a.now.m.to_u64()]) }
+
+/// The colour for an ink, with globalAlpha, and the number of a new gradient or 0.
+fn Artist.ink(a: Artist, ink: Ink, mut out: Drawing) -> (dom.Color, u32) {
+    if ink.gradient == 0 { return (dom.Color { a: ink.color.a * a.now.alpha, ..ink.color }, 0) }
+    let g = a.gradients[(ink.gradient - 1).to_u64()]
+    if g.count == 0 { return (dom.Color {}, 0) }
+    let p = GradientPaint { kind: g.kind, first: g.first, count: g.count, p: g.p }
+    move_paint(mut p, a.total())
+    // Bars that share a gradient share the entry too.
+    if out.paints.len() != 0 {
+        let last = out.paints[out.paints.len() - 1]
+        if last.pad0 == 0.0 && last.first == p.first && last.count == p.count && last.kind == p.kind && (last.p - p.p).abs().reduce_max() == 0.0 {
+            return (dom.Color { a: a.now.alpha }, out.paints.len().to_u32())
+        }
+    }
+    out.paints.push(p)
+    (dom.Color { a: a.now.alpha }, out.paints.len().to_u32())
+}
+
+fn Artist.has_shadow(a: Artist) -> bool { a.now.shadow.a > 0.0 && (a.now.blur > 0.0 || a.now.shadow_x != 0.0 || a.now.shadow_y != 0.0) }
+
+/// Everything drawn between `begin` and `end` is one call: it gets the clip, the blend mode and the shadow.
+fn Artist.begin(mut a: Artist, mut out: Drawing) -> Mark {
+    if a.now.blend != BLEND_NORMAL { a.layered = true }
+    let start = out.mark()
+    if a.now.blend != BLEND_NORMAL || a.has_shadow() { start.cmds = out.open_group() }
+    start
+}
+fn Artist.end(a: Artist, start: Mark, mut out: Drawing) {
+    if a.now.blend == BLEND_NORMAL && !a.has_shadow() {
+        if a.now.clip != 0 { out.cut_since(start, a.now.clip) }
+        return
+    }
+    if a.has_shadow() {
+        let step = FilterStep { kind: DROP_SHADOW, sigma: a.now.blur * 0.5, dx: a.now.shadow_x, dy: a.now.shadow_y }.through(a.root)
+        step.m[0] = a.now.shadow.r
+        step.m[1] = a.now.shadow.g
+        step.m[2] = a.now.shadow.b
+        step.m[3] = a.now.shadow.a * a.now.alpha
+        out.close_shadow(start.cmds, step, a.now.blend, a.now.clip, a.room)
+    } else { out.finish_group(start.cmds, Finish { blend: a.now.blend, clip: a.now.clip }) }
+}
+
+/// Draws `a.figures` one by one.
+fn Artist.draw_figures(mut a: Artist, filling: bool, mut out: Drawing) needs { Atlas } {
+    let (color, paint) = a.ink(if filling { a.now.fill } else { a.now.stroke }, mut out)
+    if color.a <= 0.0 { return }
+    let start = a.begin(mut out)
+    // Where translucent figures overlap, they count once.
+    let several = a.figures.len() > 1 && (color.a < 1.0 || paint != 0) && !a.figures_apart(if filling { 0.0 } else { a.now.width * 0.5 * size_of(a.total()) })
+    let group = if several { out.open_group() } else { 0 }
+    let solid = if several { dom.Color { a: 1.0, ..color } } else { color }
+    for i in 0..a.figures.len() {
+        let p = a.figures[i]
+        if filling { a.fill_figure(p, solid, paint, mut out) } else { a.stroke_figure(p, solid, paint, mut out) }
+    }
+    if several { out.close_group(group, color.a, BLEND_NORMAL) }
+    a.end(start, mut out)
+}
+
+fn Artist.fill_figure(a: Artist, p: Placed, color: dom.Color, paint: u32, mut out: Drawing) {
+    let m = a.root.mul(a.matrices[p.m.to_u64()])
+    let (i, seen) = match p.figure {
+        .Rect(x, y, w, h, r) => {
+            let (i, seen) = box_shape(x, y, w, h, 0.0, 0.0, m, mut out)
+            if r != [0.0; 4] {
+                let q = f4(r[0], r[1], r[2], r[3])
+                let mirrored = i.xform == 0 && (m.a < 0.0 || m.d < 0.0)
+                if mirrored { q = f4(r[if m.a < 0.0 { 1 } else { 0 }], r[if m.a < 0.0 { 0 } else { 1 }], r[if m.a < 0.0 { 3 } else { 2 }], r[if m.a < 0.0 { 2 } else { 3 }]) }
+                if mirrored && m.d < 0.0 { q = f4(q.lane(3), q.lane(2), q.lane(1), q.lane(0)) }
+                i.rx = halves(if i.xform == 0 { q * all(m.a.abs()) } else { q })
+                i.ry = halves(if i.xform == 0 { q * all(m.d.abs()) } else { q })
+            }
+            (i, seen)
+        }
+        .Oval(x, y, rx, ry, turn) => {
+            let t = m
+            if turn != 0.0 {
+                let (sin, cos) = turn.sin_cos()
+                t = m.mul(dom.Affine { a: cos, b: sin, c: -sin, d: cos, e: x, f: y })
+                box_shape(-rx, -ry, rx * 2.0, ry * 2.0, rx, ry, t, mut out)
+            } else { box_shape(x - rx, y - ry, rx * 2.0, ry * 2.0, rx, ry, t, mut out) }
+        }
+        _ => return
+    }
+    i.color = half_color(color)
+    a.paint_with(mut i, paint, mut out)
+    out.add(i, seen)
+}
+
+/// A gradient in the coordinates of an instance with its own transform is a copy, because others may use the original.
+fn Artist.paint_with(a: Artist, mut i: Inst, paint: u32, mut out: Drawing) {
+    if paint == 0 { return }
+    if i.xform == 0 {
+        i.paint = paint
+        return
+    }
+    let copy = out.paints[(paint - 1).to_u64()]
+    out.paints.push(copy)
+    set_paint(mut i, out.paints.len().to_u32(), mut out)
+}
+
+/// Whether the pen is round and every figure keeps its shape: what `stroke_figure` can draw.
+fn Artist.can_stroke(a: Artist) -> bool {
+    if !vector.is_even(a.total()) { return false }
+    for p in a.figures {
+        let m = a.root.mul(a.matrices[p.m.to_u64()])
+        if !vector.is_even(m) { return false }
+        match p.figure {
+            .Rect(_, _, _, _, r) => { if a.now.dash_count != 0 || a.now.join is .Bevel || a.now.stroke.gradient != 0 || r[0] != r[1] || r[0] != r[2] || r[0] != r[3] || (a.now.miter < 1.42 && a.now.join is .Miter) { return false } }
+            .Oval(_, _, rx, ry, _) => { if rx != ry { return false } }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn Artist.stroke_figure(a: Artist, p: Placed, color: dom.Color, paint: u32, mut out: Drawing) {
+    let m = a.root.mul(a.matrices[p.m.to_u64()])
+    let size = size_of(m)
+    if size <= 0.0 { return }
+    // The pen has the size of the moment of the stroke, the figure that of when it was added.
+    let ratio = size_of(a.total()) / size
+    let pen = Pen { width: a.now.width * ratio, cap: a.now.cap, size, offset: a.now.dash_offset * ratio }
+    let dashes: Vec<f32> = []
+    for i in 0..a.now.dash_count { dashes.push(a.dashes[(a.now.dash_from + i).to_u64()] * ratio) }
+    match p.figure {
+        .Rect(x, y, w, h, r) => stroke_box(x, y, w, h, r[0], r[0], pen.width, a.now.join, color, m, mut out)
+        .Oval(x, y, r, _, turn) => stroke_arc(x, y, r, turn, std.f32.TAU, pen, dashes, color, paint, m, mut out)
+        .Arc(x, y, r, from, sweep) => { if sweep != 0.0 { stroke_arc(x, y, r, from, sweep, pen, dashes, color, paint, m, mut out) } }
+        .Line(x0, y0, x1, y1) => { if x0 != x1 || y0 != y1 { stroke_line(x0, y0, x1, y1, pen, dashes, color, paint, m, mut out) } }
+    }
+}
+
+fn Artist.fill(mut a: Artist, c: CanvasContent, rule: dom.FillRule, mut out: Drawing) needs { Atlas } {
+    let simple = a.find_figures(c, true)
+    if simple && a.figures.len() > 1 {
+        // A ring made of two circles in opposite directions has a hole.
+        let same_way = rule is .NonZero
+        for p in a.figures { if p.backwards != a.figures[0].backwards { same_way = false } }
+        if !same_way && !a.figures_apart(0.0) { simple = false }
+    }
+    if simple {
+        a.use_given = false
+        a.draw_figures(true, mut out)
+        return
+    }
+    let (color, paint) = a.ink(a.now.fill, mut out)
+    let m = a.build(c)
+    if color.a <= 0.0 { return }
+    let start = a.begin(mut out)
+    vector.fill(a.path, a.root.mul(m), rule, pixels(a.room), mut a.mask)
+    a.add_mask(color, paint, mut out)
+    a.end(start, mut out)
+}
+
+fn Artist.stroke(mut a: Artist, c: CanvasContent, mut out: Drawing) needs { Atlas } {
+    if a.find_figures(c, false) && a.can_stroke() {
+        a.use_given = false
+        a.draw_figures(false, mut out)
+        return
+    }
+    let (color, paint) = a.ink(a.now.stroke, mut out)
+    let m = a.build(c)
+    if color.a <= 0.0 { return }
+    let start = a.begin(mut out)
+    // The path in the units of the pen.
+    let pen = a.matrices[a.now.m.to_u64()]
+    if pen != m {
+        a.other.clear()
+        a.other.append(a.path, (pen.inverse() ?? dom.Affine {}).mul(m))
+        std.mem.swap(mut a.path, mut a.other)
+    }
+    a.stroke_path(color, paint, mut out)
+    a.end(start, mut out)
+}
+
+/// Strokes `a.path`, which is in the units of the pen.
+fn Artist.stroke_path(mut a: Artist, color: dom.Color, paint: u32, mut out: Drawing) needs { Atlas } {
+    let dashes: Vec<f32> = []
+    for i in 0..a.now.dash_count { dashes.push(a.dashes[(a.now.dash_from + i).to_u64()]) }
+    let s = vector.Stroke { width: a.now.width, cap: a.now.cap, join: a.now.join, miter_limit: a.now.miter, dashes: move dashes, dash_offset: a.now.dash_offset, dots: false }
+    stroke_mask(a.path, s, a.total(), pixels(a.room), mut a.mask)
+    a.add_mask(color, paint, mut out)
+}
+
+fn Artist.add_mask(mut a: Artist, color: dom.Color, paint: u32, mut out: Drawing) needs { Atlas } {
+    add_mask(mut a.mask, color, paint, !a.hot, mut out)
+}
+
+/// Puts the path into `a.path`. Returns the transform from its units to canvas units.
+fn Artist.build(mut a: Artist, c: CanvasContent) -> dom.Affine {
+    a.path.clear()
+    let count = if a.use_given { a.given.len() } else { a.parts.len() }
+    let first = if count == 0 { 0 } else if a.use_given { a.given[0].m } else { a.parts[0].m }
+    let mixed = false
+    for i in 0..count { if (if a.use_given { a.given[i].m } else { a.parts[i].m }) != first { mixed = true } }
+    for i in 0..count {
+        let part = if a.use_given { a.given[i] } else { a.parts[i] }
+        a.add_part(c, part, if mixed { a.matrices[part.m.to_u64()] } else { dom.Affine {} })
+    }
+    a.use_given = false
+    if mixed { dom.Affine {} } else { a.matrices[first.to_u64()] }
+}
+
+/// Appends one operation, transformed by `m`. Points are exact. Arcs under a transform that makes them elliptical keep
+/// their average radius, which only happens when the transform changes in the middle of a path.
+fn Artist.add_part(mut a: Artist, c: CanvasContent, part: Part, m: dom.Affine) {
+    let at = part.at
+    let point = dom.Point {}
+    match part.op {
+        V_CLOSE => a.path.close()
+        V_MOVE => { point = next_point(c, mut at, m); a.path.move_to(point.x, point.y) }
+        V_LINE => { point = next_point(c, mut at, m); a.path.line_to(point.x, point.y) }
+        V_QUAD => {
+            let q = next_point(c, mut at, m)
+            point = next_point(c, mut at, m)
+            a.path.quad_to(q.x, q.y, point.x, point.y)
+        }
+        V_CUBIC => {
+            let q = next_point(c, mut at, m)
+            let r = next_point(c, mut at, m)
+            point = next_point(c, mut at, m)
+            a.path.cubic_to(q.x, q.y, r.x, r.y, point.x, point.y)
+        }
+        V_ARC | V_ELLIPSE => {
+            point = next_point(c, mut at, m)
+            let size = size_of(m)
+            let flip = m.a * m.d - m.b * m.c < 0.0
+            let turn = m.b.atan2(m.a)
+            let rx = float(c, mut at) * size
+            let ry = if part.op == V_ELLIPSE { float(c, mut at) * size } else { rx }
+            let rotation = if part.op == V_ELLIPSE { float(c, mut at) } else { 0.0 }
+            let from = float(c, mut at)
+            let to = float(c, mut at)
+            let backwards = word(c, mut at) != 0
+            let way = if flip { -1.0 } else { 1.0 }
+            a.path.ellipse(point.x, point.y, rx, ry, turn + way * rotation, way * from, way * to, backwards != flip)
+        }
+        V_ARC_TO => {
+            let q = next_point(c, mut at, m)
+            point = next_point(c, mut at, m)
+            a.path.arc_to(q.x, q.y, point.x, point.y, float(c, mut at) * size_of(m))
+        }
+        V_RECT | V_ROUND_RECT => {
+            let r = floats(c, mut at)
+            a.other.clear()
+            if part.op == V_RECT { a.other.rect(r.lane(0), r.lane(1), r.lane(2), r.lane(3)) } else {
+                let q = floats(c, mut at)
+                a.other.round_rect(r.lane(0), r.lane(1), r.lane(2), r.lane(3), [dom.Point { x: q.lane(0), y: q.lane(0) }, dom.Point { x: q.lane(1), y: q.lane(1) }, dom.Point { x: q.lane(2), y: q.lane(2) }, dom.Point { x: q.lane(3), y: q.lane(3) }])
+            }
+            a.path.append(a.other, m)
+        }
+        V_SVG => {
+            vector.Path.parse_into(said(c, mut at), mut a.other)
+            a.path.append(a.other, m)
+        }
+        _ => {}
+    }
+}
+
+fn next_point(c: CanvasContent, mut at: u64, m: dom.Affine) -> dom.Point {
+    let x = float(c, mut at)
+    m.at(dom.Point { x, y: float(c, mut at) })
+}
+
+/// clearRect, with the rectangle in `a.figures`.
+fn Artist.clear(mut a: Artist, mut out: Drawing) {
+    if out.insts.len() == 0 { return }
+    let m = a.total()
+    if is_straight(m) && a.now.clip == 0 && a.box_around(a.figures[0]).holds(a.room) {
+        // Everything is gone, as at the start of most drawing functions.
+        out.insts.clear()
+        out.cmds.clear()
+        out.settled = 0
+        out.seen = NOTHING
+        a.layered = false
+        return
+    }
+    a.layered = true
+    let from = out.open_group()
+    let first = out.insts.len()
+    a.fill_figure(a.figures[0], dom.Color { a: 1.0 }, 0, mut out)
+    if a.now.clip != 0 && out.insts.len() > first { out.insts[first].clip = a.now.clip }
+    out.close_group(from, 1.0, BLEND_DEST_OUT)
+}
+
+fn Artist.clip(mut a: Artist, c: CanvasContent, rule: dom.FillRule, mut out: Drawing) needs { Atlas } {
+    let parent = a.now.clip
+    if a.find_figures(c, true) && a.figures.len() == 1 {
+        let p = a.figures[0]
+        let m = a.root.mul(a.matrices[p.m.to_u64()])
+        let shape = match p.figure {
+            .Rect(x, y, w, h, r) => { let q = halves(f4(r[0], r[1], r[2], r[3])); ClipShape { x, y, w, h, rx: q, ry: q } }
+            .Oval(x, y, rx, ry, turn) => {
+                let (sin, cos) = turn.sin_cos()
+                m = m.mul(dom.Affine { a: cos, b: sin, c: -sin, d: cos, e: x, f: y })
+                ClipShape { x: -rx, y: -ry, w: rx * 2.0, h: ry * 2.0, rx: halves(all(rx)), ry: halves(all(ry)) }
+            }
+            _ => ClipShape {}
+        }
+        shape.inverse = m.inverse() ?? dom.Affine { a: 0.0, d: 0.0, e: -1000000.0 }
+        shape.parent = parent
+        out.clips.push(shape)
+        a.use_given = false
+    } else {
+        let m = a.build(c)
+        vector.fill(a.path, a.root.mul(m), rule, pixels(a.room), mut a.mask)
+        let slot = if a.mask.w == 0 || a.mask.h == 0 { Slot {} } else { Atlas.mask(a.mask.w, a.mask.h, a.mask.coverage, !a.hot) }
+        let _ = out.takes(slot)
+        out.clips.push(ClipShape { kind: CLIP_MASK, parent, x: a.mask.x.to_f32(), y: a.mask.y.to_f32(), w: slot.w.to_f32(), h: slot.h.to_f32(), u: slot.x.to_f32(), v: slot.y.to_f32() })
+    }
+    a.now.clip = out.clips.len().to_u32()
+}
+
+// ---------------------------------------------------------------- text
+
+/// Shapes a line of canvas text into `glyphs` and returns its width.
+pub fn shape_canvas_text(font: CanvasFont, text: str, mut glyphs: Vec<dom.Glyph>) -> f32 needs { dom.Text } {
+    glyphs.clear()
+    dom.Text.shape(font.font, font.size, font.features, text, mut glyphs)
+    let width: f32 = 0.0
+    for i in 0..glyphs.len() {
+        glyphs[i].advance += font.spacing
+        width += glyphs[i].advance
+    }
+    width
+}
+
+/// How far the baseline is below the given point. `baseline` as in DIA_V_BASELINE. These are Chromium's rules.
+pub fn canvas_baseline(m: dom.FontMetrics, size: f32, baseline: u32) -> f32 {
+    let em = size / most(m.typo_ascent + m.typo_descent, 0.0001)
+    match baseline {
+        1 => m.typo_ascent * em
+        2 => (m.typo_ascent - m.typo_descent) * em * 0.5
+        3 => -m.typo_descent * em
+        4 => snap(m.ascent * size) * 0.8
+        5 => -snap(m.descent * size)
+        _ => 0.0
+    }
+}
+
+fn Artist.text(mut a: Artist, text: str, x: f32, y: f32, widest: f32, filling: bool, mut out: Drawing) needs { Atlas, dom.Text } {
+    let (color, paint) = a.ink(if filling { a.now.fill } else { a.now.stroke }, mut out)
+    if color.a <= 0.0 { return }
+    let font = a.now.font
+    let width = shape_canvas_text(font, text, mut a.glyphs)
+    let squeeze = if widest > 0.0 && width > widest { widest / width } else { 1.0 }
+    let left = x - width * squeeze * (match a.now.align { 1 => 0.5, 2 => 1.0, _ => 0.0 })
+    let base = y + canvas_baseline(dom.Text.metrics(font.font), font.size, a.now.baseline)
+    let total = a.total().mul(dom.Affine { a: squeeze, e: left - left * squeeze })
+    let start = a.begin(mut out)
+    // Sizes in whole device pixels, so that the glyphs are the same as those of other text.
+    let k = a.k
+    let onto = Onto { m: dom.Affine { a: total.a / k, b: total.b / k, c: total.c / k, d: total.d / k }, x: total.e, y: total.f, k, moving: a.onto.moving }
+    let run = Run { x: left * k, y: base * k, w: width * k, size: font.size * k, font: font.font }
+    if filling { draw_glyphs(a.glyphs, run, color, paint, onto, mut out) } else {
+        a.path.clear()
+        let pen = left
+        for g in a.glyphs {
+            a.other.clear()
+            Atlas.outline(g.font, g.id, mut a.other)
+            a.path.append(a.other, dom.Affine { a: font.size, d: font.size, e: pen + g.dx, f: base + g.dy })
+            pen += g.advance
+        }
+        a.stroke_path(color, paint, mut out)
+    }
+    a.end(start, mut out)
+}

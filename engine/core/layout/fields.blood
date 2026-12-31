@@ -1,0 +1,152 @@
+namespace layout
+
+// Inputs and text areas. The value is laid out like text of the element itself, so its pieces are in the element's own
+// `Lines`. A ::placeholder takes its place while the value is empty. With `field-sizing: content`, the box follows them.
+
+/// Width of a scrollbar that no style sheet has changed.
+const SYSTEM_BAR: f32 = 15.0
+
+@derive(Copy, Eq) enum FieldKind {
+    Line, Area
+    /// Checkbox or radio button.
+    Tick
+    Slider
+    Color
+    /// A button that shows its value.
+    Label
+}
+
+fn field_kind(node: dom.Node) -> FieldKind {
+    if node.role is .TextArea { return .Area }
+    let kind = node.attr("type") ?? ""
+    if kind is "checkbox" | "radio" { .Tick } else if kind == "range" { .Slider } else if kind == "color" { .Color } else if kind is "button" | "submit" | "reset" { .Label } else { .Line }
+}
+
+fn number_of(text: str, otherwise: u32) -> u32 {
+    let v: u32 = 0
+    let any = false
+    for i in 0..text.len() {
+        let c = std.text.byte(text, i)
+        if c < 48 || c > 57 || v > 10000 { break }
+        v = v * 10 + (c - 48).to_u32()
+        any = true
+    }
+    if any && v > 0 { v } else { otherwise }
+}
+
+/// Width of a slider without CSS.
+const SLIDER_WIDTH: f32 = 129.0
+
+/// Whether the box is as large as its text.
+fn follows_text(d: dom.Doc, n: u32) -> bool { d.styles[n.to_u64()].field_content && field_kind(d.nodes[n.to_u64()]) is .Line | .Area }
+
+/// Whether a field or select counts as no wider than its width with percentages of 0, where other boxes are as wide as their
+/// content.
+fn can_shrink(d: dom.Doc, n: u32) -> bool {
+    let s = d.styles[n.to_u64()]
+    if !relative_size(s, s.width) || s.field_content { return false }
+    match d.nodes[n.to_u64()].role { .Input | .TextArea => !(field_kind(d.nodes[n.to_u64()]) is .Tick | .Label), .Button => is_select(d, n), _ => false }
+}
+
+/// How wide the content box wants to be.
+fn field_wants(mut l: Layout, d: dom.Doc, n: u32) -> Wants needs { dom.Text } {
+    if !follows_text(d, n) { let w = field_size(mut l, d, n, SLIDER_WIDTH).w; return Wants { min: w, max: w } }
+    // The caret needs a pixel.
+    let indent = px(d.styles[n.to_u64()], d.styles[n.to_u64()].text.indent, UNKNOWN)
+    let out = Wants { min: max(indent, 1.0), max: max(indent, 1.0) }
+    if d.nodes[n.to_u64()].text.len() > 0 {
+        let k = next_flow(mut l, d, n, 0, n, true)
+        out.cover(flow_wants(mut l, d, k, indent, UNKNOWN), 0.0)
+        return out
+    }
+    let c = first_child(l, d, n)
+    while c != dom.NONE {
+        if traits(l, c) & (INLINE_LEVEL | OUT) == 0 { let w = contribution(mut l, d, c, Space {}); out.cover(w, sum_x(margins(d.styles[c.to_u64()], UNKNOWN))) }
+        c = next_child(l, d, n, c)
+    }
+    out
+}
+
+/// Room for as many letters as `size` or `cols` says. Chromium counts in device pixels and wants a whole number of them.
+fn room_for_letters(m: dom.FontMetrics, size: f32, scale: f32, letters: u32, one_line: bool) -> f32 {
+    let px = size * scale
+    let letter = max(m.average * px, (m.average * px).round())
+    let w = snap_up(letter * letters.to_f32())
+    // One line has room for the widest letter too.
+    if one_line { w += snap(max((m.widest * px).round() - letter, 0.0)) }
+    clamp(w.ceil() / scale, 0.0, LIMIT)
+}
+
+/// Size of the content box without CSS. `w` is its width with CSS, which counts for the parts of a slider.
+fn field_size(mut l: Layout, d: dom.Doc, n: u32, w: f32) -> Extent needs { dom.Text } {
+    let node = d.nodes[n.to_u64()]
+    let s = d.styles[n.to_u64()]
+    let kind = field_kind(node)
+    if kind is .Tick { return if s.native_look { Extent { w: 13.0, h: 13.0 } } else { Extent {} } }
+    if kind is .Slider { return Extent { w: SLIDER_WIDTH, h: px_of(dom.slider_height(d, n, w)) } }
+    if kind is .Color { return Extent { w: 6.0, h: 10.0 } }
+    let m = text_metrics(mut l, d, n)
+    let line = m.up + m.down
+    if kind is .Label {
+        if node.text.len() == 0 { return Extent { h: line } }
+        let k = next_flow(mut l, d, n, 0, n, true)
+        return Extent { w: flow_wants(mut l, d, k, 0.0, UNKNOWN).max, h: line }
+    }
+    if s.field_content { return Extent { h: line } }
+    let font = font_metrics(mut l, s.text.font)
+    if kind is .Line { return Extent { w: room_for_letters(font, m.size, d.scale, number_of(node.attr("size") ?? "", 20), true), h: line } }
+    // Room for the scrollbar. Chromium takes the width of the system's here, even if a style sheet describes another one.
+    let bar = if overflow_y(s) is .Hidden | .Clip { 0.0 } else if s.scrollbar_standard { bar_sizes(s, d.scale).x } else { round_device(SYSTEM_BAR, d.scale) }
+    let bar_below = if overflow_x(s) is .Scroll { if s.scrollbar_standard { bar_sizes(s, d.scale).y } else { round_device(SYSTEM_BAR, d.scale) } } else { 0.0 }
+    Extent { w: min(room_for_letters(font, m.size, d.scale, number_of(node.attr("cols") ?? "", 20), false) + bar, LIMIT), h: line * number_of(node.attr("rows") ?? "", 2).to_f32() + bar_below }
+}
+
+fn lay_field(mut l: Layout, d: dom.Doc, f: Frame) -> Content needs { dom.Text } {
+    let node = d.nodes[f.node.to_u64()]
+    let natural = field_size(mut l, d, f.node, f.inner_w)
+    // Bars that appear because of the text don't make a text area higher.
+    let out = Content { held: true, h: natural.h + sum_y(if follows_text(d, f.node) { f.edge } else { f.pad }) }
+    let kind = field_kind(node)
+    let m = text_metrics(mut l, d, f.node)
+    let h = if known(f.inner_h) { f.inner_h } else { inner_height(l, d, f, out.h) }
+    // One line stands in the middle, whatever the height.
+    let one_line = kind is .Line | .Label
+    let top = f.edge.top + if one_line { snap((if kind is .Label { max(h, natural.h) } else { h } - natural.h) / 2.0) } else { 0.0 }
+    if one_line { out.first = top + m.up }
+    // The bottom edge of a slider or a checkbox stands on the line, its margin below.
+    if kind is .Slider || kind is .Tick && d.styles[f.node.to_u64()].native_look { out.first = h + sum_y(f.edge) }
+    // So does the area with the colour, which has 4 px above and below and a border of 1 px.
+    if kind is .Color { out.first = f.edge.top + snap((h - max(h, 8.0)) / 2.0) + 4.0 + max(h - 8.0, 2.0) }
+    out.last = out.first
+    // Side by side with others, text areas stand on their first line, in a line of text on their bottom edge.
+    if kind is .Area { out.first = top + m.up }
+    let empty = node.text.len() == 0
+    if kind is .Area { out.end_y = top + m.up + m.down }
+    if (one_line || kind is .Area) && !empty {
+        let k = next_flow(mut l, d, f.node, 0, f.node, true)
+        let a = lay_lines(mut l, d, f, k, 0, top, 0.0, 0)
+        out.reach_x = a.reach_x
+        out.reach_y = a.reach_y
+        out.end_x = a.end_x
+        out.end_y = max(out.end_y, top + a.h)
+    } else { drop_flows(mut l, f.node, 0) }
+    let c = first_child(l, d, f.node)
+    while c != dom.NONE {
+        if traits(l, c) & (INLINE_LEVEL | OUT) == 0 && (empty || f.mode is .Place) {
+            let a = lay(mut l, d, c, Space { w: f.inner_w, base_w: f.inner_w, how: FILL_W }, f.mode)
+            if f.mode is .Place {
+                put(mut l, f.node, c, f.edge.left, top)
+                l.cells[c.to_u64()].cut = !empty
+                if !empty { l.has_cuts = true }
+            }
+            if empty && kind is .Area {
+                out.reach(f.edge.left, top, a)
+                out.end_y = max(out.end_y, top + a.h)
+            }
+        }
+        c = next_child(l, d, f.node, c)
+    }
+    // A text area is as high as its lines then, but at least one.
+    if kind is .Area && follows_text(d, f.node) { out.h = max(out.end_y - f.edge.top, natural.h) + sum_y(f.edge) }
+    out
+}
