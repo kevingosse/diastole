@@ -1,0 +1,263 @@
+/// The pressing plant: every cover and the record itself are computed here, pixel by pixel,
+/// at start-up. A cover is overprinted in two inks plus black, like a cheap offset sleeve:
+/// layers multiply, sit slightly out of register, and carry paper grain.
+namespace player
+
+fn hash2(x: u32, y: u32, k: u32) -> f32 {
+    let h = mix32(x, y, k)
+    (h % 65536u32).to_f32() / 65535.0
+}
+@overflow(wrap) fn mix32(x: u32, y: u32, k: u32) -> u32 {
+    let h = x * 374761393u32 + y * 668265263u32 + k * 2246822519u32
+    h = (h ^ (h >> 13u32)) * 1274126177u32
+    h ^ (h >> 16u32)
+}
+
+/// Coverage of a shape whose signed distance is `d`, for a pixel `px` wide.
+fn cov(d: f32, px: f32) -> f32 { ui.clamp01(0.5 - d / px) }
+fn len2(x: f32, y: f32) -> f32 { std.f32.sqrt(x * x + y * y) }
+/// Coverage of alternating rings of pitch `p` around a distance `r`.
+fn rings(r: f32, p: f32, px: f32) -> f32 {
+    let t = std.f32.rem_euclid(r, p)
+    cov((t - p * 0.5).abs() - p * 0.25, px)
+}
+
+/// The two colour layers and the black plate of one cover at (u, v) in 0..1.
+fn plates(genre: str, id: u32, u: f32, v: f32, px: f32) -> (f32, f32, f32) {
+    let k = id.to_f32()
+    let s0 = hash2(id, 7u32, 1u32)
+    let s1 = hash2(id, 11u32, 2u32)
+    if genre == "Ambient" {
+        // A low sun and the water it lies on.
+        let hz = 0.5 + 0.08 * s0
+        let cx = 0.34 + 0.32 * s1
+        let r = 0.25 + 0.05 * s0
+        let d = len2(u - cx, v - hz) - r
+        let sun = cov(d, px)
+        let depth = (v - hz) / (1.0 - hz)
+        let wob = std.f32.sin(u * (9.0 + 3.0 * s0) + k + v * 6.0) * 0.012 * (1.0 + depth * 2.0)
+        let rows = std.f32.rem_euclid((v + wob - hz) * (16.0 - depth * 5.0), 1.0)
+        let water = if v > hz { cov((rows - 0.5).abs() * 0.07 - 0.07 * (0.12 + 0.3 * depth), px) } else { 0.0 }
+        let sky = if v < hz { 1.0 } else { 0.0 }
+        return (sky * 0.55 + (1.0 - sky) * 1.0, sun * (if v < hz { 1.0 } else { 0.0 }) + water * (if (u - cx).abs() < r * (1.0 + depth * 0.7) { 0.9 } else { 0.0 }), water * 0.92)
+    }
+    if genre == "Indie" {
+        // A wheel, cut like fruit.
+        let cx = 0.5 + 0.22 * (s0 - 0.5)
+        let cy = 0.5 + 0.26 * (s1 - 0.5)
+        let x = u - cx
+        let y = v - cy
+        let r = len2(x, y)
+        let n = 8.0 + std.f32.floor(s0 * 4.0) * 2.0
+        let a = std.f32.atan2(y, x) / std.f32.TAU * n
+        let f = std.f32.rem_euclid(a + s1, 1.0)
+        let wedge = cov(((f - 0.5).abs() - 0.25) * r * std.f32.TAU / n, px)
+        let rim = cov((r - 0.40).abs() - 0.018, px)
+        let body = cov(r - 0.40, px)
+        return (1.0 - body, body * (0.35 + 0.65 * wedge), rim + cov(r - 0.055, px) + body * wedge * cov(0.19 - r, px) * 0.0)
+    }
+    if genre == "Electronic" {
+        if id % 3u32 == 0u32 {
+            // A disc seen through its own scan lines, slipped half a line.
+            let r = len2(u - 0.5, v - 0.5)
+            let inside = cov(r - 0.33, px)
+            let bend = (0.33 - r) * 0.42
+            let line = std.f32.rem_euclid((v + (if r < 0.33 { bend } else { 0.0 })) * 17.0, 1.0)
+            let bar = cov(((line - 0.5).abs() - 0.25) / 17.0, px)
+            return (1.0 - inside, inside * (1.0 - bar) * 0.95, bar * (0.25 + 0.75 * inside) * (if inside > 0.5 { 1.0 } else { 0.9 }))
+        }
+        if id % 5u32 == 0u32 {
+            // Nested squares, each turned a little further.
+            let turn = 0.12 + 0.10 * s0
+            let best: f32 = 0.0
+            let x = u - 0.5
+            let y = v - 0.5
+            let shade: f32 = 0.0
+            for j in 0..9 {
+                let (sn, cs) = std.f32.sin_cos(turn * j.to_f32())
+                let half = 0.62 * std.f32.pow(0.80, j.to_f32())
+                let d = std.f32.max((x * cs - y * sn).abs(), (x * sn + y * cs).abs()) - half
+                if d < 0.0 { shade = if j % 2 == 0 { 0.0 } else { 1.0 } ; best = j.to_f32() }
+            }
+            let centre = if best > 6.5 { 1.0 } else { 0.0 }
+            return (1.0, shade * (1.0 - centre) * (if best > 3.5 { 1.0 } else { 0.0 }), shade * (if best > 3.5 { 0.0 } else { 0.96 }))
+        }
+        // Two transmitters interfering.
+        let d = 0.10 + 0.20 * s0
+        let r1 = len2(u - 0.5 - d, v - 0.46 + 0.2 * s1)
+        let r2 = len2(u - 0.5 + d, v - 0.58)
+        let p = 0.052 + 0.018 * s1
+        let a = rings(r1, p, px)
+        let b = rings(r2, p * 1.12, px)
+        let moire = a + b - 2.0 * a * b
+        let core = cov(r2 - 0.17, px)
+        return (1.0 - b * 0.55, a, moire * (1.0 - core) * 0.94 + core * 0.0)
+    }
+    if genre == "Folk" {
+        // Leaves: one quarter-round tile, turned four ways.
+        let n: f32 = if s0 > 0.5 { 4.0 } else { 3.0 }
+        let gx = std.f32.floor(u * n)
+        let gy = std.f32.floor(v * n)
+        let fx = u * n - gx
+        let fy = v * n - gy
+        let q = hash2(gx.to_u32(), gy.to_u32(), id)
+        let flip = q > 0.5
+        let ax = if flip { 1.0 - fx } else { fx }
+        let leaf = std.f32.max(len2(ax, fy) - 1.0, len2(1.0 - ax, 1.0 - fy) - 1.0)
+        let c = cov(leaf + 0.02, px * n)
+        let vein = cov((ax - (1.0 - fy)).abs() * 0.7071 - 0.022, px * n) * c
+        let dark = if hash2(gx.to_u32(), gy.to_u32(), id + 50u32) > 0.62 { 1.0 } else { 0.0 }
+        return (1.0 - c * 0.85, c * (1.0 - dark), c * dark * (1.0 - vein) + vein * (1.0 - dark) * 0.9)
+    }
+    if genre == "Rock" {
+        // Teeth.
+        let n = 3.0 + std.f32.floor(s0 * 3.0)
+        let row = std.f32.floor(v * n)
+        let fy = v * n - row
+        let shift = hash2(row.to_u32(), id, 3u32)
+        let fx = std.f32.rem_euclid(u * (2.0 + std.f32.floor(s1 * 2.0)) + shift, 1.0)
+        let tri = cov((fx - (1.0 - fy)) * 0.5, px * n * 0.7)
+        let odd = std.f32.rem_euclid(row, 2.0)
+        return (1.0 - tri * 0.4, tri * (1.0 - odd), tri * odd)
+    }
+    if genre == "Pop" {
+        // Two big flat suns and a screen of dots.
+        let a = cov(len2(u - 0.36 - 0.1 * s0, v - 0.42) - 0.29, px)
+        let b = cov(len2(u - 0.66, v - 0.60 - 0.06 * s1) - 0.27, px)
+        let n: f32 = 15.0
+        let rx = (u + v) * 0.7071 * n
+        let ry = (u - v) * 0.7071 * n
+        let fx = rx - std.f32.floor(rx) - 0.5
+        let fy = ry - std.f32.floor(ry) - 0.5
+        let size = ui.clamp01(1.08 - v) * 0.52
+        let dot = cov(len2(fx, fy) - size, px * n)
+        return (a * 0.95 + (1.0 - a) * 0.22, b, dot * (1.0 - a) * (1.0 - b) + a * b * 0.9)
+    }
+    // Jazz: a row of uneven bars, one of them a different colour.
+    let n: f32 = 7.0
+    let col = std.f32.floor(u * n)
+    let fx = u * n - col
+    let h = 0.18 + 0.66 * hash2(col.to_u32(), id, 9u32)
+    let bar = cov(std.f32.max((fx - 0.5).abs() - 0.36, (v - (1.0 - h) ) * -n), px * n)
+    let pick = std.f32.floor(s1 * 6.99)
+    let hot = if col == pick { 1.0 } else { 0.0 }
+    let moon = cov(len2(u - 0.24 - 0.5 * s0, v - 0.24) - 0.12, px)
+    (1.0, bar * hot + moon * (1.0 - bar), bar * (1.0 - hot))
+}
+
+fn srgb_u8(x: f32) -> u8 { ui.linear_to_srgb_u8(ui.clamp01(x)) }
+
+/// One sleeve as `n` by `n` sRGB texels.
+pub fn press_cover(t: Track, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n * n * 4)
+    let a = lch(0.76, 0.155, t.hue)
+    let b = lch(0.68, 0.20, t.hue + 128.0 + 50.0 * hash2(t.id, 3u32, 5u32))
+    let blk = lch(0.17, 0.03, t.hue)
+    let pap = lch(0.95, 0.022, t.hue + 20.0)
+    let px = 1.4 / n.to_f32()
+    for y in 0..n {
+        for x in 0..n {
+            let u = (x.to_f32() + 0.5) / n.to_f32()
+            let v = (y.to_f32() + 0.5) / n.to_f32()
+            let (ca, _, ck) = plates(t.genre, t.id, u, v, px)
+            // The second ink is printed a hair out of register.
+            let (_, cb, _) = plates(t.genre, t.id, u + 0.007, v - 0.005, px)
+            let g = 0.965 + 0.07 * hash2(x.to_u32(), y.to_u32(), t.id)
+            let wear = 1.0 - 0.06 * hash2((x / 2).to_u32(), (y / 2).to_u32(), 77u32)
+            let ka = ui.clamp01(ca) * wear
+            let kb = ui.clamp01(cb) * wear
+            let kk = ui.clamp01(ck) * (0.94 + 0.06 * wear)
+            let r = pap.r * (1.0 - ka * (1.0 - a.r)) * (1.0 - kb * (1.0 - b.r)) * (1.0 - kk * (1.0 - blk.r)) * g
+            let gg = pap.g * (1.0 - ka * (1.0 - a.g)) * (1.0 - kb * (1.0 - b.g)) * (1.0 - kk * (1.0 - blk.g)) * g
+            let bb = pap.b * (1.0 - ka * (1.0 - a.b)) * (1.0 - kb * (1.0 - b.b)) * (1.0 - kk * (1.0 - blk.b)) * g
+            out.push(srgb_u8(r))
+            out.push(srgb_u8(gg))
+            out.push(srgb_u8(bb))
+            out.push(255u8)
+        }
+    }
+    out
+}
+
+/// The record: grooves, the quiet gaps between songs, and light raking across the vinyl.
+/// The light does not turn with the disc, so one still image is right at any speed.
+pub fn press_vinyl(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n * n * 4)
+    let c = n.to_f32() * 0.5
+    for y in 0..n {
+        for x in 0..n {
+            let dx = x.to_f32() + 0.5 - c
+            let dy = y.to_f32() + 0.5 - c
+            let r = len2(dx, dy)
+            let rr = r / c
+            let alpha = ui.clamp01(c - 0.5 - r)
+            if alpha <= 0.0 {
+                out.push(0u8)
+                out.push(0u8)
+                out.push(0u8)
+                out.push(0u8)
+                continue
+            }
+            let ring = hash2((r * 0.62).to_u32(), 5u32, 9u32)
+            let fine = 0.5 + 0.5 * std.f32.sin(r * 2.1)
+            // Shiny blank bands: the lead-in, four gaps, the run-out.
+            let gap: f32 = 0.0
+            for g in [0.968f32, 0.80, 0.655, 0.53, 0.40] { gap = std.f32.max(gap, 1.0 - ui.clamp01((rr - g).abs() / 0.0035)) }
+            if rr > 0.975 || rr < 0.375 { gap = 1.0 }
+            let groove = (0.35 + 0.65 * ring) * (0.72 + 0.28 * fine) * (1.0 - gap)
+            let ang = std.f32.atan2(dy, dx)
+            let w1 = std.f32.cos(ang + 0.86).abs()
+            let w2 = std.f32.cos(ang - 0.42).abs()
+            let s1 = std.f32.pow(w1, 26.0)
+            let s2 = std.f32.pow(w2, 60.0) * 0.4
+            let light = (s1 + s2) * (0.10 + 0.20 * groove) + gap * (s1 + s2) * 0.10
+            let lum = 0.0060 + 0.0075 * groove + light * 0.36
+            let e = srgb_u8(lum)
+            out.push(e)
+            out.push(srgb_u8(lum * 0.97))
+            out.push(srgb_u8(lum * 1.04))
+            out.push((alpha * 255.0).to_u8())
+        }
+    }
+    out
+}
+
+/// The round label at the middle of the record: cover art turned by `deg`, resampled into `out`
+/// (`m` by `m` RGBA). Done on the CPU each frame, because node rotation is not drawn on Windows.
+pub fn spin_label(art: [u8], n: u64, deg: f32, m: u64, mut out: Vec<u8>) {
+    out.clear()
+    let (sn, cs) = std.f32.sin_cos(-deg * std.f32.PI / 180.0)
+    let c = m.to_f32() * 0.5
+    let top = n.to_f32() - 2.0
+    for y in 0..m {
+        for x in 0..m {
+            let dx = (x.to_f32() + 0.5 - c) / c
+            let dy = (y.to_f32() + 0.5 - c) / c
+            let r = len2(dx, dy)
+            let alpha = ui.clamp01((1.0 - r) * c)
+            if alpha <= 0.0 {
+                for _ in 0..4 { out.push(0u8) }
+                continue
+            }
+            let u = ui.clamp01(0.5 + 0.5 * (dx * cs - dy * sn)) * top
+            let v = ui.clamp01(0.5 + 0.5 * (dx * sn + dy * cs)) * top
+            let ux = u.to_u64()
+            let vy = v.to_u64()
+            let fx = u - ux.to_f32()
+            let fy = v - vy.to_f32()
+            // A printed edge ring and the spindle.
+            let edge = ui.clamp01((r - 0.945) * c * 0.8)
+            let hole = ui.clamp01((0.05 - r) * c)
+            let hub = ui.clamp01(1.5 - (r - 0.125).abs() * c * 0.9) * 0.55
+            let dim = (1.0 - edge * 0.85) * (1.0 - hole) * (1.0 - hub)
+            let i = (vy * n + ux) * 4
+            let row = n * 4
+            for ch in 0..3u64 {
+                let a = art[i + ch].to_f32() * (1.0 - fx) + art[i + ch + 4].to_f32() * fx
+                let b = art[i + ch + row].to_f32() * (1.0 - fx) + art[i + ch + row + 4].to_f32() * fx
+                out.push(((a * (1.0 - fy) + b * fy) * dim + 14.0 * (1.0 - dim)).to_u8())
+            }
+            out.push((alpha * 255.0).to_u8())
+        }
+    }
+}

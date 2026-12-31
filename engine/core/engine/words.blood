@@ -1,0 +1,166 @@
+/// Words and paragraphs in text fields: where Ctrl and an arrow key go, and what two or three clicks select. The rules are
+/// Chromium's (position_units_word.cc, selection_adjuster.cc and selection_controller.cc), with those for Windows.
+namespace engine
+
+/// What the mouse selects by. Two clicks begin with a word and three with a paragraph, and Shift or a drag adds more of them.
+@derive(Copy, Eq) enum Unit { Letter, Word, Paragraph }
+
+/// A place for the caret. If a paragraph takes several lines, one of them ends where the next one begins, and `line_end` says
+/// that the end is meant.
+@derive(Copy, Eq) struct Spot { at: u32 = 0, line_end: bool = false }
+
+/// Where the words around a position end, in order, and before that where the first of them begins.
+fn Engine.words_near(e: Engine, n: u32, at: u32) -> Vec<u32> needs { dom.Text } {
+    let node = e.doc.nodes[n.to_u64()]
+    let text = node.text
+    let len = text.len().to_u32()
+    // A password doesn't give away where its words are.
+    if is_kind(node, "password") { return if len == 0 { [0] } else { [0, len] } }
+    // The paragraphs before and after are enough, because all steps stop at a line break.
+    let from = paragraph_start(text, at)
+    if from > 0 { from = paragraph_start(text, from - 1) }
+    let to = paragraph_end(text, at)
+    if to < len { to = paragraph_end(text, to + 1) }
+    let out: Vec<u32> = [from]
+    let ends: Vec<u32> = []
+    dom.Text.words(text[from.to_u64()..to.to_u64()], mut ends)
+    for end in ends { out.push(from + end) }
+    out
+}
+
+/// Without the line break at its end.
+fn paragraph_start(text: str, at: u32) -> u32 {
+    let i = at.to_u64()
+    while i > 0 && std.text.byte(text, i - 1) != '\n' { i -= 1 }
+    i.to_u32()
+}
+fn paragraph_end(text: str, at: u32) -> u32 {
+    let i = at.to_u64()
+    while i < text.len() && std.text.byte(text, i) != '\n' { i += 1 }
+    i.to_u32()
+}
+
+fn char_from(text: str, at: u32) -> std.text.Char { if at.to_u64() < text.len() { std.text.decode_char(text, at.to_u64()).c } else { 0 } }
+fn char_before(text: str, at: u32) -> std.text.Char {
+    if at == 0 { return 0 }
+    let i = at.to_u64() - 1
+    while i > 0 && !text.is_char_boundary(i) { i -= 1 }
+    std.text.decode_char(text, i).c
+}
+
+fn is_blank(c: std.text.Char) -> bool { c == 32 || c == 9 || c == 10 || c == 0xa0 }
+/// Letters and digits, but not those that take two units in JavaScript: Chromium looks at one unit at a time.
+fn is_letter(c: std.text.Char) -> bool { c < 0x10000 && std.text.is_alphanumeric(c) }
+/// Punctuation and symbols. Everything that takes two units counts as one, and that includes emoji.
+fn is_mark(c: std.text.Char) -> bool {
+    if c < 0x80 { return c > 32 && c != 127 && !is_letter(c) }
+    c >= 0x10000 || !is_letter(c) && !is_joined(c) && !std.text.is_whitespace(c) && !(c < 0xa1 || c == 0xad || c == 0xb2 || c == 0xb3 || c == 0xb9 || c >= 0xbc && c <= 0xbe || c >= 0x200b && c <= 0x200f || c >= 0x2028 && c <= 0x202e || c >= 0x2060 && c <= 0x206f)
+}
+/// Anything one can see, and line breaks.
+fn is_visible(c: std.text.Char) -> bool { c == 10 || c > 32 && c != 127 && !is_blank(c) && !std.text.is_whitespace(c) }
+
+fn skip_blanks(text: str, at: u32, mac: bool) -> u32 {
+    if mac { return at }
+    let i = at.to_u64()
+    while i < text.len() {
+        let c = std.text.decode_char(text, i)
+        if c.c == 10 || !is_blank(c.c) && !std.text.is_whitespace(c.c) { return i.to_u32() }
+        i += c.len
+    }
+    // Blanks at the end of the text stay where they are.
+    at
+}
+
+/// Windows goes to the start of the next word, macOS to the end of this one.
+fn word_right(text: str, words: [u32], at: u32, mac: bool) -> u32 {
+    let len = text.len().to_u32()
+    for end in words {
+        if end <= at { continue }
+        if end >= len { return len }
+        let next = char_from(text, end)
+        let last = char_before(text, end)
+        if next == '\n' { return skip_blanks(text, end, mac) }
+        if is_mark(next) {
+            if is_letter(last) { return skip_blanks(text, end, mac) }
+            continue
+        }
+        if is_visible(last) || !mac && is_blank(last) && is_visible(next) { return skip_blanks(text, end, mac) }
+    }
+    len
+}
+
+fn word_left(text: str, words: [u32], at: u32) -> u32 {
+    let mark = dom.NONE
+    let i = words.len
+    while i > 0 {
+        i -= 1
+        let start = words[i]
+        if start >= at { continue }
+        let next = char_from(text, start)
+        if is_mark(next) {
+            if is_letter(char_before(text, start)) { return start }
+            mark = start
+            continue
+        }
+        if mark != dom.NONE { return mark }
+        if is_visible(next) { return start }
+    }
+    0
+}
+
+/// The word that a click selects. Behind the end of a paragraph that's the line break, and behind the end of any other line the
+/// last word on it.
+fn word_around(text: str, words: [u32], spot: Spot) -> (u32, u32) {
+    let at = spot.at
+    let len = text.len().to_u32()
+    let ends = at == len || char_from(text, at) == '\n'
+    let back = at == len || spot.line_end && !ends
+    let start: u32 = 0
+    let end = len
+    for w in words { if w < at || w == at && !back { start = w } }
+    for i in 0..words.len {
+        let w = words[words.len - 1 - i]
+        if w > at || w == at && back { end = w }
+    }
+    if ends { end = std.num.min(at + 1, len) }
+    (start, end)
+}
+
+/// With its line break. An empty line at the end of the text belongs to the one before it.
+fn paragraph_around(text: str, at: u32) -> (u32, u32) {
+    let len = text.len().to_u32()
+    let last = at == len && at > 0 && char_before(text, at) == '\n'
+    (paragraph_start(text, if last { at - 1 } else { at }), std.num.min(paragraph_end(text, at) + 1, len))
+}
+
+/// What belongs to a place in the focused field if it's selected by `unit`.
+fn Engine.unit_around(e: Engine, spot: Spot, unit: Unit) -> (u32, u32) needs { dom.Text } {
+    let n = e.focus.field
+    match unit {
+        .Letter => (spot.at, spot.at)
+        .Word => word_around(e.doc.nodes[n.to_u64()].text, e.words_near(n, spot.at), spot)
+        .Paragraph => paragraph_around(e.doc.nodes[n.to_u64()].text, spot.at)
+    }
+}
+
+/// Shift and a click, or a drag: the selection grows to there, or shrinks.
+fn Engine.extend_to(mut e: Engine, spot: Spot) needs { dom.Text } {
+    let unit = e.focus.unit
+    let anchor = e.focus.anchor
+    let forward = e.focus.caret >= anchor
+    let (start, end) = e.unit_around(spot, unit)
+    if spot.at < anchor {
+        // What it began with stays selected, and is behind the start now.
+        if forward {
+            let (_, last) = e.unit_around(Spot { at: anchor }, unit)
+            e.focus.anchor = last
+        }
+        e.put_caret_at(Spot { at: start, line_end: spot.line_end && start == spot.at })
+        return
+    }
+    if !forward {
+        let (first, _) = e.unit_around(Spot { at: left_of(e.doc.nodes[e.focus.field.to_u64()].text, anchor) }, unit)
+        if unit != .Letter { e.focus.anchor = first }
+    }
+    e.put_caret_at(Spot { at: end, line_end: spot.line_end && end == spot.at })
+}

@@ -1,0 +1,453 @@
+/// Holds selectors against elements.
+namespace css
+
+/// What the engine remembers about a node.
+pub struct Entry {
+    // What it was like when its rules were matched. Selectors look at this, not at the document.
+    /// Hashes, see `hash`. A tag of 0 means that the node isn't known yet.
+    pub tag: u64 = 0, pub id: u64 = 0, pub classes: Vec<u64> = []
+    /// Hash of the value of each attribute that selectors ask for, by index in `RuleIndex.attributes`.
+    pub marks: Vec<(u32, u64)> = []
+    pub state: u32 = 0
+    pub parent: u32 = 0, pub prev: u32 = 0, pub next: u32 = 0, pub depth: u32 = 0
+
+    // What came out.
+    pub styled: bool = false
+    /// display: none. Nothing below it has a style.
+    pub gone: bool = false
+    /// Its rules depended on the size of a container.
+    pub asks: bool = false
+    /// Indices of its rule set, its custom properties (perhaps those of an ancestor), its own declarations and its motion.
+    pub set: u32 = 0, pub vars: u32 = 0, pub inline: u32 = 0, pub hints: u32 = 0, pub motion: u32 = 0
+    /// Equal numbers mean equal inherited values.
+    pub stamp: u32 = 0
+    pub under: Under = Under {}
+    /// Its pseudo-elements. On those, `wanted` is the rule set they are to get.
+    pub before: u32 = 0, pub after: u32 = 0, pub placeholder: u32 = 0, pub wanted: u32 = 0
+    /// For parts: the place in PART_TAGS + 1. For elements: up to which PART_TAGS rules were looked for.
+    pub part: u32 = 0, pub parted: u32 = 0
+    /// The nearest containers above that know their width and their height.
+    pub wide: u32 = 0, pub high: u32 = 0
+    /// Custom properties that something below uses, as `name % 256`. May contain too many.
+    pub uses_below: Set = Set {}
+    /// The update that gave it its first style, or showed it again.
+    pub born: u32 = 0
+    /// There are calls of `animate` for it.
+    pub called: bool = false
+    /// It shows a value of its parent that isn't inherited by itself, and something below shows one of its own.
+    pub borrows: bool = false, pub lends: bool = false
+
+    // Work to do: `TODO_*` bits, the inherited properties and the custom properties that changed above it, and the custom
+    // properties that changed in its style attribute.
+    pub todo: u32 = 0, pub inherited: Set = Set {}, pub renamed: Set = Set {}, pub own_names: Set = Set {}
+    /// The round in which its children were found to have changed.
+    pub touched: u32 = 0
+    /// One of the engine's own elements, with a tag that begins with `dia-`.
+    pub ours: bool = false
+    /// <use> shows a copy of it. For copies: the round in which `follow_originals` came by.
+    pub copied: bool = false, pub followed: u32 = 0
+}
+
+@inline pub fn Entry.has_class(e: Entry, h: u64) -> bool {
+    for c in e.classes { if c == h { return true } }
+    false
+}
+
+/// Where an element stands among its siblings, counted from 1. Only valid in the same round.
+@derive(Copy) priv struct Standing { start: u32 = 0, start_round: u32 = 0, end: u32 = 0, end_round: u32 = 0 }
+
+/// Selectors are matched in two ways: as rules of the browser and as rules of the page. The page doesn't know that the engine
+/// builds some controls out of elements of its own. Only a selector that names such a tag means one, they don't count among
+/// siblings, and `select > option` looks through the one the options are in.
+pub struct Matcher {
+    pub for_page: bool = false
+    /// Goes up with each update.
+    pub round: u32 = 0
+    /// Work done in this update. Beyond a limit nothing matches any more, so that no stylesheet can stall the engine.
+    pub steps: u64 = 0
+    priv standings: Vec<Standing> = []
+}
+
+const MOST_STEPS: u64 = 40_000_000
+
+const HTML_TAG: u64 = hash("html")
+const BODY_TAG: u64 = hash("body")
+const OPTION_TAG: u64 = hash("option")
+const OPTGROUP_TAG: u64 = hash("optgroup")
+/// Where the engine puts the options of a select.
+const OPTIONS_TAG: u64 = hash("dia-options")
+
+/// Whether an element is one of the engine's own.
+fn is_ours(n: dom.Node) -> bool { n.tag.starts_with("dia-") }
+
+/// How a selector failed: here, for all siblings, or for all ancestors too.
+@derive(Copy, Eq) priv enum Fit { Yes, No, NoSibling, Never }
+
+pub fn prev_element(d: dom.Doc, n: u32) -> u32 {
+    let q = d.nodes[n.to_u64()].prev
+    while q != dom.NONE && (!(d.nodes[q.to_u64()].kind is .Element) || is_ours(d.nodes[q.to_u64()])) { q = d.nodes[q.to_u64()].prev }
+    q
+}
+
+pub fn next_element(d: dom.Doc, n: u32) -> u32 {
+    let q = d.nodes[n.to_u64()].next
+    while q != dom.NONE && (!(d.nodes[q.to_u64()].kind is .Element) || is_ours(d.nodes[q.to_u64()])) { q = d.nodes[q.to_u64()].next }
+    q
+}
+
+/// The node after `n` in document order, inside of `top`. Steps over what's below `n` unless `inside`.
+pub fn next_in(d: dom.Doc, top: u32, n: u32, inside: bool) -> u32 {
+    if inside && d.nodes[n.to_u64()].first != dom.NONE { return d.nodes[n.to_u64()].first }
+    let at = n
+    while at != top && at != dom.NONE {
+        let next = d.nodes[at.to_u64()].next
+        if next != dom.NONE { return next }
+        at = d.nodes[at.to_u64()].parent
+    }
+    dom.NONE
+}
+
+/// The root element stands for `html`, and for `body` unless the document has one.
+priv fn is_root_tag(d: dom.Doc, h: u64) -> bool {
+    if h == HTML_TAG { return true }
+    if h != BODY_TAG { return false }
+    let c = d.nodes[dom.ROOT.to_u64()].first
+    while c != dom.NONE {
+        if d.nodes[c.to_u64()].tag == "body" { return false }
+        c = d.nodes[c.to_u64()].next
+    }
+    true
+}
+
+pub fn Matcher.start(mut m: Matcher, nodes: u64) {
+    m.round = m.round.wrapping_add(1)
+    m.steps = 0
+    while m.standings.len() < nodes { m.standings.push(Standing {}) }
+}
+
+/// Whether an element has the tag, id and classes a compound asks for. The other tests are not made.
+pub fn could_be(s: Selectors, entries: Vec<Entry>, n: u32, compound: u32, changed: [u64]) -> bool {
+    let c = s.compounds[compound.to_u64()]
+    let e = entries[n.to_u64()]
+    for i in c.from..c.to {
+        match s.tests[i.to_u64()] {
+            .Tag(h) => { if e.tag != h && n != dom.ROOT { return false } }
+            .Id(h) => { if e.id != h && !contains(changed, IDS ^ h) { return false } }
+            .Class(h) => { if !e.has_class(h) && !contains(changed, CLASSES ^ h) { return false } }
+            _ => {}
+        }
+    }
+    true
+}
+
+priv fn contains(list: [u64], x: u64) -> bool {
+    for y in list { if x == y { return true } }
+    false
+}
+
+pub fn Matcher.matches(mut m: Matcher, s: Selectors, entries: Vec<Entry>, d: dom.Doc, n: u32, one: Selector, scope: u32) -> bool {
+    fits(mut m, s, entries, d, n, one.from, one.to, scope) is .Yes
+}
+
+/// Whether compound `k` and all that are left of it, up to `to`, fit when `n` is the element for `k`.
+priv fn fits(mut m: Matcher, s: Selectors, entries: Vec<Entry>, d: dom.Doc, n: u32, k: u32, to: u32, scope: u32) -> Fit {
+    m.steps += 1
+    if m.steps > MOST_STEPS { return .Never }
+    let c = s.compounds[k.to_u64()]
+    if m.for_page && entries[n.to_u64()].ours && !names_tag(s, c) { return .No }
+    for i in c.from..c.to { if !passes(mut m, s, entries, d, n, s.tests[i.to_u64()], scope) { return .No } }
+    if k + 1 == to { return .Yes }
+    match c.link {
+        .None => .Yes
+        .Child => {
+            let p = d.nodes[n.to_u64()].parent
+            if p != dom.NONE && entries[p.to_u64()].tag == OPTIONS_TAG { p = d.nodes[p.to_u64()].parent }
+            if p == dom.NONE { return .Never }
+            let r = fits(mut m, s, entries, d, p, k + 1, to, scope)
+            if r is .Yes | .Never { r } else { .No }
+        }
+        .Descendant => {
+            let p = d.nodes[n.to_u64()].parent
+            while p != dom.NONE {
+                let r = fits(mut m, s, entries, d, p, k + 1, to, scope)
+                if r is .Yes | .Never { return r }
+                p = d.nodes[p.to_u64()].parent
+            }
+            .Never
+        }
+        .Next => {
+            let q = prev_element(d, n)
+            if q == dom.NONE { .NoSibling } else { fits(mut m, s, entries, d, q, k + 1, to, scope) }
+        }
+        .Following => {
+            let q = prev_element(d, n)
+            while q != dom.NONE {
+                let r = fits(mut m, s, entries, d, q, k + 1, to, scope)
+                if !(r is .No) { return r }
+                q = prev_element(d, q)
+            }
+            .NoSibling
+        }
+    }
+}
+
+priv fn names_tag(s: Selectors, c: Compound) -> bool {
+    for i in c.from..c.to { if s.tests[i.to_u64()] is .Tag(_) { return true } }
+    false
+}
+
+/// The state of an element. Options are disabled together with their group.
+priv fn state_of(entries: Vec<Entry>, d: dom.Doc, n: u32) -> u32 {
+    let state = entries[n.to_u64()].state
+    if entries[n.to_u64()].tag != OPTION_TAG { return state }
+    let p = d.nodes[n.to_u64()].parent
+    if p != dom.NONE && entries[p.to_u64()].tag == OPTGROUP_TAG { state | entries[p.to_u64()].state & dom.DISABLED } else { state }
+}
+
+priv fn passes(mut m: Matcher, s: Selectors, entries: Vec<Entry>, d: dom.Doc, n: u32, t: Test, scope: u32) -> bool {
+    let e = entries[n.to_u64()]
+    match t {
+        .Tag(h) => e.tag == h || n == dom.ROOT && is_root_tag(d, h)
+        .Id(h) => e.id == h
+        .Class(h) => e.has_class(h)
+        .State(bits) => state_of(entries, d, n) & bits == bits
+        .Attr(i) => has_attribute(d.nodes[n.to_u64()], s.attrs[i.to_u64()])
+        .Enabled => state_of(entries, d, n) & dom.DISABLED == 0 && d.nodes[n.to_u64()].tag is "button" | "input" | "select" | "textarea" | "option" | "optgroup" | "fieldset"
+        .PlaceholderShown => e.state & dom.EMPTY_VALUE != 0 && d.nodes[n.to_u64()].attr("placeholder").is_some()
+        .Root => n == dom.ROOT
+        .Link => d.nodes[n.to_u64()].tag is "a" | "area" && d.nodes[n.to_u64()].attr("href").is_some()
+        .Indeterminate => e.state & dom.INDETERMINATE != 0 || d.nodes[n.to_u64()].tag == "progress" && d.nodes[n.to_u64()].attr("value").is_none()
+        .Required(b) => {
+            let node = d.nodes[n.to_u64()]
+            if !(node.tag is "input" | "select" | "textarea" | "button") { return false }
+            // Not everything can be empty.
+            let must = node.attr("required").is_some() && node.tag != "button"
+                && !(node.tag == "input" && (node.attr("type") ?? "") is "range" | "color" | "hidden" | "submit" | "reset" | "button" | "image")
+            must == b
+        }
+        .Editable(b) => can_be_edited(d, n, e.state) == b && !(d.nodes[n.to_u64()].role is .Svg | .SvgChild)
+        .Lang(i) => {
+            let own = said_above(d, n, "lang") ?? ""
+            for wanted in s.attrs[i.to_u64()].value.split(",") { if speaks(own, wanted) { return true } }
+            false
+        }
+        .RightToLeft(b) => {
+            let from = n
+            while from != dom.NONE {
+                let own = d.nodes[from.to_u64()].attr("dir") ?? ""
+                if own is "rtl" | "RTL" { return b }
+                if own is "ltr" | "LTR" | "auto" { return !b }
+                from = d.nodes[from.to_u64()].parent
+            }
+            !b
+        }
+        .Svg => d.nodes[n.to_u64()].role is .SvgChild
+        .Scope => n == scope
+        .Empty => {
+            let c = d.nodes[n.to_u64()].first
+            while c != dom.NONE {
+                let kind = d.nodes[c.to_u64()].kind
+                if kind is .Element || kind is .Text && d.nodes[c.to_u64()].text != "" { return false }
+                c = d.nodes[c.to_u64()].next
+            }
+            true
+        }
+        .Nth { a, b, last, of_type, of } => {
+            let count = if !of_type && of == 0 && a != 0 { standing(mut m, d, n, last) } else { counted_standing(mut m, s, entries, d, n, last, of_type, of, if a == 0 { b } else { std.i32.MAX }, scope) }
+            if count == 0 { return false }
+            let from_b = count.to_i64() - b.to_i64()
+            if a == 0 { from_b == 0 } else { from_b % a.to_i64() == 0 && from_b / a.to_i64() >= 0 }
+        }
+        .Is(l) => fits_any(mut m, s, entries, d, n, s.lists[l.to_u64()], scope)
+        .Not(l) => !fits_any(mut m, s, entries, d, n, s.lists[l.to_u64()], scope)
+        .Has(l) => {
+            let list = s.lists[l.to_u64()]
+            for i in list.from..list.to { if has(mut m, s, entries, d, n, s.list[i.to_u64()]) { return true } }
+            false
+        }
+        .Never => false
+    }
+}
+
+priv fn fits_any(mut m: Matcher, s: Selectors, entries: Vec<Entry>, d: dom.Doc, n: u32, list: Span, scope: u32) -> bool {
+    for i in list.from..list.to {
+        let one = s.list[i.to_u64()]
+        if one.pseudo is .None && fits(mut m, s, entries, d, n, one.from, one.to, scope) is .Yes { return true }
+    }
+    false
+}
+
+/// `one` starts at its scope, which is `n`. Is there an element inside or after `n` that it describes?
+priv fn has(mut m: Matcher, s: Selectors, entries: Vec<Entry>, d: dom.Doc, n: u32, one: Selector) -> bool {
+    if one.to < one.from + 2 { return false }
+    // The compound next to the scope says whether to look inside or after it.
+    let first = s.compounds[one.to.to_u64() - 2].link
+    let only = one.to == one.from + 2
+    if first is .Next | .Following {
+        let q = next_element(d, n)
+        while q != dom.NONE {
+            let x = q
+            while x != dom.NONE {
+                if d.nodes[x.to_u64()].kind is .Element && fits(mut m, s, entries, d, x, one.from, one.to, n) is .Yes { return true }
+                if m.steps > MOST_STEPS { return false }
+                x = if only { dom.NONE } else { next_in(d, q, x, true) }
+            }
+            if only && first is .Next { return false }
+            q = next_element(d, q)
+        }
+        return false
+    }
+    let x = d.nodes[n.to_u64()].first
+    while x != dom.NONE {
+        m.steps += 1
+        if m.steps > MOST_STEPS { return false }
+        if d.nodes[x.to_u64()].kind is .Element && fits(mut m, s, entries, d, x, one.from, one.to, n) is .Yes { return true }
+        x = next_in(d, n, x, !(only && first is .Child) || entries[x.to_u64()].tag == OPTIONS_TAG)
+    }
+    false
+}
+
+/// The place among all sibling elements. Asked for one after the other it takes constant time.
+priv fn standing(mut m: Matcher, d: dom.Doc, n: u32, last: bool) -> u32 {
+    let round = m.round
+    // Go towards the start (or end) until a sibling knows its place, and number them on the way back.
+    let at = n
+    let count: u32 = 0
+    while true {
+        let known = m.standings[at.to_u64()]
+        if (if last { known.end_round } else { known.start_round }) == round { count = if last { known.end } else { known.start }; break }
+        let q = if last { next_element(d, at) } else { prev_element(d, at) }
+        m.steps += 1
+        if q == dom.NONE {
+            count = 1
+            set_standing(mut m, at, last, 1)
+            break
+        }
+        at = q
+    }
+    while at != n {
+        at = if last { prev_element(d, at) } else { next_element(d, at) }
+        count += 1
+        set_standing(mut m, at, last, count)
+    }
+    count
+}
+
+/// The place of an element among its siblings, counted from 1, and how many there are with it.
+pub fn Matcher.place_among(mut m: Matcher, d: dom.Doc, n: u32) -> (u32, u32) {
+    let index = standing(mut m, d, n, false)
+    (index, index + standing(mut m, d, n, true) - 1)
+}
+
+priv fn set_standing(mut m: Matcher, n: u32, last: bool, count: u32) {
+    let round = m.round
+    if last { m.standings[n.to_u64()].end = count; m.standings[n.to_u64()].end_round = round }
+    else { m.standings[n.to_u64()].start = count; m.standings[n.to_u64()].start_round = round }
+}
+
+/// The place among the siblings that count, or 0 if this one doesn't. Stops counting behind `enough`.
+priv fn counted_standing(mut m: Matcher, s: Selectors, entries: Vec<Entry>, d: dom.Doc, n: u32, last: bool, of_type: bool, of: u32, enough: i32, scope: u32) -> u32 {
+    if of != 0 && !fits_any(mut m, s, entries, d, n, s.lists[of.to_u64() - 1], scope) { return 0 }
+    let count: u32 = 1
+    let q = if last { next_element(d, n) } else { prev_element(d, n) }
+    while q != dom.NONE && count.to_i64() <= enough.to_i64() {
+        m.steps += 1
+        if m.steps > MOST_STEPS { return 0 }
+        let counts = if of_type { entries[q.to_u64()].tag == entries[n.to_u64()].tag } else { of == 0 || fits_any(mut m, s, entries, d, q, s.lists[of.to_u64() - 1], scope) }
+        if counts { count += 1 }
+        q = if last { next_element(d, q) } else { prev_element(d, q) }
+    }
+    count
+}
+
+/// The nearest value of an attribute, from the element upwards.
+priv fn said_above(d: dom.Doc, n: u32, name: str) -> Option<view str> {
+    let at = n
+    while at != dom.NONE {
+        if d.nodes[at.to_u64()].attr(name) is .Some(v) { return .Some(v) }
+        at = d.nodes[at.to_u64()].parent
+    }
+    .None
+}
+
+priv fn can_be_edited(d: dom.Doc, n: u32, state: u32) -> bool {
+    let node = d.nodes[n.to_u64()]
+    if node.role is .Input | .TextArea {
+        if state & dom.DISABLED != 0 || node.attr("readonly").is_some() { return false }
+        return node.role is .TextArea || !((node.attr("type") ?? "") is "checkbox" | "radio" | "range" | "color" | "file" | "hidden" | "submit" | "reset" | "button" | "image")
+    }
+    let at = n
+    while at != dom.NONE {
+        match d.nodes[at.to_u64()].attr("contenteditable") {
+            .Some("" | "true" | "plaintext-only") => return true
+            .Some("false") => return false
+            _ => { at = d.nodes[at.to_u64()].parent }
+        }
+    }
+    false
+}
+
+/// Whether a language is one of those meant: `de` and `*-ch` mean `de-CH` (RFC 4647, extended filtering). `wanted` is in
+/// lower case.
+fn speaks(language: str, wanted: str) -> bool {
+    if language == "" || wanted == "" { return language == wanted }
+    let own = std.text.ascii_lower_str(language).split("-")
+    let i: u64 = 0
+    let first = true
+    for part in wanted.split("-") {
+        if part == "*" { if first { i = 1 }; first = false; continue }
+        while true {
+            if i >= own.len() { return false }
+            if own[i] == part { break }
+            if first || own[i].len() == 1 { return false }
+            i += 1
+        }
+        i += 1
+        first = false
+    }
+    true
+}
+
+priv fn has_attribute(node: dom.Node, t: AttrTest) -> bool {
+    match t.name {
+        "class" => {
+            if t.op is .Exists { return node.classes.len() > 0 }
+            if t.op is .Word { return node.classes.contains(t.value) }
+            if node.classes.len() == 0 { return false }
+            let all = ""
+            for c in node.classes {
+                if all != "" { all.push(" ") }
+                all.push(c)
+            }
+            fits_value(all, t)
+        }
+        "id" => node.id != "" && fits_value(node.id, t)
+        "style" => node.inline != "" && fits_value(node.inline, t)
+        _ => {
+            for a in node.attrs { if a.name == t.name { return fits_value(a.value, t) } }
+            false
+        }
+    }
+}
+
+priv fn fits_value(have: str, t: AttrTest) -> bool {
+    if t.any_case && !(t.op is .Exists) {
+        return compare_value(std.text.ascii_lower_str(have), std.text.ascii_lower_str(t.value), t.op)
+    }
+    compare_value(have, t.value, t.op)
+}
+
+priv fn compare_value(have: str, want: str, op: AttrOp) -> bool {
+    match op {
+        .Exists => true
+        .Equals => have == want
+        .Starts => want != "" && have.starts_with(want)
+        .Ends => want != "" && have.ends_with(want)
+        .Contains => want != "" && have.contains(want)
+        .Dash => have == want || have.len() > want.len() && have.starts_with(want) && have.byte(want.len()) == '-'
+        .Word => {
+            for w in std.text.split_whitespace(have) { if w == want { return true } }
+            false
+        }
+    }
+}

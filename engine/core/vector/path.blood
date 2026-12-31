@@ -1,0 +1,489 @@
+/// Paths: what they are made of and how they are built. The building functions behave like the ones of a 2D canvas.
+namespace vector
+
+/// One step of a path. Its points follow in `Path.xs` and `Path.ys`.
+@derive(Copy, Eq, Show) pub enum Op {
+    /// 1 point. Starts a subpath.
+    Move
+    /// That many points, each the end of a straight line.
+    Lines(u32)
+    /// 2 points: control, end.
+    Quad
+    /// 3 points: two controls, end.
+    Cubic
+    /// 5 points: centre, first axis, second axis, (start angle, sweep), end. See `Arc`.
+    Arc
+    /// No points. A straight line back to the start of the subpath.
+    Close
+}
+
+/// Part of an ellipse: centre + u * cos(a) + v * sin(a), for a from `start` to `start + sweep`.
+/// Any affine map of an arc is again an arc.
+@derive(Copy, Eq, Show) pub struct Arc {
+    pub cx: f32 = 0.0, pub cy: f32 = 0.0, pub ux: f32 = 0.0, pub uy: f32 = 0.0, pub vx: f32 = 0.0, pub vy: f32 = 0.0
+    pub start: f32 = 0.0, pub sweep: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show) priv enum Where {
+    /// No subpath yet.
+    Nowhere
+    /// Inside a subpath.
+    Down
+    /// The subpath was closed: the next segment starts a new one at the same place.
+    Closed
+}
+
+/// An outline of lines and curves. Every coordinate in it is finite.
+/// Coordinates are kept per axis, so that whole runs of points can be transformed with SIMD.
+pub struct Path {
+    priv ops: Vec<Op> = []
+    priv xs: Vec<f32> = []
+    priv ys: Vec<f32> = []
+    priv pen: Where = .Nowhere
+    /// Where the pen is, and where the current subpath started.
+    priv x: f32 = 0.0, priv y: f32 = 0.0, priv start_x: f32 = 0.0, priv start_y: f32 = 0.0
+    /// A box around all points, control points included.
+    priv hull: Bounds = Bounds {}
+    /// What `stroke_into` works with, kept here so that the next stroke doesn't have to allocate it again.
+    priv spare: Option<std.Box<StrokeWork>> = .None
+}
+
+impl Eq for Path {
+    fn eq(a: Path, b: Path) -> bool { a.ops == b.ops && a.xs == b.xs && a.ys == b.ys }
+}
+
+/// Empty when `x0 > x1`.
+@derive(Copy, Eq, Show) priv struct Bounds {
+    priv x0: f32 = std.f32.INFINITY, priv y0: f32 = std.f32.INFINITY
+    priv x1: f32 = std.f32.NEG_INFINITY, priv y1: f32 = std.f32.NEG_INFINITY
+}
+
+@inline(always) priv fn least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always) priv fn most(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline(always) priv fn both_finite(x: f32, y: f32) -> bool { x.is_finite() && y.is_finite() }
+
+/// Makes a box large enough for one more point.
+@inline(always) priv fn include(mut b: Bounds, x: f32, y: f32) {
+    b.x0 = least(x, b.x0)
+    b.y0 = least(y, b.y0)
+    b.x1 = most(x, b.x1)
+    b.y1 = most(y, b.y1)
+}
+
+pub fn Path.new() -> Path { Path {} }
+
+/// Empties the path and keeps its memory.
+pub fn Path.clear(mut p: Path) {
+    p.ops.clear()
+    p.xs.clear()
+    p.ys.clear()
+    p.pen = .Nowhere
+    p.hull = Bounds {}
+}
+
+pub fn Path.is_empty(p: Path) -> bool { p.ops.len() == 0 }
+
+@inline priv fn add_point(mut p: Path, x: f32, y: f32) {
+    p.xs.push(x)
+    p.ys.push(y)
+    include(mut p.hull, x, y)
+}
+
+@inline priv fn start_subpath(mut p: Path, x: f32, y: f32) {
+    p.ops.push(.Move)
+    add_point(mut p, x, y)
+    p.start_x = x
+    p.start_y = y
+    p.x = x
+    p.y = y
+    p.pen = .Down
+}
+
+/// Makes sure there is a subpath to add a segment to. Without one, a segment starts at its own first point.
+@inline priv fn need_subpath(mut p: Path, x: f32, y: f32) {
+    match p.pen {
+        .Down => {}
+        .Nowhere => start_subpath(mut p, x, y)
+        .Closed => start_subpath(mut p, p.start_x, p.start_y)
+    }
+}
+
+pub fn Path.move_to(mut p: Path, x: f32, y: f32) {
+    if !both_finite(x, y) { return }
+    // Only the last of several moves in a row counts.
+    if p.ops.len() > 0 && p.ops[p.ops.len() - 1] is .Move {
+        p.ops.truncate(p.ops.len() - 1)
+        p.xs.truncate(p.xs.len() - 1)
+        p.ys.truncate(p.ys.len() - 1)
+    }
+    start_subpath(mut p, x, y)
+}
+
+pub fn Path.line_to(mut p: Path, x: f32, y: f32) {
+    if !both_finite(x, y) { return }
+    need_subpath(mut p, x, y)
+    add_line(mut p, x, y)
+}
+
+@inline priv fn add_line(mut p: Path, x: f32, y: f32) {
+    let last = p.ops.len() - 1
+    if p.ops[last] is .Lines(n) && n < std.u32.MAX { p.ops[last] = .Lines(n + 1) } else { p.ops.push(.Lines(1)) }
+    add_point(mut p, x, y)
+    p.x = x
+    p.y = y
+}
+
+pub fn Path.quad_to(mut p: Path, cx: f32, cy: f32, x: f32, y: f32) {
+    if !both_finite(cx, cy) || !both_finite(x, y) { return }
+    need_subpath(mut p, cx, cy)
+    p.ops.push(.Quad)
+    add_point(mut p, cx, cy)
+    add_point(mut p, x, y)
+    p.x = x
+    p.y = y
+}
+
+pub fn Path.cubic_to(mut p: Path, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
+    if !both_finite(ax, ay) || !both_finite(bx, by) || !both_finite(x, y) { return }
+    need_subpath(mut p, ax, ay)
+    p.ops.push(.Cubic)
+    add_point(mut p, ax, ay)
+    add_point(mut p, bx, by)
+    add_point(mut p, x, y)
+    p.x = x
+    p.y = y
+}
+
+pub fn Path.close(mut p: Path) {
+    if !(p.pen is .Down) { return }
+    p.ops.push(.Close)
+    p.x = p.start_x
+    p.y = p.start_y
+    p.pen = .Closed
+}
+
+/// Makes the points from index `from` on, which were pushed to `xs` and `ys` directly, a closed subpath of lines.
+priv fn end_contour(mut p: Path, from: u64) {
+    let n = p.xs.len() - from
+    if n == 0 { return }
+    p.ops.push(.Move)
+    if n > 1 { p.ops.push(.Lines((n - 1).to_u32())) }
+    p.ops.push(.Close)
+    let box = points_box(p.xs.view_of()[from..from + n], p.ys.view_of()[from..from + n])
+    include(mut p.hull, box.x0, box.y0)
+    include(mut p.hull, box.x1, box.y1)
+    p.start_x = p.xs[from]
+    p.start_y = p.ys[from]
+    p.x = p.start_x
+    p.y = p.start_y
+    p.pen = .Closed
+}
+
+/// Adds the arc as it is. The pen must already be at its start; `x`, `y` is its exact end.
+priv fn add_arc(mut p: Path, a: Arc, x: f32, y: f32) {
+    let wide = (a.ux * a.ux + a.vx * a.vx).sqrt()
+    let high = (a.uy * a.uy + a.vy * a.vy).sqrt()
+    let box = Bounds { x0: a.cx - wide, y0: a.cy - high, x1: a.cx + wide, y1: a.cy + high }
+    if !both_finite(box.x0, box.y0) || !both_finite(box.x1, box.y1) || !both_finite(a.start, a.sweep) {
+        add_line(mut p, x, y)
+        return
+    }
+    p.ops.push(.Arc)
+    p.xs.push(a.cx)
+    p.ys.push(a.cy)
+    p.xs.push(a.ux)
+    p.ys.push(a.uy)
+    p.xs.push(a.vx)
+    p.ys.push(a.vy)
+    p.xs.push(a.start)
+    p.ys.push(a.sweep)
+    include(mut p.hull, box.x0, box.y0)
+    include(mut p.hull, box.x1, box.y1)
+    add_point(mut p, x, y)
+    p.x = x
+    p.y = y
+}
+
+/// The arc whose points start at index `at`.
+@inline priv fn arc_at(p: Path, at: u64) -> Arc {
+    Arc {
+        cx: p.xs[at], cy: p.ys[at], ux: p.xs[at + 1], uy: p.ys[at + 1], vx: p.xs[at + 2], vy: p.ys[at + 2]
+        start: p.xs[at + 3], sweep: p.ys[at + 3]
+    }
+}
+
+pub fn Path.rect(mut p: Path, x: f32, y: f32, w: f32, h: f32) {
+    if !both_finite(x, y) || !both_finite(x + w, y + h) { return }
+    start_subpath(mut p, x, y)
+    if w == 0.0 && h == 0.0 { return }
+    add_line(mut p, x + w, y)
+    add_line(mut p, x + w, y + h)
+    add_line(mut p, x, y + h)
+    p.close()
+}
+
+/// Radii: top left, top right, bottom right, bottom left, one per axis. They shrink together when they don't fit.
+/// Afterwards the pen is at (`x`, `y`).
+pub fn Path.round_rect(mut p: Path, x: f32, y: f32, w: f32, h: f32, radii: [dom.Point; 4]) {
+    if !both_finite(x, y) || !both_finite(x + w, y + h) { return }
+    let r = radii
+    for k in 0..4u64 {
+        if !both_finite(r[k].x, r[k].y) || r[k].x < 0.0 || r[k].y < 0.0 { return }
+    }
+    let left = x
+    let top = y
+    let wide = w
+    let high = h
+    let clockwise = true
+    if w < 0.0 {
+        left = x + w
+        wide = -w
+        clockwise = !clockwise
+        r = [r[1], r[0], r[3], r[2]]
+    }
+    if h < 0.0 {
+        top = y + h
+        high = -h
+        clockwise = !clockwise
+        r = [r[3], r[2], r[1], r[0]]
+    }
+    let fit: f32 = 1.0
+    fit = shrink(fit, wide, r[0].x + r[1].x)
+    fit = shrink(fit, wide, r[3].x + r[2].x)
+    fit = shrink(fit, high, r[0].y + r[3].y)
+    fit = shrink(fit, high, r[1].y + r[2].y)
+    for k in 0..4u64 {
+        // A corner with one radius of 0 is square.
+        r[k] = if r[k].x * fit > 0.0 && r[k].y * fit > 0.0 { dom.Point { x: r[k].x * fit, y: r[k].y * fit } } else { dom.Point {} }
+    }
+    let right = left + wide
+    let bottom = top + high
+    start_subpath(mut p, left + r[0].x, top)
+    if clockwise {
+        add_line(mut p, right - r[1].x, top)
+        p.corner(right - r[1].x, top + r[1].y, r[1], 0.75, true)
+        add_line(mut p, right, bottom - r[2].y)
+        p.corner(right - r[2].x, bottom - r[2].y, r[2], 0.0, true)
+        add_line(mut p, left + r[3].x, bottom)
+        p.corner(left + r[3].x, bottom - r[3].y, r[3], 0.25, true)
+        add_line(mut p, left, top + r[0].y)
+        p.corner(left + r[0].x, top + r[0].y, r[0], 0.5, true)
+    } else {
+        p.corner(left + r[0].x, top + r[0].y, r[0], 0.75, false)
+        add_line(mut p, left, bottom - r[3].y)
+        p.corner(left + r[3].x, bottom - r[3].y, r[3], 0.5, false)
+        add_line(mut p, right - r[2].x, bottom)
+        p.corner(right - r[2].x, bottom - r[2].y, r[2], 0.25, false)
+        add_line(mut p, right, top + r[1].y)
+        p.corner(right - r[1].x, top + r[1].y, r[1], 0.0, false)
+    }
+    p.close()
+    start_subpath(mut p, x, y)
+}
+
+@inline priv fn shrink(fit: f32, room: f32, wanted: f32) -> f32 {
+    if wanted > room && wanted * fit > room { room / wanted } else { fit }
+}
+
+/// A quarter of an axis-aligned ellipse around (`cx`, `cy`), from `turn` (in full turns, clockwise from +x).
+priv fn Path.corner(mut p: Path, cx: f32, cy: f32, r: dom.Point, turn: f32, clockwise: bool) {
+    if r.x == 0.0 { return }
+    let quarter = (turn * 4.0).to_u32() + (if clockwise { 1u32 } else { 3u32 })
+    let x = match quarter % 4 { 0 => cx + r.x, 2 => cx - r.x, _ => cx }
+    let y = match quarter % 4 { 1 => cy + r.y, 3 => cy - r.y, _ => cy }
+    let sweep = if clockwise { std.f32.HALF_PI } else { -std.f32.HALF_PI }
+    add_arc(mut p, Arc { cx, cy, ux: r.x, vy: r.y, start: turn * std.f32.TAU, sweep }, x, y)
+}
+
+/// Angles in radians, clockwise from +x. A line connects the pen with the start of the arc.
+pub fn Path.arc(mut p: Path, x: f32, y: f32, radius: f32, start: f32, end: f32, counterclockwise: bool) {
+    p.ellipse(x, y, radius, radius, 0.0, start, end, counterclockwise)
+}
+
+pub fn Path.ellipse(mut p: Path, x: f32, y: f32, rx: f32, ry: f32, rotation: f32, start: f32, end: f32, counterclockwise: bool) {
+    if !both_finite(x, y) || !both_finite(rx, ry) || !both_finite(start, end) || !rotation.is_finite() || rx < 0.0 || ry < 0.0 { return }
+    let (from, sweep) = canvas_sweep(start.to_f64(), end.to_f64(), counterclockwise)
+    let (sin_r, cos_r) = rotation.to_f64().sin_cos()
+    let ux = rx.to_f64() * cos_r
+    let uy = rx.to_f64() * sin_r
+    let vx = -ry.to_f64() * sin_r
+    let vy = ry.to_f64() * cos_r
+    let (sin0, cos0) = from.sin_cos()
+    let sx = (x.to_f64() + ux * cos0 + vx * sin0).to_f32()
+    let sy = (y.to_f64() + uy * cos0 + vy * sin0).to_f32()
+    if !both_finite(sx, sy) { return }
+    p.connect(sx, sy)
+    if rx == 0.0 || ry == 0.0 {
+        if (rx != 0.0 || ry != 0.0) && sweep != 0.0 { p.flat_ellipse(x, y, ux, uy, vx, vy, from, sweep) }
+        return
+    }
+    if sweep == 0.0 { return }
+    let full = sweep.abs() >= std.f64.TAU
+    let (sin1, cos1) = (from + sweep).sin_cos()
+    let ex = if full { sx } else { (x.to_f64() + ux * cos1 + vx * sin1).to_f32() }
+    let ey = if full { sy } else { (y.to_f64() + uy * cos1 + vy * sin1).to_f32() }
+    if !both_finite(ex, ey) { return }
+    let arc = Arc { cx: x, cy: y, ux: ux.to_f32(), uy: uy.to_f32(), vx: vx.to_f32(), vy: vy.to_f32(), start: from.to_f32(), sweep: sweep.to_f32() }
+    add_arc(mut p, arc, ex, ey)
+}
+
+/// A line to the start of an arc, unless the pen is already there.
+priv fn Path.connect(mut p: Path, x: f32, y: f32) {
+    if p.pen is .Nowhere {
+        start_subpath(mut p, x, y)
+        return
+    }
+    need_subpath(mut p, x, y)
+    let near = 0.00024414062
+    if (x - p.x).abs() > near || (y - p.y).abs() > near { add_line(mut p, x, y) }
+}
+
+/// An ellipse with one radius of 0 goes back and forth on a line.
+priv fn Path.flat_ellipse(mut p: Path, x: f32, y: f32, ux: f64, uy: f64, vx: f64, vy: f64, from: f64, sweep: f64) {
+    let quarter = std.f64.PI * 0.5
+    let step = if sweep > 0.0 { quarter } else { -quarter }
+    let angle = (from / quarter).floor() * quarter + (if sweep > 0.0 { quarter } else { 0.0 })
+    for _ in 0..5u64 {
+        if (angle - from) * step <= 0.0 {
+            angle += step
+            continue
+        }
+        if (from + sweep - angle) * step <= 0.0 { break }
+        let (s, c) = angle.sin_cos()
+        p.line_to((x.to_f64() + ux * c + vx * s).to_f32(), (y.to_f64() + uy * c + vy * s).to_f32())
+        angle += step
+    }
+    let (s, c) = (from + sweep).sin_cos()
+    p.line_to((x.to_f64() + ux * c + vx * s).to_f32(), (y.to_f64() + uy * c + vy * s).to_f32())
+}
+
+/// The canvas rules for angles: a start in 0..TAU, at most one full turn, in the direction asked for.
+priv fn canvas_sweep(start: f64, end: f64, counterclockwise: bool) -> (f64, f64) {
+    let tau = std.f64.TAU
+    let from = start - (start / tau).floor() * tau
+    if !(from >= 0.0 && from < tau) { from = 0.0 }
+    let span = if counterclockwise { start - end } else { end - start }
+    // Angles were f32: a full turn may fall short by a rounding error.
+    if span >= tau - 0.000001 { return (from, if counterclockwise { -tau } else { tau }) }
+    if span < 0.0 {
+        // Of huge angles, only noise is left after the floor.
+        span = (span - (span / tau).floor() * tau).clamp(0.0, tau)
+        if span == 0.0 && start != end { span = tau }
+    }
+    (from, if counterclockwise { -span } else { span })
+}
+
+/// A line towards (`x1`, `y1`), then an arc of that radius that ends in the direction of (`x2`, `y2`).
+pub fn Path.arc_to(mut p: Path, x1: f32, y1: f32, x2: f32, y2: f32, radius: f32) {
+    if !both_finite(x1, y1) || !both_finite(x2, y2) || !radius.is_finite() || radius < 0.0 { return }
+    need_subpath(mut p, x1, y1)
+    let ax = p.x.to_f64() - x1.to_f64()
+    let ay = p.y.to_f64() - y1.to_f64()
+    let bx = x2.to_f64() - x1.to_f64()
+    let by = y2.to_f64() - y1.to_f64()
+    let a = (ax * ax + ay * ay).sqrt()
+    let b = (bx * bx + by * by).sqrt()
+    if a == 0.0 || b == 0.0 || radius == 0.0 {
+        add_line(mut p, x1, y1)
+        return
+    }
+    let cos = (ax * bx + ay * by) / (a * b)
+    let sin = (ax * by - ay * bx) / (a * b)
+    if sin.abs() < 0.00024414062 {
+        add_line(mut p, x1, y1)
+        return
+    }
+    // From the corner to where the arc touches each line.
+    let r = radius.to_f64()
+    let reach = r * (1.0 + cos) / sin.abs()
+    let sx = x1.to_f64() + ax / a * reach
+    let sy = y1.to_f64() + ay / a * reach
+    let ex = x1.to_f64() + bx / b * reach
+    let ey = y1.to_f64() + by / b * reach
+    let side = if sin > 0.0 { 1.0 } else { -1.0 }
+    let cx = sx - ay / a * r * side
+    let cy = sy + ax / a * r * side
+    if !both_finite(sx.to_f32(), sy.to_f32()) || !both_finite(ex.to_f32(), ey.to_f32()) || !both_finite(cx.to_f32(), cy.to_f32()) {
+        add_line(mut p, x1, y1)
+        return
+    }
+    p.connect(sx.to_f32(), sy.to_f32())
+    let start = (sy - cy).atan2(sx - cx)
+    // The arc turns by what is missing to a straight line, away from the corner.
+    let sweep = (std.f64.PI - cos.clamp(-1.0, 1.0).acos()) * -side
+    let arc = Arc { cx: cx.to_f32(), cy: cy.to_f32(), ux: radius, vy: radius, start: start.to_f32(), sweep: sweep.to_f32() }
+    add_arc(mut p, arc, ex.to_f32(), ey.to_f32())
+}
+
+/// Adds a copy of `other`, transformed.
+pub fn Path.append(mut p: Path, other: Path, m: dom.Affine) {
+    let at: u64 = 0
+    for op in other.ops {
+        match op {
+            .Move => {
+                let to = m.at(dom.Point { x: other.xs[at], y: other.ys[at] })
+                p.move_to(to.x, to.y)
+                at += 1
+            }
+            .Lines(n) => {
+                for k in at..at + n.to_u64() {
+                    let to = m.at(dom.Point { x: other.xs[k], y: other.ys[k] })
+                    p.line_to(to.x, to.y)
+                }
+                at += n.to_u64()
+            }
+            .Quad => {
+                let c = m.at(dom.Point { x: other.xs[at], y: other.ys[at] })
+                let to = m.at(dom.Point { x: other.xs[at + 1], y: other.ys[at + 1] })
+                p.quad_to(c.x, c.y, to.x, to.y)
+                at += 2
+            }
+            .Cubic => {
+                let a = m.at(dom.Point { x: other.xs[at], y: other.ys[at] })
+                let b = m.at(dom.Point { x: other.xs[at + 1], y: other.ys[at + 1] })
+                let to = m.at(dom.Point { x: other.xs[at + 2], y: other.ys[at + 2] })
+                p.cubic_to(a.x, a.y, b.x, b.y, to.x, to.y)
+                at += 3
+            }
+            .Arc => {
+                let to = m.at(dom.Point { x: other.xs[at + 4], y: other.ys[at + 4] })
+                if both_finite(to.x, to.y) {
+                    need_subpath(mut p, to.x, to.y)
+                    add_arc(mut p, transform_arc(arc_at(other, at), m), to.x, to.y)
+                }
+                at += 5
+            }
+            .Close => p.close()
+        }
+    }
+}
+
+pub fn Path.transform(p: Path, m: dom.Affine) -> Path {
+    let out = Path {}
+    out.append(p, m)
+    out
+}
+
+/// Equal paths give equal numbers, others practically never. For telling whether what was made from a path is still good.
+pub fn Path.fingerprint(p: Path) -> u64 {
+    let h: u64 = 0x9e37_79b9_7f4a_7c15
+    for op in p.ops {
+        h = stir(h, match op { .Move => 1, .Lines(n) => 16 + n.to_u64(), .Quad => 2, .Cubic => 3, .Arc => 4, .Close => 5 })
+    }
+    for i in 0..p.xs.len() { h = stir(h, p.xs[i].to_bits().to_u64() << 32 | p.ys[i].to_bits().to_u64()) }
+    h
+}
+priv fn stir(h: u64, v: u64) -> u64 {
+    let x = (h ^ v).wrapping_mul(0xff51_afd7_ed55_8ccd)
+    x ^ x >> 33
+}
+
+priv fn transform_arc(a: Arc, m: dom.Affine) -> Arc {
+    let c = m.at(dom.Point { x: a.cx, y: a.cy })
+    Arc {
+        cx: c.x, cy: c.y
+        ux: m.a * a.ux + m.c * a.uy, uy: m.b * a.ux + m.d * a.uy
+        vx: m.a * a.vx + m.c * a.vy, vy: m.b * a.vx + m.d * a.vy
+        start: a.start, sweep: a.sweep
+    }
+}

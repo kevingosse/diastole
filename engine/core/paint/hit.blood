@@ -1,0 +1,259 @@
+/// What is under the pointer. Reads the painting order backwards, with the places and clips of the last frame.
+namespace paint
+
+@derive(Copy, Eq, Show) pub enum HitPart { Content, VerticalBar, HorizontalBar }
+/// `spot`: for scrollbars, what of them.
+@derive(Copy, Eq, Show) pub struct Hit { pub node: u32 = 0, pub part: HitPart = .Content, pub spot: BarSpot = .None }
+
+/// The topmost element at a point given in device pixels. Node 0 when the pointer is over nothing.
+pub fn Painter.hit(mut p: Painter, d: dom.Doc, x: f32, y: f32) -> Hit needs { dom.Text } {
+    if p.hits_outdated {
+        // Boxes that draw nothing can still be clicked.
+        p.hits.build(d)
+        p.hits_outdated = false
+    }
+    p.hit_steps(d, 0, p.hits.steps.len(), 0, dom.Point { x, y }) ?? Hit {}
+}
+
+/// The parts of a scene, from front to back. `at`: a point of the sheet with number `canvas`, which they're drawn on.
+fn Painter.hit_scene(p: Painter, d: dom.Doc, turn: u64, canvas: u32, at: dom.Point) -> Option<Hit> needs { dom.Text } {
+    if !p.places.knows(p.hits.steps[turn].node) { return .None }
+    let pieces = arrange(p.hits.steps, p.places, d, turn)
+    let i = pieces.len()
+    while i > 0 {
+        i -= 1
+        let piece = pieces[i]
+        if !p.places.knows(piece.node) { continue }
+        let number = p.places.spaces[p.places.of[piece.node.to_u64()].space.to_u64()].sheet
+        let q = at
+        if number != canvas {
+            let sheet = p.places.sheets[number.to_u64()]
+            if !p.inside_clip(sheet.clip, at) { continue }
+            q = sheet.from.at(at) ?? continue
+        }
+        if p.hit_steps(d, piece.first, piece.end, number, q) is .Some(hit) { return .Some(hit) }
+    }
+    .None
+}
+
+/// The topmost of some steps, all drawn on the same sheet.
+fn Painter.hit_steps(p: Painter, d: dom.Doc, from: u64, to: u64, canvas: u32, at: dom.Point) -> Option<Hit> needs { dom.Text } {
+    let i = to
+    while i > from {
+        i -= 1
+        let step = p.hits.steps[i]
+        let n = step.node
+        if step.kind is .TurnEnd {
+            i = step.of.to_u64()
+            if p.hit_scene(d, i, canvas, at) is .Some(hit) { return .Some(hit) }
+            continue
+        }
+        if step.kind is .Turn | .Open | .Close | .Outline | .Canvas | .Picture { continue }
+        // Taken out of the document or hidden since the last frame, or not shown in it.
+        if node_of(d, n).kind is .Free || !box_of(d, n).shown || !p.places.knows(n) || is_inert(d, n) { continue }
+        let place = p.places.of[n.to_u64()]
+        let clip = if step.kind is .Lines | .Svg { place.inner_clip } else { place.clip }
+        if p.places.spaces[place.space.to_u64()].hidden || !p.inside_clip(clip, at) { continue }
+        let .Some(back) = p.places.spaces[place.space.to_u64()].to_device.inverse() else { continue }
+        // The point in CSS px, from the corner of the border box or of what's scrolled inside.
+        let q = back.at(at)
+        let k = d.scale
+        match step.kind {
+            .Lines => {
+                let found = hit_lines(d, n, step.of, (q.x - place.inner_x) / k, (q.y - place.inner_y) / k)
+                if found != dom.NONE { return .Some(Hit { node: found }) }
+            }
+            .Svg => {
+                if !style_of(d, n).text.pointer_events && !any_events(d, n) { continue }
+                let found = hit_svg(d, n, (q.x - place.x) / k, (q.y - place.y) / k)
+                if found != dom.NONE { return .Some(Hit { node: found }) }
+            }
+            .Scrollbars => {
+                let px = (q.x - place.x) / k
+                let py = (q.y - place.y) / k
+                for vertical in [true, false] {
+                    let .Some(bar) = scrollbar(d, n, vertical) else { continue }
+                    let spot = bar.spot(vertical, px, py)
+                    if !(spot is .None) { return .Some(Hit { node: n, part: if vertical { .VerticalBar } else { .HorizontalBar }, spot }) }
+                }
+            }
+            _ => {
+                let s = style_of(d, n)
+                if !s.text.pointer_events || !s.text.visible { continue }
+                let box = box_of(d, n)
+                let radii = Radii.of(s, box.w, box.h, 1.0)
+                let px = (q.x - place.x) / k
+                let py = (q.y - place.y) / k
+                if inside_round(px, py, box.w, box.h, radii) { return .Some(Hit { node: element_of(d, n) }) }
+                // A thumb is often taller than its slider.
+                if control_of(d, n) is .Slider {
+                    let parts = slider_places(d, n)
+                    if inside_rect(parts.thumb_at, px, py) || inside_rect(parts.track_at, px, py) { return .Some(Hit { node: n }) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// A point of the window, in device pixels, as CSS px from the corner of the border box of `n`, where that was drawn last.
+pub fn Painter.local(p: Painter, d: dom.Doc, n: u32, x: f32, y: f32) -> Option<dom.Point> {
+    if !p.places.knows(n) { return .None }
+    let place = p.places.of[n.to_u64()]
+    let space = p.places.spaces[place.space.to_u64()]
+    let q = space.to_device.inverse()?.at(p.places.on_sheet(space.sheet, dom.Point { x, y })?)
+    .Some(dom.Point { x: (q.x - place.x) / d.scale, y: (q.y - place.y) / d.scale })
+}
+
+fn inside_rect(r: dom.Rect, x: f32, y: f32) -> bool { x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
+
+/// Pseudo-elements stand for their element.
+fn element_of(d: dom.Doc, n: u32) -> u32 {
+    let at = n
+    while at != dom.NONE && !(node_of(d, at).kind is .Element) { at = node_of(d, at).parent }
+    at
+}
+
+fn inside_round(x: f32, y: f32, w: f32, h: f32, r: Radii) -> bool {
+    if !(x >= 0.0 && y >= 0.0 && x < w && y < h) { return false }
+    if r.none() { return true }
+    let left = x < w * 0.5
+    let top = y < h * 0.5
+    let corner: u64 = if top { if left { 0 } else { 1 } } else if left { 3 } else { 2 }
+    let rx = r.x.lane(corner)
+    let ry = r.y.lane(corner)
+    let dx = rx - (if left { x } else { w - x })
+    let dy = ry - (if top { y } else { h - y })
+    dx <= 0.0 || dy <= 0.0 || (dx / rx) * (dx / rx) + (dy / ry) * (dy / ry) <= 1.0
+}
+
+fn Painter.inside_clip(p: Painter, clip: u32, at: dom.Point) -> bool {
+    let c = clip
+    if c.to_u64() >= p.places.clips.len() { return false }
+    let seen = p.places.clips[c.to_u64()].seen
+    if !(at.x >= seen.x0 && at.y >= seen.y0 && at.x < seen.x1 && at.y < seen.y1) { return false }
+    // What a filter has made is cut off by other clips than its content.
+    let outside = p.places.clips[c.to_u64()].outside
+    if outside != 0 && !p.inside_clip(outside, at) { return false }
+    while c != 0 {
+        if p.places.clips[c.to_u64()].plain { return true }
+        let s = p.frame.clips[c.to_u64()]
+        let q = s.inverse.at(at)
+        let x = q.x - s.x
+        let y = q.y - s.y
+        if s.kind == CLIP_POLYGON {
+            if !inside_polygon(p.frame.points.view_of()[s.first.to_u64()..(s.first + (s.count & ~EVEN_ODD)).to_u64()], q, s.count & EVEN_ODD != 0) { return false }
+        } else if !inside_round(x, y, s.w, s.h, Radii { x: s.rx.to_f32(), y: s.ry.to_f32() }) { return false }
+        c = s.parent
+    }
+    true
+}
+
+fn inside_polygon(points: [dom.Point], at: dom.Point, even_odd: bool) -> bool {
+    if points.len == 0 { return false }
+    let winding: i32 = 0
+    let a = points[points.len - 1]
+    for b in points {
+        if (a.y <= at.y) != (b.y <= at.y) {
+            let side = (b.x - a.x) * (at.y - a.y) - (at.x - a.x) * (b.y - a.y)
+            if b.y > a.y { if side > 0.0 { winding += 1 } } else if side < 0.0 { winding -= 1 }
+        }
+        a = b
+    }
+    if even_odd { winding & 1 != 0 } else { winding != 0 }
+}
+
+/// Text counts within the rectangle of its line, like in browsers.
+fn hit_lines(d: dom.Doc, n: u32, of: u32, x: f32, y: f32) -> u32 {
+    let lines = d.lines[n.to_u64()]
+    let i = lines.pieces.len()
+    while i > 0 {
+        i -= 1
+        let piece = lines.pieces[i]
+        if !inside_rect(dom.Rect { x: piece.x, y: piece.y, w: piece.w, h: piece.h }, x, y) || own_layer(d, piece.node, n) != of { continue }
+        let found = element_of(d, piece.node)
+        let s = style_of(d, found)
+        if found != dom.NONE && s.text.pointer_events && s.text.visible && !is_inert(d, found) { return found }
+    }
+    dom.NONE
+}
+fn is_inert(d: dom.Doc, n: u32) -> bool { node_of(d, element_of(d, n)).state & dom.INERT != 0 }
+
+// ---------------------------------------------------------------- shapes
+
+/// pointer-events is inherited, but a shape can turn it on again.
+fn any_events(d: dom.Doc, n: u32) -> bool {
+    let c = node_of(d, n).first
+    while c != dom.NONE {
+        if style_of(d, c).text.pointer_events || any_events(d, c) { return true }
+        c = node_of(d, c).next
+    }
+    false
+}
+
+/// (x, y): from the corner of the svg's border box, in px.
+fn hit_svg(d: dom.Doc, n: u32, x: f32, y: f32) -> u32 needs { dom.Text } {
+    let b = box_of(d, n)
+    let left = b.border.left + b.padding.left
+    let top = b.border.top + b.padding.top
+    let v = fit(node_of(d, n), left, top, b.w - left - b.border.right - b.padding.right, b.h - top - b.border.bottom - b.padding.bottom, View {})
+    hit_inside(d, n, v, dom.Point { x, y })
+}
+
+fn hit_inside(d: dom.Doc, n: u32, v: View, at: dom.Point) -> u32 needs { dom.Text } {
+    let c = node_of(d, n).last
+    while c != dom.NONE {
+        if node_of(d, c).kind is .Element {
+            let found = hit_element(d, c, v, at)
+            if found != dom.NONE { return found }
+        }
+        c = node_of(d, c).prev
+    }
+    dom.NONE
+}
+
+fn hit_element(d: dom.Doc, n: u32, outside: View, at: dom.Point) -> u32 needs { dom.Text } {
+    let node = node_of(d, n)
+    let s = style_of(d, n)
+    if s.display is .None || outside.depth > 40 { return dom.NONE }
+    let v = View { depth: outside.depth + 1, m: outside.m.mul(shape_transform(d, n, outside)), ..outside }
+    if !is_open(d, n, v, pixel_at(at)) { return dom.NONE }
+    match node.tag {
+        "g" | "a" | "svg" => hit_inside(d, n, inside_of(d, n, v), at)
+        "symbol" => if node_of(d, node.parent).tag == "use" { hit_inside(d, n, inside_of(d, n, v), at) } else { dom.NONE }
+        // The script knows nothing of what is inside.
+        "use" => if hit_inside(d, n, inside_of(d, n, v), at) != dom.NONE { n } else { dom.NONE }
+        "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => if s.text.pointer_events && s.text.visible && hits_shape(d, n, v, at) { n } else { dom.NONE }
+        _ => dom.NONE
+    }
+}
+
+/// Whether a filled or stroked part of the shape covers the pixel at this point. An invisible colour counts, `none` doesn't.
+fn hits_shape(d: dom.Doc, n: u32, v: View, at: dom.Point) -> bool {
+    let s = style_of(d, n)
+    let filled = !(s.text.fill is .None)
+    let stroked = !(s.text.stroke is .None)
+    let path = outline_path(d, n, v)
+    let pixel = pixel_at(at)
+    let mask = vector.Mask.new()
+    if filled {
+        vector.fill(path, v.m, s.text.fill_rule, pixel, mut mask)
+        if covers(mask) { return true }
+    }
+    if !stroked { return false }
+    let width = s.resolve(s.text.stroke_width, ((v.w * v.w + v.h * v.h) * 0.5).sqrt())
+    vector.stroke(path, vector.Stroke { width, cap: s.text.cap, join: s.text.join, miter_limit: s.text.miter_limit }, v.m, pixel, mut mask)
+    covers(mask)
+}
+
+fn pixel_at(p: dom.Point) -> vector.Clip {
+    let x = p.x.floor().to_i32()
+    let y = p.y.floor().to_i32()
+    vector.Clip { x0: x, y0: y, x1: x + 1, y1: y + 1 }
+}
+
+fn covers(m: vector.Mask) -> bool {
+    if m.w == 0 || m.h == 0 { return false }
+    for c in m.coverage { if c > 0 { return true } }
+    false
+}

@@ -1,0 +1,130 @@
+/// Scrollbars and sliders: what lights up under the pointer, what is dragged, and what goes on while the button is down.
+namespace engine
+
+// The parts that CSS can style, as bits.
+const BAR: u32 = 1
+const BAR_TRACK: u32 = 2
+const BAR_THUMB: u32 = 4
+const SLIDER_TRACK: u32 = 8
+const SLIDER_THUMB: u32 = 16
+const PART_TAGS: [str; 5] = ["scrollbar", "scrollbar-track", "scrollbar-thumb", "slider-track", "slider-thumb"]
+
+/// Parts of one element, and for scrollbars which of the two it is.
+@derive(Copy, Eq) struct Parts { node: u32 = 0, bits: u32 = 0, vertical: bool = false, spot: paint.BarSpot = .None }
+
+/// How far an arrow scrolls, in CSS px, and which part of what's visible a click on the track does.
+const LINE: f32 = 40.0
+const PAGE: f32 = 0.875
+/// When scrolling goes on while the button stays down, and how often then. In ms, as in Chromium.
+const FIRST_REPEAT: f64 = 250.0
+const NEXT_REPEAT: f64 = 50.0
+
+/// The parts at a place in the window.
+fn Engine.parts_at(e: Engine, hit: paint.Hit, x: f32, y: f32) -> Parts {
+    if !(hit.part is .Content) {
+        let bits = if hit.spot is .Thumb { BAR | BAR_TRACK | BAR_THUMB } else if hit.spot is .Before | .After { BAR | BAR_TRACK } else { BAR }
+        return Parts { node: hit.node, bits, vertical: hit.part is .VerticalBar, spot: hit.spot }
+    }
+    if hit.node == dom.NONE || !is_slider(e.doc.nodes[hit.node.to_u64()]) { return Parts {} }
+    let .Some(q) = e.painter.local(e.doc, hit.node, x, y) else { return Parts {} }
+    let p = paint.slider_places(e.doc, hit.node)
+    let bits = if holds(p.thumb_at, q) { SLIDER_THUMB | SLIDER_TRACK } else if holds(p.track_at, q) { SLIDER_TRACK } else { 0 }
+    Parts { node: hit.node, bits }
+}
+fn holds(r: dom.Rect, q: dom.Point) -> bool { q.x >= r.x && q.y >= r.y && q.x < r.x + r.w && q.y < r.y + r.h }
+
+/// Moves :hover to these parts.
+fn Engine.light_up(mut e: Engine, now: Parts) {
+    let old = e.pointer.over_parts
+    if old == now { return }
+    e.pointer.over_parts = now
+    let same = old.node == now.node
+    e.set_parts(old.node, if same { old.bits & ~now.bits } else { old.bits }, dom.HOVER, false)
+    e.set_parts(now.node, if same { now.bits & ~old.bits } else { now.bits }, dom.HOVER, true)
+    // The system's scrollbars have no parts, so the painter has to know.
+    let bar = if now.spot is .None { paint.BarState {} } else { paint.BarState { node: now.node, vertical: now.vertical, spot: now.spot } }
+    if e.painter.bar == bar { return }
+    e.painter.bar = bar
+    e.unpainted = true
+}
+
+/// Moves :active to these parts.
+fn Engine.press_parts(mut e: Engine, now: Parts) {
+    let old = e.pointer.pressed_parts
+    e.pointer.pressed_parts = now
+    e.set_parts(old.node, old.bits, dom.ACTIVE, false)
+    e.set_parts(now.node, now.bits, dom.ACTIVE, true)
+    if old.bits & SLIDER_THUMB != 0 { e.set_state(old.node, dom.GRABBED, false) }
+    if now.bits & SLIDER_THUMB != 0 { e.set_state(now.node, dom.GRABBED, true) }
+}
+
+fn Engine.set_parts(mut e: Engine, n: u32, bits: u32, state: u32, on: bool) {
+    if n == dom.NONE || bits == 0 { return }
+    for i in 0..PART_TAGS.len {
+        if bits & (1u32 << i.to_u32()) == 0 { continue }
+        let part = e.doc.part(n, PART_TAGS[i])
+        if part != dom.NONE { e.set_state(part, state, on) }
+    }
+}
+
+// ---------------------------------------------------------------- scrollbars
+
+fn Engine.grab_scrollbar(mut e: Engine, hit: paint.Hit, p: PointerInput, now: f64) {
+    let vertical = hit.part is .VerticalBar
+    let .Some(bar) = paint.scrollbar(e.doc, hit.node, vertical) else { return }
+    let .Some(q) = e.painter.local(e.doc, hit.node, p.x, p.y) else { return }
+    if hit.spot is .Thumb {
+        e.stop_scrolling(hit.node)
+        let node = e.doc.nodes[hit.node.to_u64()]
+        e.pointer.drag = Drag { kind: if vertical { .VerticalBar } else { .HorizontalBar }, node: hit.node, from: if vertical { q.y } else { q.x }, start: if vertical { node.scroll_y } else { node.scroll_x }, ratio: bar.ratio }
+        return
+    }
+    e.pointer.drag = Drag { kind: .Hold, node: hit.node, spot: hit.spot, vertical, next: now + FIRST_REPEAT }
+    e.scroll_once()
+}
+
+/// While the button is down on an arrow or beside the thumb.
+fn Engine.scroll_on(mut e: Engine) {
+    if !(e.pointer.drag.kind is .Hold) || e.now < e.pointer.drag.next { return }
+    // Counted from when it was due: waiting for the next frame each time would make it slower.
+    e.pointer.drag.next = std.f64.max(e.pointer.drag.next + NEXT_REPEAT, e.now)
+    e.scroll_once()
+}
+
+fn Engine.scroll_once(mut e: Engine) {
+    let drag = e.pointer.drag
+    let n = drag.node
+    let .Some(bar) = paint.scrollbar(e.doc, n, drag.vertical) else { return }
+    let .Some(q) = e.painter.local(e.doc, n, e.pointer.last.x, e.pointer.last.y) else { return }
+    let goal_x = e.doc.nodes[n.to_u64()].scroll_x
+    let goal_y = e.doc.nodes[n.to_u64()].scroll_y
+    for s in e.scrolls { if s.node == n { goal_x = s.x; goal_y = s.y } }
+    let goal = if drag.vertical { goal_y } else { goal_x }
+    let (most_x, most_y) = e.scroll_range(n)
+    let most = if drag.vertical { most_y } else { most_x }
+    let (w, h) = e.port(n)
+    let page = (if drag.vertical { h } else { w }) * PAGE
+    let at = if drag.vertical { q.y - bar.track.y } else { q.x - bar.track.x }
+    // Where the thumb will be when everything has arrived.
+    let thumb = if bar.ratio > 0.0 { goal / bar.ratio } else { 0.0 }
+    let by = match drag.spot {
+        .Back => -LINE
+        .Forth => LINE
+        .Before => { if at >= thumb { return }; -page }
+        .After => { if at < thumb + (if drag.vertical { bar.thumb.h } else { bar.thumb.w }) { return }; page }
+        _ => return
+    }
+    // Unlike the wheel, a scrollbar never moves what's around it.
+    if std.f32.clamp(goal + by, 0.0, most) == goal { return }
+    if drag.vertical { e.scroll_by(n, 0.0, by, true) } else { e.scroll_by(n, by, 0.0, true) }
+}
+
+// ---------------------------------------------------------------- sliders
+
+fn Engine.slide_to(mut e: Engine, n: u32, p: PointerInput) {
+    let .Some(q) = e.painter.local(e.doc, n, p.x, p.y) else { return }
+    let at = paint.slider_places(e.doc, n)
+    let part = if at.room > 0.0 { std.f32.clamp((q.x - at.start - at.thumb_at.w * 0.5) / at.room, 0.0, 1.0) } else { 0.0 }
+    let s = paint.slider(e.doc.nodes[n.to_u64()])
+    e.set_slider(n, s.low + (s.high - s.low) * part.to_f64())
+}

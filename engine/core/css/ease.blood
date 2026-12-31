@@ -1,0 +1,53 @@
+/// Easing functions (css-easing).
+namespace css
+
+/// The output for an input from 0 to 1. `early` tells that an animation hasn't begun yet: then a step that belongs
+/// to the beginning isn't taken.
+pub fn Ease.at(e: Ease, x: f64, early: bool) -> f64 {
+    match e {
+        .Linear => x
+        .Cubic(x1, y1, x2, y2) => cubic(x, x1, y1, x2, y2)
+        .Steps(n, edge) => {
+            let count = n.to_f64()
+            let step = std.f64.floor(x * count)
+            if early && x * count == step { step -= 1.0 }
+            if edge is .JumpStart | .JumpBoth { step += 1.0 }
+            let jumps = match edge { .JumpStart | .JumpEnd => count, .JumpNone => count - 1.0, .JumpBoth => count + 1.0 }
+            std.f64.clamp(step, 0.0, jumps) / jumps
+        }
+        .Points(list) => {
+            let i: u64 = 0
+            while i + 2 < list.len() && list[i + 1].0 <= x { i += 1 }
+            let (a, b) = (list[i], list[i + 1])
+            if a.0 == b.0 { b.1 } else { a.1 + (b.1 - a.1) * (x - a.0) / (b.0 - a.0) }
+        }
+    }
+}
+
+/// One coordinate of the curve from 0 over `a` and `b` to 1.
+@inline priv fn curve(a: f64, b: f64, t: f64) -> f64 { ((1.0 - 3.0 * b + 3.0 * a) * t + 3.0 * b - 6.0 * a) * t * t + 3.0 * a * t }
+
+/// cubic-bezier(): finds where the curve has this x, and returns its y.
+priv fn cubic(x: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    let t = x
+    for _ in 0..8 {
+        let off = curve(x1, x2, t) - x
+        if off.abs() < 0.0000001 { return curve(y1, y2, t) }
+        let slope = (3.0 * (1.0 - 3.0 * x2 + 3.0 * x1) * t + 2.0 * (3.0 * x2 - 6.0 * x1)) * t + 3.0 * x1
+        if slope.abs() < 0.000001 { break }
+        t -= off / slope
+    }
+    // Newton's method can leave the range where the curve is flat. Halving always gets there.
+    let low = 0.0
+    let high = 1.0
+    t = x
+    for _ in 0..60 {
+        let at = curve(x1, x2, t)
+        if (at - x).abs() < 0.0000001 { break }
+        if at < x { low = t } else { high = t }
+        t = (low + high) / 2.0
+    }
+    curve(y1, y2, t)
+}

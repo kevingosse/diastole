@@ -1,0 +1,1 @@
+{"name":"kit","private":true,"type":"module","dependencies":{"css-tree":"^3.2.1","esbuild":"^0.28.2","svelte":"^5.63.1","typescript":"^5.9.3"}}

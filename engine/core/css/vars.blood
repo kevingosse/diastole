@@ -1,0 +1,381 @@
+/// Custom properties and var() (css-variables, css-properties-values-api).
+namespace css
+
+/// The value of one custom property: tokens `from..to` without any var().
+@derive(Copy) pub struct Var {
+    pub name: u32, pub from: u32 = 0, pub to: u32 = 0
+    /// False is the "guaranteed-invalid value".
+    pub valid: bool = false
+    /// Registered with `inherits: false`: only the element itself sees it.
+    pub private: bool = false
+}
+
+/// The custom properties one element declares. What it doesn't declare is found in the set of an ancestor.
+pub struct VarSet {
+    pub outer: u32 = 0, pub owner: u32 = 0
+    /// Sorted by name.
+    pub list: Vec<Var> = [], pub tokens: Tokens = Tokens {}
+    /// The names in `list`, as `name % 256`.
+    pub names: Set = Set {}
+}
+
+/// Where a value is: in the tokens of VarSet `set`, or in the sheet's when that's 0.
+@derive(Copy) pub struct Value { pub set: u32, pub from: u32, pub to: u32 }
+
+/// Longer results of var() count as invalid. Values that refer to each other can double with each step.
+const MOST_TOKENS: u64 = 20000
+
+pub fn VarSet.find(s: VarSet, name: u32) -> Option<Var> {
+    if !s.names.has((name & 255).to_u64()) { return .None }
+    let low: u64 = 0
+    let high = s.list.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if s.list[mid].name < name { low = mid + 1 } else { high = mid }
+    }
+    if low < s.list.len() && s.list[low].name == name { .Some(s.list[low]) } else { .None }
+}
+
+pub fn registration(list: Vec<Registered>, name: u32) -> Option<Registered> {
+    for r in list { if r.name == name { return .Some(r) } }
+    .None
+}
+
+/// The value of a custom property for an element whose nearest set is `at`. `own` tells whether that set is its own.
+pub fn look_up(sets: Vec<VarSet>, registered: Vec<Registered>, name: u32, at: u32, own: bool) -> Option<Value> {
+    let i = at
+    let mine = own
+    // A chain can't be longer than there are sets.
+    let left = sets.len()
+    while i != 0 && left > 0 {
+        left -= 1
+        if sets[i.to_u64()].find(name) is .Some(v) {
+            if v.valid && (mine || !v.private) { return .Some(Value { set: i, from: v.from, to: v.to }) }
+            if !v.private || mine { break }
+        }
+        mine = false
+        i = sets[i.to_u64()].outer
+    }
+    if registration(registered, name) is .Some(r) { if r.initial.to > r.initial.from { return .Some(Value { set: 0, from: r.initial.from, to: r.initial.to }) } }
+    .None
+}
+
+/// The index behind the function that starts at `at`, not counting its closing parenthesis: that one is at the result.
+priv fn end_of_function(list: Vec<Token>, at: u64, end: u64) -> u64 {
+    let open: u32 = 1
+    let i = at + 1
+    while i < end {
+        match list[i].kind {
+            .Function | .OpenParen | .OpenSquare | .OpenCurly => { open += 1 }
+            .CloseParen | .CloseSquare | .CloseCurly => { open -= 1; if open == 0 { return i } }
+            _ => {}
+        }
+        i += 1
+    }
+    end
+}
+
+/// What env() gives for the name at `at`. There are no notches here, and no keyboard on the screen.
+priv fn environment(t: Tokens, at: u64) -> Option<Token> {
+    if !(t.at(at).kind is .Word) { return .None }
+    let name = t.said(t.at(at))
+    if name.starts_with("safe-area-") || name.starts_with("keyboard-inset-") {
+        let side = name[(if name.starts_with("safe-area-inset-") { 16 } else if name.starts_with("safe-area-max-inset-") { 20 } else if name.starts_with("keyboard-inset-") { 15 } else { return .None })..name.len()]
+        if side is "top" | "right" | "bottom" | "left" || side is "width" | "height" && name.starts_with("keyboard") { return .Some(Token { kind: .Dimension, unit: .Px }) }
+        return .None
+    }
+    if name == "preferred-text-scale" { .Some(Token { kind: .Number, bits: 1.0f64.to_bits(), whole: true }) } else { .None }
+}
+
+/// Where the fallback of the var() or env() at `i` begins, which ends at `close`.
+priv fn fallback_of(t: Tokens, i: u64, close: u64) -> Option<u64> {
+    let at = i + 2
+    if t.list[i].is_env() { while at < close && t.list[at].kind is .Number { at += 1 } }
+    if at < close && t.list[at].kind is .Comma { .Some(at + 1) } else { .None }
+}
+
+/// Appends tokens `from..to` of `source` to `out` with every var() and env() replaced. False when one has no value.
+pub fn substitute(mut out: Tokens, source: Tokens, from: u64, to: u64, sets: Vec<VarSet>, sheet: Sheet, at: u32, own: bool, depth: u32) -> bool {
+    if depth > DEEPEST { return false }
+    let start = out.list.len()
+    let i = from
+    while i < to {
+        let t = source.list[i]
+        if !t.is_var() {
+            out.push_from(source, t)
+            i += 1
+            continue
+        }
+        let close = end_of_function(source.list, i, to)
+        if i + 1 >= close || !t.is_env() && source.list[i + 1].bits == 0 { return false }
+        let first = out.list.len()
+        let found = false
+        if t.is_env() {
+            if environment(source, i + 1) is .Some(k) { out.list.push(k); found = true }
+        } else if look_up(sets, sheet.registered, source.list[i + 1].bits.to_u32(), at, own) is .Some(v) {
+            found = true
+            if v.set == 0 { for k in v.from..v.to { out.push_from(sheet.tokens, sheet.tokens.list[k.to_u64()]) } }
+            else { for k in v.from..v.to { out.push_from(sets[v.set.to_u64()].tokens, sets[v.set.to_u64()].tokens.list[k.to_u64()]) } }
+        }
+        if !found && !substitute(mut out, source, fallback_of(source, i, close) ?? return false, close, sets, sheet, at, own, depth + 1) { return false }
+        if t.spaced && first < out.list.len() { out.list[first].spaced = true }
+        if out.list.len() - start > MOST_TOKENS { return false }
+        i = close + 1
+    }
+    true
+}
+
+// Building the set of one element
+
+/// Where an element's own declaration of a custom property is.
+@derive(Copy) pub struct VarSource {
+    pub name: u32, pub decl: Decl
+    /// In the style attribute instead of the sheet.
+    pub inline: bool = false
+    /// Its value right now, when it's in motion.
+    pub typed: Option<Typed> = .None
+}
+
+/// Space for building a VarSet.
+pub struct VarWork {
+    /// The declarations to build it from, sorted by name.
+    pub sources: Vec<VarSource> = []
+    /// The result. Its list is in the order of `sources`.
+    pub next: VarSet = VarSet {}
+    /// 0 not looked at, 1 being resolved, 2 done.
+    priv state: Vec<u8> = []
+    /// Refers to itself, directly or through others.
+    priv cyclic: Vec<bool> = []
+    /// Those being resolved.
+    priv stack: Vec<u32> = []
+}
+
+/// Longer chains of variables count as invalid: following them is recursive.
+const LONGEST_CHAIN: u64 = 200
+
+/// Resolves `sources` into `next`, whose `outer` is already set.
+pub fn VarWork.build(mut w: VarWork, sets: Vec<VarSet>, sheet: Sheet, inline: Tokens, mut p: Parse) {
+    w.next.list.clear()
+    w.next.tokens.clear()
+    w.next.names = Set {}
+    w.state.clear()
+    w.cyclic.clear()
+    w.stack.clear()
+    for s in w.sources {
+        w.next.list.push(Var { name: s.name })
+        w.next.names.put((s.name & 255).to_u64())
+        w.state.push(0)
+        w.cyclic.push(false)
+    }
+    for i in 0..w.sources.len() { w.resolve(i, sets, sheet, inline, mut p) }
+}
+
+priv fn VarWork.index(w: VarWork, name: u32) -> Option<u64> {
+    let low: u64 = 0
+    let high = w.sources.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if w.sources[mid].name < name { low = mid + 1 } else { high = mid }
+    }
+    if low < w.sources.len() && w.sources[low].name == name { .Some(low) } else { .None }
+}
+
+priv fn VarWork.resolve(mut w: VarWork, i: u64, sets: Vec<VarSet>, sheet: Sheet, inline: Tokens, mut p: Parse) {
+    if w.state[i] == 2 { return }
+    if w.state[i] == 1 {
+        // Everything from there up to here refers to itself.
+        let k = w.stack.len()
+        while k > 0 {
+            k -= 1
+            let j = w.stack[k].to_u64()
+            w.cyclic[j] = true
+            if j == i { break }
+        }
+        return
+    }
+    if w.stack.len() >= LONGEST_CHAIN { return }
+    let s = w.sources[i]
+    if s.typed is .Some(v) {
+        let from = w.next.tokens.list.len().to_u32()
+        w.next.tokens.push_typed(v)
+        let private = if registration(sheet.registered, s.name) is .Some(r) { !r.inherits } else { false }
+        w.next.list[i] = Var { name: s.name, from, to: w.next.tokens.list.len().to_u32(), valid: true, private }
+        w.state[i] = 2
+        return
+    }
+    w.state[i] = 1
+    w.stack.push(i.to_u32())
+    let (from, to) = (s.decl.from.to_u64(), s.decl.to.to_u64())
+    let kind = registration(sheet.registered, s.name)
+    let inherits = if kind is .Some(r) { r.inherits } else { true }
+    let how: DeclKind = match s.decl.kind { .Unset | .Revert | .RevertLayer => if inherits { .Inherit } else { .Initial }, k => k }
+    // What it refers to comes first, so that its own tokens end up next to each other.
+    if how is .Value && s.decl.varies {
+        if s.inline { w.resolve_used(inline, from, to, sets, sheet, inline, mut p) } else { w.resolve_used(sheet.tokens, from, to, sets, sheet, inline, mut p) }
+    }
+    let start = w.next.tokens.list.len()
+    let ok = how is .Value && !w.cyclic[i]
+    if ok { ok = if s.inline { w.fill(inline, from, to, sets, sheet, 0) } else { w.fill(sheet.tokens, from, to, sets, sheet, 0) } }
+    if ok { if kind is .Some(r) { ok = w.compute(r, start, mut p) } }
+    if !ok {
+        w.next.tokens.list.truncate(start)
+        // Values that turn out invalid count as `unset` for registered properties.
+        let from_outer = how is .Inherit || how is .Value && kind.is_some() && inherits
+        let other: Option<Value> = if from_outer { look_up(sets, sheet.registered, s.name, w.next.outer, false) }
+            else if kind is .Some(r) { if r.initial.to > r.initial.from { .Some(Value { set: 0, from: r.initial.from, to: r.initial.to }) } else { .None } }
+            else { .None }
+        if other is .Some(v) {
+            w.take(v, sets, sheet)
+            ok = true
+        }
+    }
+    w.next.list[i] = Var { name: s.name, from: start.to_u32(), to: w.next.tokens.list.len().to_u32(), valid: ok, private: !inherits }
+    w.state[i] = 2
+    let _ = w.stack.try_pop()
+}
+
+/// Resolves the element's own properties that tokens `from..to` refer to. Fallbacks only count where they are needed.
+priv fn VarWork.resolve_used(mut w: VarWork, source: Tokens, from: u64, to: u64, sets: Vec<VarSet>, sheet: Sheet, inline: Tokens, mut p: Parse) {
+    let i = from
+    while i < to {
+        if source.list[i].is_var() && !source.list[i].is_env() && i + 1 < to && source.list[i + 1].bits != 0 {
+            let name = source.list[i + 1].bits.to_u32()
+            let found = false
+            if w.index(name) is .Some(j) {
+                w.resolve(j, sets, sheet, inline, mut p)
+                found = w.state[j] == 2 && w.next.list[j].valid
+            } else { found = look_up(sets, sheet.registered, name, w.next.outer, false).is_some() }
+            if found { i = end_of_function(source.list, i, to) + 1; continue }
+        }
+        i += 1
+    }
+}
+
+/// Like `substitute`, for a value that can refer to the set being built.
+priv fn VarWork.fill(mut w: VarWork, source: Tokens, from: u64, to: u64, sets: Vec<VarSet>, sheet: Sheet, depth: u32) -> bool {
+    if depth > DEEPEST { return false }
+    let start = w.next.tokens.list.len()
+    let i = from
+    while i < to {
+        let t = source.list[i]
+        if !t.is_var() {
+            w.next.tokens.push_from(source, t)
+            i += 1
+            continue
+        }
+        let close = end_of_function(source.list, i, to)
+        if i + 1 >= close || !t.is_env() && source.list[i + 1].bits == 0 { return false }
+        let name = source.list[i + 1].bits.to_u32()
+        let first = w.next.tokens.list.len()
+        let found = false
+        if t.is_env() {
+            if environment(source, i + 1) is .Some(k) { w.next.tokens.list.push(k); found = true }
+        } else if w.index(name) is .Some(j) {
+            let v = w.next.list[j]
+            if w.state[j] == 2 && v.valid {
+                found = true
+                for k in v.from..v.to { let copy = w.next.tokens.list[k.to_u64()]; w.next.tokens.list.push(copy) }
+            }
+        } else if look_up(sets, sheet.registered, name, w.next.outer, false) is .Some(v) {
+            found = true
+            w.take(v, sets, sheet)
+        }
+        if !found && !w.fill(source, fallback_of(source, i, close) ?? return false, close, sets, sheet, depth + 1) { return false }
+        if t.spaced && first < w.next.tokens.list.len() { w.next.tokens.list[first].spaced = true }
+        if w.next.tokens.list.len() - start > MOST_TOKENS { return false }
+        i = close + 1
+    }
+    true
+}
+
+/// Appends a value from elsewhere.
+priv fn VarWork.take(mut w: VarWork, v: Value, sets: Vec<VarSet>, sheet: Sheet) {
+    if v.set == 0 { for k in v.from..v.to { w.next.tokens.push_from(sheet.tokens, sheet.tokens.list[k.to_u64()]) } }
+    else { for k in v.from..v.to { w.next.tokens.push_from(sets[v.set.to_u64()].tokens, sets[v.set.to_u64()].tokens.list[k.to_u64()]) } }
+}
+
+/// Turns the tokens since `start` into the computed value of a registered property. False when they don't fit its syntax.
+priv fn VarWork.compute(mut w: VarWork, r: Registered, start: u64, mut p: Parse) -> bool {
+    if r.syntax is .Any || r.list { return w.next.tokens.list.len() > start || r.syntax is .Any }
+    let end = w.next.tokens.list.len()
+    std.mem.swap(mut p.tokens, mut w.next.tokens)
+    p.over(start, end)
+    p.exprs.clear()
+    let v = p.typed(r.syntax)
+    let ok = p.done()
+    std.mem.swap(mut p.tokens, mut w.next.tokens)
+    let .Some(x) = v else { return false }
+    if !ok { return false }
+    // min() and max() of lengths and percentages stay as they are.
+    if x is .Length(l) { if l.expr != 0 { return true } }
+    w.next.tokens.list.truncate(start)
+    w.next.tokens.push_typed(x)
+    true
+}
+
+/// Tells which names have another value in `b` than in `a`, as `name % 256`: for the element, and for what's below it.
+pub fn renamed(a: VarSet, b: VarSet, mut out: Set, mut below: Set) {
+    let (i, j): (u64, u64) = (0, 0)
+    while i < a.list.len() || j < b.list.len() {
+        if j == b.list.len() || i < a.list.len() && a.list[i].name < b.list[j].name {
+            out.put((a.list[i].name & 255).to_u64())
+            if !a.list[i].private { below.put((a.list[i].name & 255).to_u64()) }
+            i += 1
+        } else if i == a.list.len() || b.list[j].name < a.list[i].name {
+            out.put((b.list[j].name & 255).to_u64())
+            if !b.list[j].private { below.put((b.list[j].name & 255).to_u64()) }
+            j += 1
+        } else {
+            let (x, y) = (a.list[i], b.list[j])
+            if x.valid != y.valid || !same_tokens(a.tokens, x.from.to_u64(), x.to.to_u64(), b.tokens, y.from.to_u64(), y.to.to_u64()) {
+                out.put((x.name & 255).to_u64())
+                if !x.private { below.put((x.name & 255).to_u64()) }
+            }
+            i += 1
+            j += 1
+        }
+    }
+}
+
+// Values with a type, which can be animated
+
+/// Numbers and percentages as written in CSS, but percentages as fractions. Angles in degrees, times in seconds.
+@derive(Copy, Eq, Show) pub enum Typed { Number(f64), Percent(f64), Length(dom.Len), Color(dom.Color), Angle(f64), Time(f64) }
+
+pub fn Parse.typed(mut p: Parse, syntax: Syntax) -> Option<Typed> {
+    match syntax {
+        .Any => .None
+        .Number => .Some(.Number(p.number(0.0)?))
+        .Integer => .Some(.Number(p.integer()?.to_f64()))
+        .Length => .Some(.Length(dom.Len { px: p.length()? }))
+        .LengthPercentage => .Some(.Length(p.len()?))
+        .Percentage => .Some(.Percent(p.percent()?))
+        .Color => .Some(.Color(p.color()?))
+        .Angle => .Some(.Angle(p.angle()?))
+        .Time => .Some(.Time(p.time()?))
+    }
+}
+
+/// Writes a value so that reading it gives exactly the same.
+pub fn Tokens.push_typed(mut t: Tokens, v: Typed) {
+    match v {
+        .Number(x) => t.list.push(Token { kind: .Number, bits: x.to_bits(), whole: x == std.f64.floor(x) })
+        .Percent(x) => t.push_number(.Percent, .None, x * 100.0)
+        .Angle(x) => t.push_number(.Dimension, .Deg, x)
+        .Time(x) => t.push_number(.Dimension, .Second, x)
+        .Length(l) => {
+            if l.pct == 0.0 { t.push_number(.Dimension, .Px, l.px.to_f64()); return }
+            t.push_word(.Function, "calc")
+            t.push_number(.Dimension, .Px, l.px.to_f64())
+            let plus: u8 = '+'
+            t.list.push(Token { kind: .Delim, bits: plus.to_u64(), spaced: true })
+            t.push_number(.Percent, .None, l.pct.to_f64() * 100.0)
+            t.push_mark(.CloseParen)
+        }
+        .Color(c) => {
+            t.push_word(.Function, EXACT_COLOR)
+            for x in [c.r, c.g, c.b, c.a, if c.modern { 1.0 } else { 0.0 }] { t.push_number(.Number, .None, x.to_f64()) }
+            t.push_mark(.CloseParen)
+        }
+    }
+}

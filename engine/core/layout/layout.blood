@@ -1,0 +1,329 @@
+namespace layout
+
+/// Caches between runs. One per document.
+pub struct Layout {
+    cells: Vec<Cell> = []
+    /// Index 0 is unused.
+    flows: Vec<Flow> = [Flow {}], free_flows: Vec<u32> = [], spare_flow: Flow = Flow {}
+    /// What will become `Doc.lines`, by node.
+    lines: Vec<dom.Lines> = []
+    fonts: Vec<KnownFont> = [], marks: Vec<Mark> = [], mark_glyphs: Vec<dom.Glyph> = []
+    /// Counts runs. Answers remember when they were last needed.
+    now: u64 = 0
+    /// `Asked.made` of the last answer.
+    made: u64 = 0
+    /// Device pixels per px that everything was computed for.
+    scale: f32 = 0.0
+    /// Boxes to look at again, by depth in the tree: each entry starts a list linked through `Cell.next_changed`.
+    changed: Vec<u32> = [], deepest: u64 = 0
+    /// Boxes placed in this run, and absolute boxes that may have moved.
+    fresh: Vec<u32> = [], moved: Vec<u32> = []
+    has_cuts: bool = false
+    /// How many boxes around the one at hand are being measured only to see whether they get a scrollbar.
+    bars_in_bars: u32 = 0
+
+    // Room to work in, kept to avoid allocations.
+    todo: Vec<u32> = []
+    may_break: Vec<u8> = [], chars: Vec<layout.breaks.Char> = [], glyphs: Vec<dom.Glyph> = []
+    // Flex and grid containers inside each other share these; each one takes its part away again.
+    items: Vec<FlexItem> = [], flex_lines: Vec<FlexLine> = []
+    grid_items: Vec<GridItem> = [], tracks: Vec<GridTrack> = []
+    // Used while placing grid items and sharing out space.
+    taken: Taken = Taken {}, cursors: Vec<u32> = [], lines_found: Vec<i32> = [], shares: Vec<f32> = []
+    // The line being built: its width without the spaces at the end, the width that counts for its alignment, its right end.
+    // Parts from `line_begins` on have something in front of them.
+    parts: Vec<Part> = [], levels: Vec<Level> = [], waiting: Vec<Waiting> = []
+    line_exists: bool = false, line_begins: u64 = 0, line_tight: f32 = 0.0, line_aligned: f32 = 0.0, line_right: f32 = 0.0
+    // What justification adds in each of the gaps, which are all in front of `line_grow_to` (bytes in `Flow.text`).
+    line_grow: f32 = 0.0, line_grow_to: u32 = 0, line_gaps: Gaps = Gaps {}
+}
+
+/// Nodes nested deeper than this are not shown. The functions that lay out boxes call each other once per level.
+const DEEPEST: u32 = 256
+
+pub fn Layout.new() -> Layout { Layout {} }
+
+/// Brings `Doc.boxes` and `Doc.lines` up to date with the tree, the styles and the size of the window.
+pub fn Layout.run(mut l: Layout, mut d: dom.Doc) needs { dom.Text } {
+    if d.nodes.len() < 2 { return }
+    l.now += 1
+    make_cells(mut l, d.nodes.len())
+    while l.changed.len() <= DEEPEST.to_u64() + 1 { l.changed.push(dom.NONE) }
+    if l.scale != d.scale {
+        // Lines are rounded to device pixels.
+        for i in 0..l.cells.len() { l.cells[i].traits = 0 }
+        l.scale = d.scale
+    }
+    note_changes(mut l, mut d)
+    settle(mut l, d)
+    let window = Space { w: px_of(d.width), h: px_of(d.height), base_w: px_of(d.width), base_h: px_of(d.height), how: EXACT_W | EXACT_H }
+    let _ = lay(mut l, d, dom.ROOT, window, .Place)
+    commit(mut l, mut d)
+}
+
+fn make_cells(mut l: Layout, count: u64) {
+    let missing = count.saturating_sub(l.cells.len())
+    // Cells are large. A new document gets all of them at once; later on, the vectors grow as usual.
+    if missing > l.cells.len() { l.cells.reserve(missing); l.lines.reserve(missing) }
+    for _ in 0..missing { l.cells.push(Cell {}); l.lines.push(dom.Lines {}) }
+}
+
+fn px_of(x: f32) -> f32 { if x > 0.0 { snap(min(x, LIMIT)) } else { 0.0 } }
+
+/// Visits the nodes marked in the document and lists every box that may look different now.
+fn note_changes(mut l: Layout, mut d: dom.Doc) {
+    l.todo.clear()
+    l.todo.push(dom.ROOT)
+    loop {
+        let n = l.todo.pop() ?? dom.NONE
+        if n == dom.NONE { break }
+        let i = n.to_u64()
+        let dirty = d.nodes[i].dirty
+        let all = false
+        if dirty & dom.DIRTY_LAYOUT != 0 || l.cells[i].traits == 0 || l.cells[i].state & RENEW != 0 {
+            all = look_at(mut l, mut d, n)
+            d.nodes[i].dirty &= ~dom.DIRTY_LAYOUT
+        }
+        // Which legend stands in the border depends on those before it.
+        let legends = dirty != 0 && d.nodes[i].tag == "fieldset"
+        if !all && !legends && dirty & dom.DIRTY_BELOW == 0 { continue }
+        let c = d.nodes[i].first
+        while c != dom.NONE {
+            let k = c.to_u64()
+            let again = all || legends && d.nodes[k].tag == "legend"
+            if again { l.cells[k].state |= RENEW }
+            if again || d.nodes[k].dirty & (dom.DIRTY_LAYOUT | dom.DIRTY_BELOW) != 0 { l.todo.push(c) }
+            c = d.nodes[k].next
+        }
+    }
+}
+
+/// The traits of a node that the traits of its children depend on.
+const SEEN_BY_CHILDREN: u32 = FLEX | GRID | FIELD | IN_FIELD | REPLACED | INLINE | CONTENTS | HIDDEN | BREAK | WORD_BREAK
+
+/// Finds out what kind of box a node is now. Returns whether its children must be asked the same.
+fn look_at(mut l: Layout, mut d: dom.Doc, n: u32) -> bool {
+    let i = n.to_u64()
+    let parent = d.nodes[i].parent
+    let old = l.cells[i].traits
+    let depth = if parent == dom.NONE { 1u32 } else { l.cells[parent.to_u64()].depth + 1 }
+    let up = parent
+    while up != dom.NONE && traits(l, up) & CONTENTS != 0 { up = d.nodes[up.to_u64()].parent }
+    let around = if up == dom.NONE { 0u32 } else { traits(l, up) }
+    // These have no children one can see, except for the placeholder of an input, which has only text.
+    let closed = around & (HIDDEN | REPLACED | BREAK | WORD_BREAK) != 0 || around & FIELD != 0 && !(d.nodes[i].kind is .Pseudo)
+        || around & IN_FIELD != 0 && !(d.nodes[i].kind is .Text)
+    let t = if depth > DEEPEST || closed { SEEN | HIDDEN } else { traits_of(d, n, around) }
+    let layer = layer_of(l, d, n)
+    let all = old == 0 || (old ^ t) & SEEN_BY_CHILDREN != 0 || l.cells[i].depth != depth
+        || t & CONTENTS != 0 && l.cells[i].state & RENEW != 0 || t & INLINE != 0 && l.cells[i].layer != layer
+    l.cells[i].traits = t
+    l.cells[i].depth = depth
+    l.cells[i].state &= ~(RENEW | IN_AREA)
+    // Its own text takes its style from here.
+    l.cells[i].version += 1
+
+    let is_box = t & (HIDDEN | CONTENTS | INLINE_LEVEL & ~ATOMIC) == 0
+    if !is_box {
+        l.cells[i].placed.valid = false
+        forget(mut l, n)
+        if t & INLINE == 0 && d.boxes[i] != (dom.Box {}) { d.boxes[i] = dom.Box {}; d.mark(n, dom.DIRTY_PAINT) }
+        if d.lines[i].pieces.len() + d.lines[i].rows.len() > 0 { clear_lines(mut d.lines[i]); d.mark(n, dom.DIRTY_PAINT) }
+    }
+    if around & HIDDEN != 0 { return all }
+    if is_box { list(mut l, n) }
+    if layer != dom.NONE {
+        // A box that isn't shown yet can be a new node with the number of one that is gone.
+        let is_new = t & HIDDEN == 0 && !d.boxes[i].shown
+        if is_new || (old | t) & (INLINE_LEVEL & ~ATOMIC | CONTENTS) != 0 || old != t || l.cells[i].layer != layer { l.cells[layer.to_u64()].version += 1 }
+        l.cells[i].layer = layer
+        list(mut l, layer)
+    }
+    all
+}
+
+fn clear_lines(mut lines: dom.Lines) {
+    lines.pieces.clear()
+    lines.glyphs.clear()
+    lines.text.clear()
+    lines.count = 0
+    lines.rows.clear()
+}
+
+/// Notes that a box must be laid out again.
+fn list(mut l: Layout, n: u32) {
+    let i = n.to_u64()
+    if l.cells[i].state & STALE != 0 { return }
+    l.cells[i].state |= STALE
+    let depth = l.cells[i].depth.to_u64()
+    l.cells[i].next_changed = l.changed[depth]
+    l.changed[depth] = n
+    if depth > l.deepest { l.deepest = depth }
+}
+
+/// Forgets every answer of a box.
+fn forget(mut l: Layout, n: u32) {
+    let i = n.to_u64()
+    l.cells[i].placed.valid = false
+    for k in 0..3 { l.cells[i].asked[k].valid = false }
+    l.cells[i].wants_valid = false
+    l.cells[i].need = l.now
+    l.cells[i].need_at = l.now
+}
+
+/// Who asks a box: the one that lays it out, or for absolute boxes the one that places them. NONE when that isn't known yet.
+fn asker_of(l: Layout, d: dom.Doc, n: u32) -> u32 { if traits(l, n) & OUT != 0 { l.cells[n.to_u64()].holder } else { layer_of(l, d, n) } }
+
+/// What box `n` asked in runs before this one doesn't matter any more: the answers it was for are gone, or nobody needs
+/// them either. Those are dropped, because nobody will tell when what they are based on changes. 0 for no box.
+fn needs_since(mut l: Layout, d: dom.Doc, n: u32) -> u64 {
+    if n == dom.NONE { return 0 }
+    let i = n.to_u64()
+    if l.cells[i].need_at == l.now { return l.cells[i].need }
+    let since = needs_since(mut l, d, asker_of(l, d, n))
+    let need = if l.cells[i].placed.valid { l.cells[i].placed.made } else { l.now }
+    for k in 0..3 {
+        if l.cells[i].asked[k].used < since { l.cells[i].asked[k].valid = false }
+        if l.cells[i].asked[k].valid { need = std.num.min(need, l.cells[i].asked[k].made) }
+    }
+    if l.cells[i].wants_used < since { l.cells[i].wants_valid = false }
+    if l.cells[i].wants_valid { need = std.num.min(need, l.cells[i].wants_made) }
+    l.cells[i].need = need
+    l.cells[i].need_at = l.now
+    need
+}
+
+/// Lets the listed boxes answer again what they were asked before, from the inside out. Only where an answer differs does
+/// the box around it have to do anything.
+fn settle(mut l: Layout, d: dom.Doc) needs { dom.Text } {
+    while l.deepest > 0 {
+        let n = l.changed[l.deepest]
+        if n == dom.NONE { l.deepest -= 1; continue }
+        let i = n.to_u64()
+        l.changed[l.deepest] = l.cells[i].next_changed
+        l.cells[i].next_changed = dom.NONE
+        l.cells[i].state &= ~STALE
+        let t = l.cells[i].traits
+        let old = l.cells[i].placed
+        let asked = l.cells[i].asked
+        let wants_valid = l.cells[i].wants_valid
+        let wanted = l.cells[i].wants
+        let wants_h = l.cells[i].wants_h
+        let wants_used = l.cells[i].wants_used
+        let lost = l.cells[i].lost
+        forget(mut l, n)
+        if t & HIDDEN != 0 || n == dom.ROOT { continue }
+        let asker = asker_of(l, d, n)
+        if asker == dom.NONE || l.cells[asker.to_u64()].state & STALE != 0 { continue }
+        let since = needs_since(mut l, d, asker)
+        let same = lost < since
+        // Asking here doesn't count as use.
+        for k in 0..3 {
+            if !same || !asked[k].valid || asked[k].used < since { continue }
+            same = lay(mut l, d, n, asked[k].space, .Measure) == asked[k].answer
+            for m in 0..3 { if l.cells[i].asked[m].valid && l.cells[i].asked[m].space == asked[k].space { l.cells[i].asked[m].used = asked[k].used } }
+        }
+        if same && wants_valid && wants_used >= since { same = inner_wants(mut l, d, n, wants_h) == wanted; l.cells[i].wants_used = wants_used }
+        // Placed last, because that decides about the geometry.
+        let leaks: u32 = 0
+        if same && old.valid {
+            let a = lay(mut l, d, n, old.space, .Place)
+            same = a == old.answer
+            leaks = a.is & LEAKS
+            l.cells[i].placed.used = old.used
+        }
+        if !same { list(mut l, asker); continue }
+        // Absolute boxes in it may have moved.
+        if leaks != 0 { list_holders(mut l, d, n, leaks) }
+    }
+}
+
+fn list_holders(mut l: Layout, d: dom.Doc, n: u32, leaks: u32) {
+    let left = leaks
+    let at = n
+    while left != 0 {
+        at = d.nodes[at.to_u64()].parent
+        if at == dom.NONE { return }
+        let t = traits(l, at)
+        let holds = left & if t & HOLDS_FIXED != 0 { LEAKS } else if t & HOLDS_ABSOLUTE != 0 { LEAKS_ABSOLUTE } else { 0u32 }
+        if holds != 0 {
+            list(mut l, if t & INLINE != 0 { layer_of(l, d, at) } else { at })
+            left &= ~holds
+        }
+    }
+}
+
+/// Copies what changed into the document.
+fn commit(mut l: Layout, mut d: dom.Doc) {
+    for k in 0..l.fresh.len() {
+        let n = l.fresh[k]
+        let i = n.to_u64()
+        if l.cells[i].shown_at == l.now { continue }
+        l.cells[i].shown_at = l.now
+        show(mut l, mut d, n)
+        show_children(mut l, mut d, n)
+        if l.lines[i].pieces.len() + l.lines[i].rows.len() == 0 { clear_lines(mut l.lines[i]) }
+        if l.lines[i] != d.lines[i] {
+            std.mem.swap(mut l.lines[i], mut d.lines[i])
+            d.mark(n, dom.DIRTY_PAINT)
+        }
+    }
+    l.fresh.clear()
+    for k in 0..l.moved.len() { let n = l.moved[k]; show(mut l, mut d, n) }
+    l.moved.clear()
+}
+
+/// Everything `parent` has laid out: its children, those of inline elements included.
+fn show_children(mut l: Layout, mut d: dom.Doc, parent: u32) {
+    let n = d.nodes[parent.to_u64()].first
+    while n != dom.NONE {
+        let t = traits(l, n)
+        if t & (HIDDEN | OUT | TEXT | CONTENTS | BREAK | WORD_BREAK) == 0 { show(mut l, mut d, n) }
+        if t & (INLINE | CONTENTS) != 0 { show_children(mut l, mut d, n) }
+        n = d.nodes[n.to_u64()].next
+    }
+}
+
+fn show(mut l: Layout, mut d: dom.Doc, n: u32) { if show_one(mut l, mut d, n) && l.has_cuts { show_all_in(mut l, mut d, n) } }
+
+/// For a box that appeared or vanished, and with it everything inside, absolute boxes further down included.
+fn show_all_in(mut l: Layout, mut d: dom.Doc, top: u32) {
+    let n = d.nodes[top.to_u64()].first
+    while n != dom.NONE {
+        let t = traits(l, n)
+        if t & HIDDEN == 0 {
+            if t & (TEXT | CONTENTS | BREAK | WORD_BREAK) == 0 { let _ = show_one(mut l, mut d, n) }
+            show_all_in(mut l, mut d, n)
+        }
+        n = d.nodes[n.to_u64()].next
+    }
+}
+
+/// Returns whether a box that was here before appeared or vanished. Everything in a new one is new too and shown by itself.
+fn show_one(mut l: Layout, mut d: dom.Doc, n: u32) -> bool {
+    let i = n.to_u64()
+    let c = l.cells[i]
+    let first = if c.placed.valid { c.placed.answer.first } else { UNKNOWN }
+    let box = dom.Box {
+        x: c.x, y: c.y, w: c.w, h: c.h, holder: c.holder, border: c.border, padding: c.padding
+        scroll_w: c.scroll_w, scroll_h: c.scroll_h, bar_w: c.bar_w, bar_h: c.bar_h
+        baseline: if known(first) { first } else { c.h }, shown: !(l.has_cuts && is_cut(l, n))
+    }
+    if box == d.boxes[i] { return false }
+    let turned = box.shown != d.boxes[i].shown && d.boxes[i].holder != dom.NONE
+    d.boxes[i] = box
+    d.mark(n, dom.DIRTY_PAINT)
+    // The border of the fieldset leaves room for it.
+    if traits(l, n) & LEGEND != 0 { d.mark(d.nodes[i].parent, dom.DIRTY_PAINT) }
+    turned
+}
+
+/// Whether the box or one around it was cut away.
+fn is_cut(l: Layout, n: u32) -> bool {
+    let at = n
+    while at != dom.NONE {
+        if l.cells[at.to_u64()].cut { return true }
+        at = l.cells[at.to_u64()].holder
+    }
+    false
+}

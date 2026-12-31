@@ -1,0 +1,602 @@
+namespace layout
+
+/// The box being laid out.
+@derive(Copy) struct Frame {
+    node: u32 = 0, mode: Mode = .Measure, space: Space = Space {}
+    /// Border box. The height is UNKNOWN as long as it depends on the content.
+    w: f32 = 0.0, h: f32 = UNKNOWN
+    /// Border and padding; `edge` is that plus scrollbars.
+    pad: dom.Edges = dom.Edges {}, edge: dom.Edges = dom.Edges {}
+    /// Content box, and the height that percentages of children refer to.
+    inner_w: f32 = 0.0, inner_h: f32 = UNKNOWN, base_h: f32 = UNKNOWN
+    /// These are lines directly in a flex or grid container, as if in a box of their own.
+    anonymous: bool = false
+}
+
+/// What the inside of a box came to. Positions are measured from the top left corner of its border box.
+@derive(Copy) struct Content {
+    /// Border box height that everything fits in.
+    h: f32 = 0.0
+    first: f32 = UNKNOWN, last: f32 = UNKNOWN
+    /// Margins sticking out at the top, and those at the end that nothing has closed off yet.
+    above: Strut = Strut {}, strut: Strut = Strut {}
+    /// Whether something separates the top edge from the end: an edge of the box, a line, a box with a height.
+    held: bool = false
+    /// The next box is in a `Group` of empty ones: it is placed without margins and moved later.
+    waits: bool = false
+    /// Bits of `Answer.is`.
+    is: u32 = 0
+    /// The rectangle around everything visible, as in `Answer`. LIMIT: nothing yet.
+    reach_x: f32 = 0.0, reach_y: f32 = 0.0, from_x: f32 = LIMIT, from_y: f32 = LIMIT
+    /// End of the content including margins, without shifts by `position: relative`. Scrolling adds the padding behind it.
+    /// UNKNOWN when there is no content.
+    end_x: f32 = UNKNOWN, end_y: f32 = UNKNOWN
+    /// Where it begins. Only flex containers look at that, because they can scroll backwards.
+    begin_x: f32 = LIMIT, begin_y: f32 = LIMIT
+}
+
+/// Notes that the child at `x`, `y` with the answer `a` is visible. What has no area doesn't count.
+fn Content.reach(mut c: Content, x: f32, y: f32, a: Answer) {
+    if a.reach_x <= a.from_x || a.reach_y <= a.from_y { return }
+    c.reach_x = max(c.reach_x, x + a.reach_x)
+    c.reach_y = max(c.reach_y, y + a.reach_y)
+    c.from_x = min(c.from_x, x + a.from_x)
+    c.from_y = min(c.from_y, y + a.from_y)
+}
+
+/// What becomes of box `n` in the room `asked`. With `.Place`, the geometry of everything inside is written too.
+fn lay(mut l: Layout, d: dom.Doc, n: u32, asked: Space, mode: Mode) -> Answer needs { dom.Text } {
+    let i = n.to_u64()
+    let space = relevant(l.cells[i].traits, asked)
+    let now = l.now
+    if l.cells[i].placed.valid && l.cells[i].placed.space == space {
+        l.cells[i].placed.used = now
+        l.made = l.cells[i].placed.made
+        return l.cells[i].placed.answer
+    }
+    if mode is .Measure {
+        for k in 0..3 {
+            if l.cells[i].asked[k].valid && l.cells[i].asked[k].space == space {
+                l.cells[i].asked[k].used = now
+                l.made = l.cells[i].asked[k].made
+                return l.cells[i].asked[k].answer
+            }
+        }
+    }
+    let answer = lay_box(mut l, d, n, space, mode)
+    let made = l.made
+    let entry = Asked { space, answer, used: now, made, valid: true }
+    if mode is .Place {
+        let old = l.cells[i].placed
+        l.cells[i].placed = entry
+        // It answers the same question now.
+        for k in 0..3 { if l.cells[i].asked[k].space == space { l.cells[i].asked[k].valid = false } }
+        if old.valid { remember(mut l, d, n, old) }
+        l.fresh.push(n)
+    } else { remember(mut l, d, n, entry) }
+    l.made = made
+    answer
+}
+
+/// Leaves out what the box doesn't look at.
+fn relevant(t: u32, asked: Space) -> Space {
+    let s = asked
+    if s.how & FILL_H_SOFT != 0 {
+        if t & RATIO == 0 { s.how = (s.how & ~FILL_H_SOFT) | FILL_H } else if s.how & FIT_W == 0 { s.how &= ~FILL_H_SOFT }
+    }
+    if t & USES_BASE_W == 0 { s.base_w = UNKNOWN }
+    if t & USES_BASE_H == 0 {
+        s.base_h = UNKNOWN
+        if s.how & (EXACT_H | FILL_H | FILL_H_SOFT) == 0 { s.h = UNKNOWN }
+    }
+    if t & FIXED_WIDTH != 0 && s.how & EXACT_W == 0 {
+        s.w = UNKNOWN
+        s.how &= ~(FIT_W | FILL_W)
+    }
+    s
+}
+
+/// Keeps an answer in place of one that nobody needs any more, or else of the one that wasn't asked for longest.
+fn remember(mut l: Layout, d: dom.Doc, n: u32, entry: Asked) {
+    let i = n.to_u64()
+    let since = needs_since(mut l, d, asker_of(l, d, n))
+    if entry.used < since { return }
+    let first = l.cells[i].next_asked.to_u64()
+    let slot = first
+    let free = false
+    for k in 0..3 {
+        let a = l.cells[i].asked[(first + k) % 3]
+        if !a.valid || a.used < since || a.space == entry.space { slot = (first + k) % 3; free = true; break }
+        if a.used < l.cells[i].asked[slot].used { slot = (first + k) % 3 }
+    }
+    if !free { l.cells[i].lost = std.num.max(l.cells[i].lost, l.cells[i].asked[slot].used); l.cells[i].next_asked = ((slot + 1) % 3).to_u32() }
+    l.cells[i].asked[slot] = entry
+}
+
+/// The width of the vertical scrollbar and the height of the horizontal one, if they are there.
+fn bar_sizes(s: dom.Style, scale: f32) -> dom.Point { dom.Point { x: bar_size(s, s.scrollbar_w, scale), y: bar_size(s, s.scrollbar_h, scale) } }
+
+/// Chromium rounds the bars of the system to device pixels, and cuts off the rest of those that a style sheet describes.
+fn bar_size(s: dom.Style, size: f32, scale: f32) -> f32 {
+    if !(size > 0.0) { return 0.0 }
+    let within = min(size, LIMIT)
+    if s.scrollbar_standard { round_device(within, scale) } else { floor_device(within, scale) }
+}
+
+/// Scrollbars that are there whether the content overflows or not.
+fn resting_bars(s: dom.Style, t: u32, scale: f32) -> dom.Point {
+    if t & SCROLLER == 0 { return dom.Point {} }
+    let size = bar_sizes(s, scale)
+    dom.Point { x: if overflow_y(s) is .Scroll || s.scrollbar_stable { size.x } else { 0.0 }, y: if overflow_x(s) is .Scroll { size.y } else { 0.0 } }
+}
+
+/// How much wider the vertical bar makes a box as wide as its content. Text areas have room for it already.
+fn widening(d: dom.Doc, n: u32, bar: f32) -> f32 { if d.nodes[n.to_u64()].role is .TextArea && !follows_text(d, n) { 0.0 } else { bar } }
+
+fn lay_box(mut l: Layout, d: dom.Doc, n: u32, space: Space, mode: Mode) -> Answer needs { dom.Text } {
+    let i = n.to_u64()
+    let t = l.cells[i].traits
+    let s = d.styles[i]
+    let border = borders(s)
+    let padding = paddings(s, space.base_w)
+    let pad = plus(border, padding)
+    let f = Frame { node: n, mode, space, pad }
+    let made = l.now
+    if t & REPLACED != 0 {
+        let size = replaced_size(l, d, n, space, pad)
+        if mode is .Place {
+            f.w = size.w
+            f.h = size.h
+            f.edge = pad
+            write_box(mut l, f, border, padding, dom.Point {}, 0.0, 0.0, d.scale)
+        }
+        l.made = made
+        return Answer { w: size.w, h: size.h, content_h: size.h, reach_x: size.w, reach_y: size.h }
+    }
+
+    let select = t & BUTTON != 0 && is_select(d, n)
+    let room = if select { select_room(d, n) } else { dom.Edges {} }
+    let inside = plus(pad, room)
+    let legend = legend_of(l, d, n)
+    let size = bar_sizes(s, d.scale)
+    let bars = resting_bars(s, t, d.scale)
+    let auto_x = t & SCROLLER != 0 && overflow_x(s) is .Auto && size.y > 0.0
+    let auto_y = t & SCROLLER != 0 && overflow_y(s) is .Auto && size.x > 0.0
+    let content = Content {}
+    let wide: f32 = 0.0
+    let tall: f32 = 0.0
+    // To place the content once with bars and once without them would move everything in a box that was there before. So
+    // measuring decides about the bars there.
+    let tries = mode is .Place && (auto_x || auto_y) && l.cells[i].shown_at != 0
+    loop {
+        let open_x = auto_x && bars.y == 0.0
+        let open_y = auto_y && bars.x == 0.0
+        f.mode = if tries && (open_x || open_y) { .Measure } else { mode }
+        f.w = used_width(mut l, d, n, space, pad, widening(d, n, bars.x))
+        if l.cells[i].wants_valid && l.cells[i].wants_used == l.now { made = std.num.min(made, l.cells[i].wants_made) }
+        if legend != dom.NONE {
+            room.top = lay_legend(mut l, d, f, legend, border)
+            inside = plus(pad, room)
+        }
+        // A vertical bar takes no more than the content box.
+        f.edge = dom.Edges { right: inside.right + min(bars.x, max(f.w - sum_x(inside), 0.0)), bottom: inside.bottom + bars.y, ..inside }
+        f.h = if space.how & IGNORE_H != 0 { UNKNOWN } else { used_height(l, d, n, space, pad, UNKNOWN, f.w) }
+        if legend != dom.NONE && known(f.h) { f.h = max(f.h, sum_y(inside)) }
+        f.inner_w = max(f.w - sum_x(f.edge), 0.0)
+        f.inner_h = if known(f.h) { max(f.h - sum_y(f.edge), 0.0) } else { UNKNOWN }
+        f.base_h = if space.how & EXACT_H != 0 && space.how & LOOSE_H != 0 { UNKNOWN } else { f.inner_h }
+        if f.mode is .Place { clear_lines(mut l.lines[i]) }
+        content = if t & FIELD != 0 { lay_field(mut l, d, f) }
+            else if t & FLEX != 0 { lay_flex(mut l, d, f) }
+            else if t & GRID != 0 { lay_grid(mut l, d, f) }
+            else { lay_blocks(mut l, d, f) }
+        if select { add_line(mut l, d, f, mut content) }
+        if legend != dom.NONE { content.is |= leaks_of(l, legend, f.mode) }
+        f.h = max(used_height(l, d, n, space, pad, content.h, f.w), if legend != dom.NONE { sum_y(inside) } else { 0.0 })
+        f.inner_h = max(f.h - sum_y(f.edge), 0.0)
+        if t & (FIELD | FLEX | GRID) == 0 && (t & BUTTON != 0 || !(s.align_content is .Normal)) { align_block_content(mut l, d, f, t, mut content) }
+
+        if content.is & LEAKS != 0 && (f.mode is .Place || t & (HOLDS_ABSOLUTE | HOLDS_FIXED) != 0) { place_absolutes(mut l, d, f, border, bars, mut content) }
+
+        // Less than nothing when the box is smaller than its scrollbar.
+        let client_w = f.w - sum_x(border) - (f.edge.right - inside.right)
+        let client_h = f.h - sum_y(border) - bars.y
+        wide = max(content.reach_x - border.left, 0.0)
+        tall = max(content.reach_y - border.top, 0.0)
+        if t & SCROLLER != 0 {
+            wide = max(wide, content.end_x + padding.right - border.left)
+            tall = max(tall, content.end_y + padding.bottom - border.top)
+        }
+        // Reversed flex containers begin at the other end and scroll backwards.
+        if t & FLEX != 0 {
+            let b = flex_box(s, 0.0, 0.0)
+            if if b.column { b.wraps_reverse } else { b.reverse } { wide = border.left + client_w - min(content.from_x, content.begin_x - padding.left) }
+            if if b.column { b.reverse } else { b.wraps_reverse } { tall = border.top + client_h - min(content.from_y, content.begin_y - padding.top) }
+        }
+        // An area without width or height counts as nothing at all.
+        if max(wide, client_w) <= 0.0 || max(tall, client_h) <= 0.0 { wide = 0.0; tall = 0.0 }
+        // Room that is only kept free for a bar still counts as long as there's none.
+        let spare = if s.scrollbar_stable && auto_y && !exceeds(tall, client_h, d.scale) { bars.x } else { 0.0 }
+        let needs_x = open_x && exceeds(wide, client_w + spare, d.scale)
+        let needs_y = open_y && exceeds(tall, client_h, d.scale)
+        if f.mode is .Measure && content.is & UNSURE != 0 && (open_x && !needs_x || open_y && !needs_y) {
+            // Absolute boxes can make bars appear too, but for some only placing them tells how far they reach.
+            if mode is .Measure { return measure_by_placing(mut l, d, n, space) }
+            tries = false
+            continue
+        }
+        // A bar takes room and can make the other one necessary. Bars never vanish again, or this could go on for ever.
+        if needs_x { bars.y = size.y }
+        if needs_y { bars.x = size.x }
+        if !needs_x && !needs_y { if f.mode == mode { break } else { tries = false } }
+    }
+    if mode is .Place { write_box(mut l, f, border, plus(padding, room), bars, wide, tall, d.scale) }
+
+    let out = Answer { w: f.w, h: f.h, first: content.first, last: content.last, content_h: content.h }
+    if t & RATIO != 0 {
+        let only_ratio = t & SCROLLS_Y != 0 || s.height is .Fixed(v) && relative(s, v)
+        out.content_h = max(height_by_ratio(style_ratio(s), ratio_on_border(s), f.w, pad), if only_ratio { 0.0 } else { content.h })
+    }
+    // What is scrolled away can't be lined up with others.
+    if t & SCROLLER != 0 && known(out.first) { out.first = clamp(out.first, 0.0, f.h) }
+    out.is = content.is & (LEAKS | UNSURE)
+    if bars.x > resting_bars(s, t, d.scale).x { out.is |= BAR }
+    if t & HOLDS_ABSOLUTE != 0 { out.is &= ~LEAKS_ABSOLUTE }
+    if t & HOLDS_FIXED != 0 { out.is &= ~LEAKS_FIXED }
+    if t & (FLEX | GRID) != 0 { out.last = out.first }
+    if t & BUTTON != 0 { if !known(out.last) { out.last = f.h - f.pad.bottom; out.is |= LINE_ONLY } }
+    else if t & FIELD != 0 { if known(out.first) && !known(out.last) { out.is |= EDGE_BASELINE } }
+    else if t & (FLEX | GRID) != 0 {}
+    else if t & SCROLLER != 0 { out.last = UNKNOWN; out.is |= EDGE_BASELINE }
+    if t & CLOSED == 0 {
+        if content.held {
+            out.above = content.above
+            if height_is_automatic(s, space) && t & RATIO == 0 && f.h == content.h { out.below = content.strut }
+        } else {
+            out.above = content.strut
+            if f.h == 0.0 { out.is |= THROUGH }
+        }
+    }
+    out.reach_x = if t & CLIPS_X != 0 { f.w } else { max(f.w, content.reach_x) }
+    out.reach_y = if t & CLIPS_Y != 0 { f.h } else { max(f.h, content.reach_y) }
+    if t & CLIPS_X == 0 { out.from_x = min(content.from_x, 0.0) }
+    if t & CLIPS_Y == 0 { out.from_y = min(content.from_y, 0.0) }
+    if t & CLIPS_X != 0 && t & CLIPS_Y != 0 { out.is &= ~UNSURE }
+    l.made = made
+    out
+}
+
+/// Whether something is too large to be seen whole. Less than a device pixel is nothing to scroll for.
+fn exceeds(size: f32, room: f32, scale: f32) -> bool { size > room && round_device(size, scale) > round_device(room, scale) }
+
+/// Answers a question by placing the box, and then puts everything back where it was.
+fn measure_by_placing(mut l: Layout, d: dom.Doc, n: u32, space: Space) -> Answer needs { dom.Text } {
+    let old = l.cells[n.to_u64()].placed
+    let answer = lay(mut l, d, n, space, .Place)
+    let made = l.made
+    if old.valid { let _ = lay(mut l, d, n, old.space, .Place) }
+    l.made = made
+    answer
+}
+
+fn write_box(mut l: Layout, f: Frame, border: dom.Edges, padding: dom.Edges, bars: dom.Point, wide: f32, tall: f32, scale: f32) {
+    let i = f.node.to_u64()
+    let bar_w = f.edge.right - f.pad.right
+    let bar_h = min(bars.y, max(f.h - sum_y(border), 0.0))
+    let client_w = f.w - sum_x(border) - bar_w
+    let client_h = f.h - sum_y(border) - bar_h
+    let cuts = l.cells[i].traits & (CLIPS_X | CLIPS_Y) != 0
+    l.cells[i].w = f.w
+    l.cells[i].h = f.h
+    l.cells[i].border = border
+    l.cells[i].padding = padding
+    l.cells[i].bar_w = bar_w
+    l.cells[i].bar_h = bar_h
+    l.cells[i].scroll_w = if cuts && exceeds(wide, client_w, scale) { wide } else { client_w }
+    l.cells[i].scroll_h = if cuts && exceeds(tall, client_h, scale) { tall } else { client_h }
+}
+
+/// Sets where a child stands. `x` and `y` include its shift by `position: relative`.
+fn put(mut l: Layout, holder: u32, n: u32, x: f32, y: f32) {
+    let i = n.to_u64()
+    l.cells[i].x = x
+    l.cells[i].y = y
+    l.cells[i].holder = holder
+    l.cells[i].cut = false
+}
+
+/// How far `position: relative` moves the child `n` of `f`.
+fn shift_of(l: Layout, d: dom.Doc, n: u32, f: Frame) -> dom.Point {
+    if traits(l, n) & SHIFTED == 0 { dom.Point {} } else { relative_shift(d.styles[n.to_u64()], f.inner_w, f.base_h) }
+}
+
+/// Block layout: lines and block-level boxes below each other.
+fn lay_blocks(mut l: Layout, d: dom.Doc, f: Frame) -> Content needs { dom.Text } {
+    let t = traits(l, f.node)
+    let s = d.styles[f.node.to_u64()]
+    let out = Content { held: t & CLOSED != 0 || f.edge.top > 0.0 }
+    let place = f.mode is .Place
+    // The next thing goes here, once the margins in `out.strut` are added.
+    let y = f.edge.top
+    let last_flow: u32 = 0
+    let lines: u32 = 0
+    let started = false
+    // Lines next to block-level boxes are in a box of their own, and only that one has padding behind it when scrolling.
+    let has_blocks = false
+    let lines_end: f32 = UNKNOWN
+    let lines_begin: f32 = LIMIT
+    let own = own_text(d, f.node)
+    let next = Follower.Unknown
+    let n = if own { f.node } else { first_child(l, d, f.node) }
+    while n != dom.NONE {
+        let c = traits(l, n)
+        if c & TEXT != 0 && is_blank(d, n) { n = next_child(l, d, f.node, n); continue }
+        look_ahead(l, d, f.node, n, mut next)
+        let inline = own && n == f.node || c & INLINE_LEVEL != 0 || next is .Line
+        if !inline {
+            if c & OUT != 0 {
+                out.is |= if c & FIXED != 0 { LEAKS_FIXED } else { LEAKS_ABSOLUTE }
+                if place { stand_between(mut l, d, f, n, y + if out.held { out.strut.sum() } else { 0.0 }) }
+            } else { let _ = lay_block(mut l, d, f, n, mut y, mut out); started = true; has_blocks = true }
+            n = next_child(l, d, f.node, n)
+            continue
+        }
+
+        // A run of inline content, interrupted wherever an inline element holds a block-level box.
+        let k = next_flow(mut l, d, f.node, last_flow, n, false)
+        last_flow = k
+        let from: u64 = 0
+        // Block-level boxes that follow each other inside the same inline element are in a box of their own as well.
+        let group = Group {}
+        loop {
+            let at = y + if out.held { out.strut.sum() } else { 0.0 }
+            let indent = if started { 0.0 } else { px(s, s.text.indent, f.inner_w) }
+            let a = lay_lines(mut l, d, f, k, from, at, indent, if s.line_clamp > lines { s.line_clamp - lines } else { s.line_clamp })
+            out.is |= a.is
+            out.reach(0.0, 0.0, Answer { reach_x: a.reach_x, reach_y: a.reach_y, from_x: a.from_x, from_y: a.from_y })
+            lines_end = max(lines_end, a.end_x)
+            lines_begin = min(lines_begin, a.begin_x)
+            out.end_y = max(out.end_y, a.end_y)
+            if a.lines > 0 {
+                if place && group.empty && out.held { group.move_empty(mut l, d, dom.NONE, out.strut.sum()) }
+                group = Group {}
+                started = true
+                lines += a.lines
+                if out.held { y = at } else { out.above = out.strut; out.held = true }
+                out.strut = Strut {}
+                y += a.h
+                if !known(out.first) { out.first = a.first }
+                out.last = a.last
+            }
+            if a.block == 0 { break }
+            let inside = d.nodes[a.block.to_u64()].parent
+            if group.inside != inside {
+                if place && group.empty && out.held { group.move_empty(mut l, d, dom.NONE, out.strut.sum()) }
+                group = Group { inside, first: a.block }
+            }
+            let before = y
+            out.waits = group.empty
+            let top = lay_block(mut l, d, f, a.block, mut y, mut out)
+            out.waits = false
+            if group.empty && known(top) {
+                if place { group.move_empty(mut l, d, a.block, top - before) }
+                group.empty = false
+            }
+            started = true
+            from = a.next
+        }
+        if place && group.empty && out.held { group.move_empty(mut l, d, dom.NONE, out.strut.sum()) }
+        n = l.flows[k.to_u64()].after
+        next = .Unknown
+    }
+    drop_flows(mut l, f.node, last_flow)
+    let edge = f.edge.left - f.pad.left + border_width(s.border_left)
+    if lines_begin < edge && t & SCROLLER != 0 && !has_blocks {
+        // Chromium scrolls as if a line that sticks out at the left began at the edge.
+        lines_end = max(lines_end, f.edge.left + f.inner_w) + edge - lines_begin
+    }
+    out.end_x = max(out.end_x, if has_blocks && known(lines_end) { f.edge.left + f.inner_w } else { lines_end })
+
+    if f.edge.bottom > 0.0 || t & CLOSED != 0 {
+        if out.held { y += out.strut.sum() } else { out.above = out.strut; out.held = true }
+        out.strut = Strut {}
+    }
+    if out.end_x != UNKNOWN { out.end_y = max(out.end_y, y) }
+    out.h = max(y + f.edge.bottom, 0.0)
+    out
+}
+
+/// Block-level boxes next to each other inside the inline element `inside`. Empty ones at the start stand where the first one
+/// that isn't empty does, or without such a one, behind all their margins.
+@derive(Copy) struct Group { inside: u32 = 0, first: u32 = 0, empty: bool = true }
+
+/// Moves the empty boxes of a group in front of `end` to where they belong.
+fn Group.move_empty(g: Group, mut l: Layout, d: dom.Doc, end: u32, by: f32) {
+    let n = g.first
+    while n != end && n != dom.NONE {
+        if traits(l, n) & (TEXT | HIDDEN | CONTENTS | INLINE_LEVEL | OUT) == 0 { l.cells[n.to_u64()].y += by }
+        n = d.nodes[n.to_u64()].next
+    }
+}
+
+/// Inline elements around a block-level box move it when they are `position: relative`, and cover the whole line it takes.
+/// Returns by how much it is moved. `empty`: margins go through it.
+fn inside_inline(mut l: Layout, d: dom.Doc, f: Frame, block: u32, y: f32, h: f32, empty: bool) -> dom.Point {
+    let total = dom.Point {}
+    let at = d.nodes[block.to_u64()].parent
+    while at != f.node && at != dom.NONE {
+        if traits(l, at) & INLINE != 0 { let by = shift_of(l, d, at, f); total = dom.Point { x: total.x + by.x, y: total.y + by.y } }
+        at = d.nodes[at.to_u64()].parent
+    }
+    if !(f.mode is .Place) { return total }
+    let left = total
+    at = d.nodes[block.to_u64()].parent
+    while at != f.node && at != dom.NONE {
+        if traits(l, at) & INLINE != 0 {
+            let piece = Part { node: at, x: f.edge.left + left.x, y: y + left.y, w: f.inner_w, h, starts: false }
+            cover(mut l, f.node, piece)
+            span_area(mut l, piece, !empty)
+            let by = shift_of(l, d, at, f)
+            left = dom.Point { x: left.x - by.x, y: left.y - by.y }
+        }
+        at = d.nodes[at.to_u64()].parent
+    }
+    total
+}
+
+/// One block-level child. `y` is the end of what's above it, without the margins in `out.strut`. Returns where its top edge
+/// is, or UNKNOWN for an empty box that margins go through.
+fn lay_block(mut l: Layout, d: dom.Doc, f: Frame, n: u32, mut y: f32, mut out: Content) -> f32 needs { dom.Text } {
+    let s = d.styles[n.to_u64()]
+    let t = traits(l, n)
+    // What the container says about its children doesn't reach into inline elements.
+    let split = traits(l, d.nodes[n.to_u64()].parent) & INLINE != 0
+    let side = if split && s.justify_self is .Auto { dom.Align.Normal } else { justify_of(d, f.node, n) }
+    let how = if side is .Stretch { FILL_W } else if side is .Normal && t & (BUTTON | FIELD) == 0 { 0u32 } else { FIT_W }
+    let a = lay(mut l, d, n, Space { w: f.inner_w, h: f.base_h, base_w: f.inner_w, base_h: f.base_h, how }, f.mode)
+    if traits(l, f.node) & BUTTON != 0 && is_select(d, f.node) { a = answer_in_select(d, n, a) }
+    let m = margins(s, f.inner_w)
+
+    let free = f.inner_w - a.w - sum_x(m)
+    let x = f.edge.left + m.left
+    if is_auto(s.margin_left) || is_auto(s.margin_right) {
+        if free > 0.0 && is_auto(s.margin_left) { x += if is_auto(s.margin_right) { snap(free / 2.0) } else { free } }
+    }
+    else { x += offset_of(side, free) }
+
+    let top = out.strut.add(m.top).join(a.above)
+    let at = y
+    if a.is & THROUGH != 0 {
+        if out.held && !out.waits { at += top.sum() }
+        out.strut = top.add(m.bottom)
+    } else {
+        if out.held { at += top.sum() } else { out.above = top; out.held = true }
+        y = at + a.h
+        out.strut = a.below.add(m.bottom)
+        if known(a.first) && !known(out.first) { out.first = at + a.first }
+        if a.is & EDGE_BASELINE != 0 { out.last = at + a.h + m.bottom } else if known(a.last) && a.is & LINE_ONLY == 0 { out.last = at + a.last }
+    }
+    let shift = shift_of(l, d, n, f)
+    if d.nodes[n.to_u64()].parent != f.node {
+        let more = inside_inline(mut l, d, f, n, at, a.h, a.is & THROUGH != 0)
+        shift = dom.Point { x: shift.x + more.x, y: shift.y + more.y }
+    }
+    out.is |= a.is & (LEAKS | UNSURE)
+    out.reach(x + shift.x, at + shift.y, a)
+    out.end_x = max(out.end_x, x + max(a.w + m.right, 0.0))
+    if f.mode is .Place { put(mut l, f.node, n, x + shift.x, at + shift.y) }
+    if a.is & THROUGH != 0 { UNKNOWN } else { at }
+}
+
+/// How a block-level or grid child is aligned horizontally.
+fn justify_of(d: dom.Doc, parent: u32, n: u32) -> dom.Align {
+    let own = d.styles[n.to_u64()].justify_self
+    if own is .Auto { d.styles[parent.to_u64()].justify_items } else { own }
+}
+
+/// Offset of something with `free` px around it.
+fn offset_of(how: dom.Align, free: f32) -> f32 {
+    match how { .Center => snap(free / 2.0), .End | .FlexEnd => free, _ => 0.0 }
+}
+
+/// What comes behind an absolute child: only in front of text or the like does it belong to a line.
+@derive(Copy, Eq) enum Follower { Unknown, Line, Other }
+
+/// Updates `next` for the child `n`. Absolute children that follow each other share the answer.
+fn look_ahead(l: Layout, d: dom.Doc, parent: u32, n: u32, mut next: Follower) {
+    if traits(l, n) & OUT == 0 { next = .Unknown; return }
+    if !(next is .Unknown) { return }
+    let at = next_child(l, d, parent, n)
+    while at != dom.NONE && (traits(l, at) & OUT != 0 || traits(l, at) & TEXT != 0 && is_blank(d, at)) { at = next_child(l, d, parent, at) }
+    next = if at != dom.NONE && traits(l, at) & INLINE_LEVEL != 0 { .Line } else { .Other }
+}
+
+/// Notes where an absolute child between block-level boxes would have been.
+fn stand_between(mut l: Layout, d: dom.Doc, f: Frame, n: u32, y: f32) {
+    let x = f.edge.left
+    if traits(l, n) & INLINE_OUT != 0 {
+        // It would have been alone in a line.
+        let s = d.styles[f.node.to_u64()]
+        x += px(s, s.text.indent, f.inner_w) + match s.text.align { .Center => snap(f.inner_w / 2.0), .Right | .End => f.inner_w, _ => 0.0 }
+        stand(mut l, n, x, y, 0.0, 0.0)
+        return
+    }
+    let side_x = side_of(justify_of(d, f.node, n))
+    stand(mut l, n, x + f.inner_w * side_x, y, side_x, side_of(d.styles[n.to_u64()].align_self))
+}
+
+/// Which side of an absolute box is held at its static position: 0 for the start, 0.5 for the centre, 1 for the end.
+fn side_of(how: dom.Align) -> f32 { match how { .Center => 0.5, .End | .FlexEnd => 1.0, _ => 0.0 } }
+
+/// Notes where an absolute box would have been. `side_x` 0, 0.5 or 1: `x` is where its left edge, centre or right edge goes.
+fn stand(mut l: Layout, n: u32, x: f32, y: f32, side_x: f32, side_y: f32) {
+    let i = n.to_u64()
+    l.cells[i].static_x = x
+    l.cells[i].static_y = y
+    l.cells[i].side_x = side_x
+    l.cells[i].side_y = side_y
+}
+
+/// `align-content` on a block container, and the centring of buttons, which ignore it: moves everything down, but never up.
+fn align_block_content(mut l: Layout, d: dom.Doc, f: Frame, t: u32, mut out: Content) {
+    let free = max(f.h - max(out.h, sum_y(f.edge)), 0.0)
+    let how = d.styles[f.node.to_u64()].align_content
+    let by = if t & BUTTON != 0 { snap(free / 2.0) } else { match how { .Center | .SpaceAround | .SpaceEvenly => snap(free / 2.0), .End | .FlexEnd => free, _ => 0.0 } }
+    if by <= 0.0 { return }
+    if known(out.first) { out.first += by }
+    if known(out.last) { out.last += by }
+    out.reach_y += by
+    out.from_y += by
+    out.end_y += by
+    if f.mode is .Place {
+        move_children(mut l, d, f.node, by)
+        let i = f.node.to_u64()
+        for k in 0..l.lines[i].pieces.len() { l.lines[i].pieces[k].y += by; l.lines[i].pieces[k].baseline += by }
+    }
+}
+
+/// Moves everything `parent` has laid out down, inline elements included.
+fn move_children(mut l: Layout, d: dom.Doc, parent: u32, by: f32) {
+    let n = d.nodes[parent.to_u64()].first
+    while n != dom.NONE {
+        let i = n.to_u64()
+        let t = l.cells[i].traits
+        if t & OUT != 0 { l.cells[i].static_y += by } else if t & (HIDDEN | TEXT) == 0 { l.cells[i].y += by }
+        if t & (INLINE | CONTENTS) != 0 { move_children(mut l, d, n, by) }
+        n = d.nodes[i].next
+    }
+}
+
+/// Content widths a block container wants.
+fn block_wants(mut l: Layout, d: dom.Doc, n: u32, inner_h: f32) -> Wants needs { dom.Text } {
+    let s = d.styles[n.to_u64()]
+    let out = Wants {}
+    let last_flow: u32 = 0
+    let started = false
+    let own = own_text(d, n)
+    let next = Follower.Unknown
+    let c = if own { n } else { first_child(l, d, n) }
+    while c != dom.NONE {
+        let t = traits(l, c)
+        if t & TEXT != 0 && is_blank(d, c) { c = next_child(l, d, n, c); continue }
+        look_ahead(l, d, n, c, mut next)
+        if own && c == n || t & INLINE_LEVEL != 0 || next is .Line {
+            let k = next_flow(mut l, d, n, last_flow, c, false)
+            last_flow = k
+            let w = flow_wants(mut l, d, k, if started { 0.0 } else { px(s, s.text.indent, UNKNOWN) }, inner_h)
+            out.cover(w, 0.0)
+            started = true
+            c = l.flows[k.to_u64()].after
+            next = .Unknown
+            continue
+        }
+        if t & OUT == 0 {
+            let w = contribution(mut l, d, c, Space { base_h: inner_h, h: inner_h })
+            out.cover(w, sum_x(margins(d.styles[c.to_u64()], UNKNOWN)))
+            started = true
+        }
+        c = next_child(l, d, n, c)
+    }
+    drop_flows(mut l, n, last_flow)
+    out
+}

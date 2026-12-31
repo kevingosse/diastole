@@ -1,0 +1,769 @@
+/// The cascade: which declaration wins for each property, and what the winners compute to.
+namespace css
+
+@derive(Copy, Eq) pub enum Source {
+    /// Index into `Sheet.decls`.
+    Sheet(u32)
+    /// The element's style attribute, and its SVG attributes.
+    Inline, Hint
+    /// `revert` in the style attribute.
+    Back
+}
+
+@derive(Copy) pub struct Winner {
+    pub prop: Prop, pub source: Source
+    /// It's the same on all elements with the same colour scheme.
+    pub schemed: bool = false
+}
+
+/// Shared by all elements that the same rules match. Its style is the one computed last: what's the same on every
+/// element is written once, and only the rest is read again for the next one.
+pub struct RuleSet {
+    /// Places of the rules in the cascade, weakest first, and the properties the elements set themselves.
+    pub rules: Vec<u32> = [], pub inline: Set = Set {}, pub inline_important: Set = Set {}, pub reverts: Set = Set {}, pub hints: Set = Set {}
+    /// A keyframe instead of rules: these declarations of the sheet, and the ones in `inline`.
+    pub keyframe: Option<Span> = .None
+    /// The next one with the same hash.
+    pub next: u32 = 0
+
+    pub declared: Set = Set {}, pub important: Set = Set {}
+    /// What has to be read for each element, in the order it has to be read.
+    pub dynamic: Vec<Winner> = []
+    /// Custom properties from rules, sorted by name.
+    pub customs: Vec<VarSource> = []
+    /// Custom properties used in values, and used in other custom properties, as `name % 256`.
+    pub uses: Set = Set {}, pub custom_uses: Set = Set {}
+    /// `USED_*` bits of all values. Those with var() add theirs when they are read.
+    pub used: u32 = 0
+    pub varies: bool = false
+    /// Properties that show the element's `color`: written as currentcolor, or border colours without a value.
+    pub current: Set = Set {}
+    /// A transition or an animation is declared.
+    pub moves: bool = false
+    /// Properties in `Extra` that say `inherit`. Their values have to be fetched from the parent's rule set.
+    pub asks_parent: Set = Set {}
+    /// Some property that isn't inherited said `inherit` when this was computed last.
+    pub borrows: bool = false
+
+    pub style: dom.Style = dom.Style {}, pub extra: Extra = Extra {}
+    /// How many of `style.exprs` belong to values that are never read again.
+    priv fixed_exprs: u64 = 0
+    /// `display` and `position` as declared, if they are the same on every element: `finish` changes them.
+    priv fixed_display: Option<dom.Display> = .None, priv fixed_position: Option<dom.Position> = .None, priv fixed_look: Option<bool> = .None
+    /// `finish` multiplies it by `stop-opacity`.
+    priv fixed_stop: Option<dom.Color> = .None
+    /// Properties without a value that `finish` changes, depending on others that are read for each element.
+    priv redone: Set = Set {}
+    /// The page itself, not the browser's stylesheet, decides about a background or a border.
+    priv dressed: bool = false
+    /// The border colours that are the same on every element, and whether `finish` changed them.
+    priv edges: [dom.Color; 4] = [dom.Color {}, dom.Color {}, dom.Color {}, dom.Color {}], priv shaded: bool = false
+    /// `line-height` if it's the same on every element, and whether `finish` replaced it.
+    priv fixed_line: dom.LineHeight = .Normal, priv flat: bool = false
+    /// Edge colours without a value: in general, and on the element at hand.
+    priv bare_edges: Set = Set {}, priv bare: Set = Set {}
+    /// What `style` was last computed for, and the colour scheme its `schemed` values are for.
+    priv seen: Option<Context> = .None, priv scheme: Option<bool> = .None
+}
+
+/// What makes Chromium stop drawing a control in its own way, besides `appearance: none` (measured, see fixtures/looks.json).
+@derive(Copy, Eq) pub enum Look {
+    Stays
+    /// A background or a border of the page.
+    Button
+    /// The same for `input type=button` and its kind. Until then they ignore `line-height`.
+    PushButton
+    /// A shadow does it as well.
+    Field
+    /// A select with a list that opens. It's like `Field`, and ignores `line-height` until it has `appearance: none`.
+    DropDown
+}
+
+fn look_of(n: dom.Node) -> Look {
+    if n.tag == "select" { return if opens_list(n) { .DropDown } else { .Field } }
+    match n.role {
+        .Button => .Button
+        .TextArea => .Field
+        .Input => match n.attr("type") ?? "" {
+            "checkbox" | "radio" | "range" => .Stays
+            "button" | "submit" | "reset" => .PushButton
+            "color" => .Button
+            _ => .Field
+        }
+        _ => .Stays
+    }
+}
+
+/// Whether a select shows one line, not a list.
+priv fn opens_list(n: dom.Node) -> bool {
+    let rows = std.num.parse_u64(std.text.trim(n.attr("size") ?? "")) ?? 0
+    rows == 1 || rows == 0 && n.attr("multiple").is_none()
+}
+
+/// What a style depends on besides its rule set.
+@derive(Copy) pub struct Context {
+    /// Tells apart all inherited values. 0 matches nothing.
+    pub stamp: u32 = 0
+    pub under: Under = Under {}
+    pub vars: u32 = 0
+    /// `vars` belongs to the element itself.
+    pub own_vars: bool = false
+    pub inline: u32 = 0, pub hints: u32 = 0
+    /// Equal numbers mean that `inline` and `hints` say the same.
+    pub own_text: u64 = 0
+    /// The style attribute has var() in it. `RuleSet.varies` only speaks of the rules.
+    pub own_varies: bool = false
+    /// Changes whenever any custom property does, and when the window does.
+    pub vars_round: u32 = 0, pub window_round: u32 = 0
+    pub cqw: f64 = 0.0, pub cqh: f64 = 0.0
+    /// An item of a flex or grid container, or the root: inline becomes block.
+    pub item: bool = false
+    pub root: bool = false
+    /// Inside of an `svg`, where nothing is positioned.
+    pub drawing: bool = false
+    pub look: Look = .Stays
+    /// See `Env`. Only known while some text has a sibling-index() or sibling-count() in it.
+    pub index: u32 = 1, pub count: u32 = 1
+    /// Colour, font size and font for the values that refer to them, when they aren't the ones computed here.
+    pub color: Option<dom.Color> = .None, pub size: Option<f32> = .None, pub font: u32 = 0
+}
+
+/// Inherited values that `Under` has a part in. It's put together again for each element.
+const THROUGH_UNDER: [Prop; 14] = [
+    .ColorScheme, .FontFamily, .FontSize, .FontKerning, .FontVariantLigatures, .FontVariantCaps, .FontVariantNumeric, .FontFeatureSettings
+    .WhiteSpaceCollapse, .TextWrapMode, .TextWrapStyle, .TextShadow, .Fill, .Stroke
+]
+
+priv fn set_of(props: [Prop]) -> Set {
+    let s = Set {}
+    for p in props { s.add(p) }
+    s
+}
+
+const UNDER: Set = set_of(THROUGH_UNDER)
+const FONT: Set = set_of([Prop.FontFamily, .FontWeight, .FontStretch, .FontStyle])
+/// Values that are only right together: when one is read again, the others have to be as well.
+const GROUPS: [Set; 9] = [
+    set_of([Prop.BackgroundImage, .BackgroundPositionX, .BackgroundPositionY, .BackgroundSize, .BackgroundRepeat, .BackgroundOrigin, .BackgroundClip, .BackgroundBlendMode])
+    set_of([Prop.MaskImage, .MaskPositionX, .MaskPositionY, .MaskSize, .MaskRepeat, .MaskOrigin, .MaskClip, .MaskComposite])
+    set_of([Prop.BorderTopStyle, .BorderTopWidth]), set_of([Prop.BorderRightStyle, .BorderRightWidth])
+    set_of([Prop.BorderBottomStyle, .BorderBottomWidth]), set_of([Prop.BorderLeftStyle, .BorderLeftWidth])
+    set_of([Prop.OutlineStyle, .OutlineWidth]), set_of([Prop.OverflowX, .OverflowY]), set_of([Prop.StopColor, .StopOpacity])
+]
+/// The ones of them that `finish` changes.
+const SETTLED_GROUPS: [Set; 6] = [GROUPS[2], GROUPS[3], GROUPS[4], GROUPS[5], GROUPS[6], GROUPS[7]]
+const KEYFRAME_LAYERS: u64 = 12
+/// Without a value these are the element's `color`.
+const EDGE_COLORS: [Prop; 5] = [.BorderTopColor, .BorderRightColor, .BorderBottomColor, .BorderLeftColor, .OutlineColor]
+const EDGES: Set = set_of(EDGE_COLORS)
+const BORDER_STYLES_SET: Set = set_of([Prop.BorderTopStyle, .BorderRightStyle, .BorderBottomStyle, .BorderLeftStyle])
+/// With one of these the page dresses a control itself (measured, see fixtures/looks.json).
+const CLOTHES: Set = set_of([
+    Prop.BackgroundColor, .BackgroundImage, .BackgroundPositionX, .BackgroundPositionY, .BackgroundSize, .BackgroundOrigin, .BackgroundClip
+    .BorderTopStyle, .BorderRightStyle, .BorderBottomStyle, .BorderLeftStyle, .BorderTopWidth, .BorderRightWidth, .BorderBottomWidth, .BorderLeftWidth
+    .BorderTopColor, .BorderRightColor, .BorderBottomColor, .BorderLeftColor
+    .BorderTopLeftRadius, .BorderTopRightRadius, .BorderBottomRightRadius, .BorderBottomLeftRadius
+])
+/// Colours that nothing but their declaration changes.
+const KEPT_COLORS: Set = set_of([Prop.SelectedBackground, .SelectedColor, .CaretColor, .AccentColor, .TextFillColor, .TextStrokeColor, .ScrollbarColor, .BackgroundColor, .TextDecorationColor])
+const MOTION: Set = set_of([Prop.TransitionProperty, .TransitionDuration, .TransitionDelay, .AnimationName])
+
+@derive(Copy, Eq) priv enum Origin { Browser, Hint, Author, Inline }
+@derive(Copy) priv struct Candidate { prop: Prop, custom: u32, source: Source, origin: Origin, layer: u32 }
+/// A shorthand with var(), taken apart for the element at hand.
+@derive(Copy) priv struct Expansion {
+    inline: bool, decl_from: u32, from: u64, to: u64
+    /// All of it turned out to be `inherit` or the like, or invalid.
+    whole: Option<DeclKind> = .None
+}
+
+/// Space to work in. Nothing in it means anything between two elements, except for `env` and the font caches.
+pub struct Work {
+    pub p: Parse = Parse {}, pub trial: Scratch = Scratch {}, pub vars: VarWork = VarWork {}
+    pub initial: dom.Style = dom.Style {}
+    /// The parent's values of `RuleSet.asks_parent`.
+    pub above: Extra = Extra {}
+    priv candidates: Vec<Candidate> = [], priv slots: Vec<u32> = [], priv named: Vec<(u32, u32)> = []
+    priv expansions: Vec<Expansion> = [], priv pieces: Vec<Piece> = [], priv fresh: Vec<Piece> = []
+    /// Handles by hash of what was asked for, and metrics by handle.
+    priv fonts: Vec<(u64, u32)> = [], priv metrics: Vec<(u32, dom.FontMetrics)> = []
+}
+
+pub fn Work.font(mut w: Work, t: dom.Inherited) -> u32 needs { dom.Text } {
+    let key = std.hash.wyhash(t.family, t.weight.to_bits().to_u64() << 32 | t.stretch.to_bits().to_u64() ^ (if t.italic { 1 } else { 0 }))
+    for f in w.fonts { if f.0 == key { return f.1 } }
+    let handle = dom.Text.font(t.family, t.weight, t.stretch, t.italic)
+    w.fonts.push((key, handle))
+    handle
+}
+
+pub fn Work.metrics_of(mut w: Work, font: u32) -> dom.FontMetrics needs { dom.Text } {
+    for m in w.metrics { if m.0 == font { return m.1 } }
+    let m = dom.Text.metrics(font)
+    w.metrics.push((font, m))
+    m
+}
+
+/// Forgets fonts, because new ones were installed or the platform changed its mind.
+pub fn Work.forget_fonts(mut w: Work) {
+    w.fonts.clear()
+    w.metrics.clear()
+}
+
+/// The height of a line in px. Each part of a font's own is a whole number of device pixels, `pixel` px each.
+priv fn line_of(t: dom.Inherited, m: dom.FontMetrics, pixel: f64) -> f64 {
+    match t.line_height {
+        .Normal => {
+            let lines: f64 = 0.0
+            for x in [m.ascent, m.descent, m.line_gap] { lines += std.f64.floor(x.to_f64() * t.size.to_f64() / pixel + 0.5) }
+            lines * pixel
+        }
+        .Number(n) => n.to_f64() * t.size.to_f64()
+        .Px(x) => x.to_f64()
+    }
+}
+
+// Who wins
+
+/// Collects the declarations of all rules from the weakest to the strongest. Returns where the important ones begin.
+priv fn RuleSet.gather(r: RuleSet, sheet: Sheet, index: RuleIndex, mut w: Work) -> u64 {
+    w.candidates.clear()
+    if r.keyframe is .Some(block) {
+        for i in block.from..block.to {
+            let d = sheet.decls[i.to_u64()]
+            // Important ones aren't allowed here.
+            if !d.important { w.candidates.push(Candidate { prop: d.prop, custom: d.custom, source: .Sheet(i), origin: .Author, layer: 0 }) }
+        }
+    }
+    let n = r.rules.len()
+    let first_author = n
+    for i in 0..n { if sheet.rules[index.ranked[r.rules[i].to_u64()].to_u64()].author { first_author = i; break } }
+    for i in 0..first_author { w.enter(sheet, sheet.rules[index.ranked[r.rules[i].to_u64()].to_u64()], false) }
+    let hints = r.hints
+    while hints.pull() is .Some(prop) { w.candidates.push(Candidate { prop, custom: 0, source: .Hint, origin: .Hint, layer: 0 }) }
+    for i in first_author..n { w.enter(sheet, sheet.rules[index.ranked[r.rules[i].to_u64()].to_u64()], false) }
+    let inline = r.inline.minus(r.inline_important)
+    while inline.pull() is .Some(prop) { w.candidates.push(Candidate { prop, custom: 0, source: .Inline, origin: .Inline, layer: 0 }) }
+    let back = r.reverts
+    while back.pull() is .Some(prop) { w.candidates.push(Candidate { prop, custom: 0, source: .Back, origin: .Inline, layer: 0 }) }
+    let first_important = w.candidates.len()
+    // Among important declarations earlier layers are stronger, and the browser's are the strongest.
+    let end = n
+    while end > first_author {
+        let layer = sheet.rules[index.ranked[r.rules[end - 1].to_u64()].to_u64()].layer
+        let from = end - 1
+        while from > first_author && sheet.rules[index.ranked[r.rules[from - 1].to_u64()].to_u64()].layer == layer { from -= 1 }
+        for i in from..end { w.enter(sheet, sheet.rules[index.ranked[r.rules[i].to_u64()].to_u64()], true) }
+        end = from
+    }
+    inline = r.inline_important
+    while inline.pull() is .Some(prop) { w.candidates.push(Candidate { prop, custom: 0, source: .Inline, origin: .Inline, layer: 0 }) }
+    for i in 0..first_author { w.enter(sheet, sheet.rules[index.ranked[r.rules[i].to_u64()].to_u64()], true) }
+    first_important
+}
+
+pub fn RuleSet.decide(mut r: RuleSet, mut sheet: Sheet, index: RuleIndex, mut w: Work) {
+    let first_important = r.gather(sheet, index, mut w)
+    w.slots.clear()
+    for _ in 0..Prop.count() { w.slots.push(0) }
+    w.named.clear()
+    for i in 0..w.candidates.len() {
+        let c = w.candidates[i]
+        if c.custom != 0 { w.named.push((c.custom, i.to_u32())) } else {
+            w.slots[c.prop.index()] = i.to_u32() + 1
+            if i >= first_important { r.important.add(c.prop) }
+        }
+    }
+    // Lists of 0 and 1 candidates for the same name are the usual case, so sorting costs next to nothing.
+    w.named.sort_by({ (a: (u32, u32), b: (u32, u32)) -> Ordering => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } })
+    for i in 0..w.named.len() {
+        if i + 1 < w.named.len() && w.named[i + 1].0 == w.named[i].0 { continue }
+        let at = w.behind_reverts(sheet, w.named[i].1.to_u64())
+        let .Some(k) = at else { continue }
+        if w.candidates[k].source is .Sheet(d) {
+            let decl = sheet.decls[d.to_u64()]
+            r.customs.push(VarSource { name: decl.custom, decl })
+            r.custom_uses = r.custom_uses.or(decl.uses)
+        }
+    }
+
+    // The initial value of `appearance`, and what borders have as soon as they have a style.
+    r.style.bare = true
+    let widths = EDGE_WIDTHS
+    while widths.pull() is .Some(prop) { copy(prop, w.initial, mut r.style) }
+    let dynamic = Set {}
+    let constant = Set {}
+    for i in 0..Prop.count() {
+        if w.slots[i] == 0 { continue }
+        let .Some(k) = w.behind_reverts(sheet, w.slots[i].to_u64() - 1) else { w.slots[i] = 0; continue }
+        w.slots[i] = k.to_u32() + 1
+        let prop = Prop.of(i)
+        if CLOTHES.holds(prop) && (w.candidates[k].origin is .Author | .Inline) { r.dressed = true }
+        let .Sheet(d) = w.candidates[k].source else {
+            r.declared.add(prop)
+            dynamic.add(prop)
+            continue
+        }
+        let decl = sheet.decls[d.to_u64()]
+        let kind: DeclKind = if decl.kind is .Unset { if prop.inherited() { .Inherit } else { .Initial } } else { decl.kind }
+        if kind is .Inherit && prop.inherited() && r.keyframe.is_none() { w.slots[i] = 0; continue }
+        r.declared.add(prop)
+        if kind is .Inherit && !prop.styled() && r.keyframe.is_none() { r.asks_parent.add(prop) }
+        r.used |= decl.used
+        if decl.varies {
+            r.varies = true
+            r.uses = r.uses.or(decl.uses)
+        }
+        if decl.used & USED_COLOR != 0 { r.current.add(prop) }
+        if kind is .Initial && EDGES.holds(prop) { r.bare_edges.add(prop) }
+        // Without any declaration `dom` has it the other way round.
+        if kind is .Initial && prop is .Appearance { r.style.native_look = false }
+        if kind is .Initial && !UNDER.holds(prop) { continue }
+        if kind is .Value && !decl.varies && decl.used & ~USED_EXPR == 0 && !UNDER.holds(prop) { constant.add(prop) } else { dynamic.add(prop) }
+    }
+    for g in GROUPS { if dynamic.meets(g) { dynamic = dynamic.or(constant.and(g)); constant = constant.minus(g) } }
+    for g in SETTLED_GROUPS { if dynamic.meets(g) { r.redone = r.redone.or(g.minus(dynamic)) } }
+    if r.keyframe.is_none() { r.bare_edges = r.bare_edges.or(EDGES.minus(r.declared)) } else {
+        // Positions and sizes are filled into layers that images made. Here the images can be somewhere else.
+        for _ in 0..KEYFRAME_LAYERS {
+            if r.declared.meets(GROUPS[0]) && !r.declared.holds(.BackgroundImage) { r.style.backgrounds.push(bare_layer(false)) }
+            if r.declared.meets(GROUPS[1]) && !r.declared.holds(.MaskImage) { r.style.masks.push(bare_layer(true)) }
+        }
+    }
+    r.current = r.current.or(r.bare_edges)
+    r.moves = r.declared.meets(MOTION)
+
+    std.mem.swap(mut w.p.exprs, mut r.style.exprs)
+    let rest = constant
+    while rest.pull() is .Some(prop) {
+        if w.candidates[w.slots[prop.index()].to_u64() - 1].source is .Sheet(d) {
+            let decl = sheet.decls[d.to_u64()]
+            std.mem.swap(mut w.p.tokens, mut sheet.tokens)
+            w.p.over(decl.from.to_u64(), decl.to.to_u64())
+            let ok = w.p.read(prop, mut r.style, mut r.extra)
+            std.mem.swap(mut w.p.tokens, mut sheet.tokens)
+            // It was read before, but there may be too many expressions now.
+            if !ok { r.reset(prop, w.initial) }
+        }
+    }
+    std.mem.swap(mut w.p.exprs, mut r.style.exprs)
+    r.fixed_exprs = r.style.exprs.len()
+    if !dynamic.holds(.Display) { r.fixed_display = .Some(r.style.display) }
+    if !dynamic.holds(.Position) { r.fixed_position = .Some(r.style.position) }
+    if !dynamic.holds(.Appearance) { r.fixed_look = .Some(r.style.native_look) }
+    if !dynamic.holds(.StopColor) { r.fixed_stop = .Some(r.style.stop_color) }
+    r.fixed_line = r.style.text.line_height
+    r.edges = [r.style.border_top.color, r.style.border_right.color, r.style.border_bottom.color, r.style.border_left.color]
+    while dynamic.pull() is .Some(prop) {
+        let win = Winner { prop, source: w.candidates[w.slots[prop.index()].to_u64() - 1].source }
+        if win.source is .Sheet(d) {
+            let decl = sheet.decls[d.to_u64()]
+            win.schemed = KEPT_COLORS.holds(prop) && decl.kind is .Value && !decl.varies && decl.used & ~(USED_EXPR | USED_SCHEME) == 0
+        }
+        r.dynamic.push(win)
+    }
+}
+
+/// Adds the declarations of a rule: the normal or the important ones.
+priv fn Work.enter(mut w: Work, sheet: Sheet, r: Rule, important: bool) {
+    for i in r.block.from..r.block.to {
+        let d = sheet.decls[i.to_u64()]
+        if d.important == important {
+            w.candidates.push(Candidate { prop: d.prop, custom: d.custom, source: .Sheet(i), origin: if r.author { .Author } else { .Browser }, layer: r.layer })
+        }
+    }
+}
+
+/// Goes back from candidate `k` as long as `revert` says so. .None when nothing is left.
+priv fn Work.behind_reverts(w: Work, sheet: Sheet, k: u64) -> Option<u64> {
+    let at = k
+    loop {
+        let c = w.candidates[at]
+        let kind: DeclKind = match c.source { .Sheet(d) => sheet.decls[d.to_u64()].kind, .Back => .Revert, _ => .Value }
+        if !(kind is .Revert | .RevertLayer) { break }
+        let found = false
+        while at > 0 && !found {
+            at -= 1
+            let b = w.candidates[at]
+            if b.custom != c.custom || b.prop != c.prop { continue }
+            found = if kind is .Revert { b.origin is .Browser | .Hint } else { b.origin != c.origin || b.layer != c.layer }
+        }
+        if !found { return .None }
+    }
+    .Some(at)
+}
+
+// What the winners compute to
+
+/// Where the values of an element come from.
+pub struct Sources { pub vars: Vec<VarSet> = [VarSet {}], pub owns: Vec<Own> = [Own {}] }
+
+/// Brings `r.style` and `r.extra` up to date for an element. `parent` is the style it inherits from.
+pub fn RuleSet.compute(mut r: RuleSet, mut w: Work, mut sheet: Sheet, mut from: Sources, parent: dom.Style, c: Context) needs { dom.Text } {
+    if r.is_for(c) { return }
+    let same_parent = false
+    if r.seen is .Some(old) { same_parent = old.stamp == c.stamp && c.stamp != 0 && parent.exprs.len() == 0 }
+    r.seen = .Some(c)
+    r.style.exprs.truncate(r.fixed_exprs)
+    r.extra.under = c.under
+    r.borrows = !r.asks_parent.is_empty()
+    r.bare = r.bare_edges
+    if r.fixed_display is .Some(display) { r.style.display = display }
+    if r.fixed_position is .Some(position) { r.style.position = position }
+    if r.fixed_look is .Some(look) { r.style.native_look = look }
+    if r.fixed_stop is .Some(color) { r.style.stop_color = color }
+    let again = r.redone
+    while again.pull() is .Some(prop) { copy(prop, w.initial, mut r.style) }
+    if r.shaded {
+        r.style.border_top.color = r.edges[0]
+        r.style.border_right.color = r.edges[1]
+        r.style.border_bottom.color = r.edges[2]
+        r.style.border_left.color = r.edges[3]
+        r.shaded = false
+    }
+    if r.flat {
+        if r.declared.holds(.LineHeight) { r.style.text.line_height = r.fixed_line } else { r.style.text.line_height = parent.text.line_height }
+        r.flat = false
+    }
+    if !same_parent {
+        let rest = INHERITED.minus(r.declared)
+        while rest.pull() is .Some(prop) { copy(prop, parent, mut r.style) }
+    }
+    w.p.tokens.clear()
+    w.expansions.clear()
+    w.pieces.clear()
+
+    let parent_metrics = w.metrics_of(parent.text.font)
+    w.p.env.em = parent.text.size.to_f64()
+    w.p.env.font = parent_metrics
+    w.p.env.line = line_of(parent.text, parent_metrics, w.p.env.pixel)
+    w.p.env.color = parent.text.color
+    w.p.env.dark = c.under.dark
+    w.p.env.parent_weight = parent.text.weight
+    w.p.env.cqw = c.cqw
+    w.p.env.cqh = c.cqh
+    w.p.env.index = c.index.to_f64()
+    w.p.env.count = c.count.to_f64()
+
+    let i: u64 = 0
+    let n = r.dynamic.len()
+    // System colours depend on the colour scheme.
+    if n > 0 && r.dynamic[0].prop is .ColorScheme { r.read(0, mut w, mut sheet, mut from, parent, c); i = 1 }
+    w.p.env.dark = r.extra.under.dark
+    if c.root && !r.declared.holds(.Color) { r.style.text.color = first_color(w.p.env.dark) }
+    while i < n && r.dynamic[i].prop.index() <= Prop.FontStyle.index() { r.read(i, mut w, mut sheet, mut from, parent, c); i += 1 }
+    let under = r.extra.under
+    if r.declared.holds(.FontFamily) && !r.declared.holds(.FontSize) {
+        r.style.text.size = if under.monospace != c.under.monospace && under.size_word != 0 { word_size(under.size_word, under.monospace) } else { parent.text.size }
+    }
+    if r.declared.meets(FONT) || parent.text.font == 0 { r.style.text.font = w.font(r.style.text) }
+    let own_font = if c.font != 0 { c.font } else { r.style.text.font }
+    let own_metrics = if own_font == parent.text.font { parent_metrics } else { w.metrics_of(own_font) }
+    let size = r.style.text.size
+    if c.size is .Some(x) { r.style.text.size = x }
+    w.p.env.em = r.style.text.size.to_f64()
+    w.p.env.font = own_metrics
+    while i < n && r.dynamic[i].prop is .LineHeight { r.read(i, mut w, mut sheet, mut from, parent, c); i += 1 }
+    w.p.env.line = line_of(r.style.text, own_metrics, w.p.env.pixel)
+    r.style.text.size = size
+    while i < n && r.dynamic[i].prop is .Color { r.read(i, mut w, mut sheet, mut from, parent, c); i += 1 }
+    w.p.env.color = c.color ?? r.style.text.color
+    while i < n {
+        if !r.dynamic[i].schemed || r.scheme != .Some(w.p.env.dark) { r.read(i, mut w, mut sheet, mut from, parent, c) }
+        i += 1
+    }
+    r.scheme = .Some(w.p.env.dark)
+    r.finish(w.p.env.color, c)
+}
+
+/// Whether the style is already the one for this element.
+priv fn RuleSet.is_for(r: RuleSet, c: Context) -> bool {
+    let .Some(s) = r.seen else { return false }
+    if s.stamp != c.stamp || c.stamp == 0 || s.item != c.item || s.look != c.look || s.window_round != c.window_round { return false }
+    if s.color != c.color || s.size != c.size || s.font != c.font || r.borrows { return false }
+    if (r.varies || c.own_varies) && (s.vars != c.vars || s.own_vars != c.own_vars || s.vars_round != c.vars_round) { return false }
+    if r.used & USED_CONTAINER != 0 && (s.cqw != c.cqw || s.cqh != c.cqh) { return false }
+    if r.used & USED_SIBLINGS != 0 && (s.index != c.index || s.count != c.count) { return false }
+    // What `reverts` holds doesn't come from the element.
+    r.inline.is_empty() && r.hints.is_empty() || s.own_text == c.own_text
+}
+
+/// Makes the next `compute` start from nothing.
+pub fn RuleSet.forget(mut r: RuleSet) { r.seen = .None }
+
+/// Reads winner `i`. Values that turn out invalid count as `unset`.
+priv fn RuleSet.read(mut r: RuleSet, i: u64, mut w: Work, mut sheet: Sheet, mut from: Sources, parent: dom.Style, c: Context) {
+    let win = r.dynamic[i]
+    let prop = win.prop
+    let d: Decl = match win.source {
+        .Sheet(k) => sheet.decls[k.to_u64()]
+        .Inline => from.owns[c.inline.to_u64()].find(prop, 0) ?? Decl { kind: .Unset }
+        .Hint => from.owns[c.hints.to_u64()].find(prop, 0) ?? Decl { kind: .Unset }
+        .Back => Decl { kind: .Unset }
+    }
+    let kind = d.kind
+    if kind is .Value | .Part(_) {
+        std.mem.swap(mut w.p.exprs, mut r.style.exprs)
+        kind = if d.varies { r.read_varying(d, prop, win.source, mut w, sheet, from, c) } else {
+            let ok = match win.source {
+                .Sheet(_) => {
+                    std.mem.swap(mut w.p.tokens, mut sheet.tokens)
+                    w.p.over(d.from.to_u64(), d.to.to_u64())
+                    let ok = w.p.read(prop, mut r.style, mut r.extra)
+                    std.mem.swap(mut w.p.tokens, mut sheet.tokens)
+                    ok
+                }
+                _ => {
+                    let own = if win.source is .Inline { c.inline } else { c.hints }.to_u64()
+                    std.mem.swap(mut w.p.tokens, mut from.owns[own].tokens)
+                    w.p.unitless = win.source is .Hint
+                    w.p.over(d.from.to_u64(), d.to.to_u64())
+                    let ok = w.p.read(prop, mut r.style, mut r.extra)
+                    w.p.unitless = false
+                    std.mem.swap(mut w.p.tokens, mut from.owns[own].tokens)
+                    ok
+                }
+            }
+            if ok { .Value } else { .Unset }
+        }
+        std.mem.swap(mut w.p.exprs, mut r.style.exprs)
+        r.used |= w.p.used
+        if w.p.used & USED_COLOR != 0 { r.current.add(prop) }
+        if kind is .Value { return }
+    }
+    if kind is .Inherit || !(kind is .Initial) && prop.inherited() {
+        copy(prop, parent, mut r.style)
+        under_from(prop, c.under, mut r.extra.under)
+        if !prop.inherited() { r.borrows = true }
+        // The parent's colours are shaded already.
+        if BORDER_STYLES_SET.holds(prop) { reset_extra(prop, mut r.extra) }
+        if prop.styled() { return }
+        if r.asks_parent.holds(prop) { copy_extra(prop, w.above, mut r.extra) } else { reset_extra(prop, mut r.extra) }
+    } else {
+        r.reset(prop, w.initial)
+    }
+}
+
+/// Gives a property its initial value.
+priv fn RuleSet.reset(mut r: RuleSet, prop: Prop, initial: dom.Style) {
+    copy(prop, initial, mut r.style)
+    under_from(prop, Under {}, mut r.extra.under)
+    reset_extra(prop, mut r.extra)
+    if EDGES.holds(prop) { r.bare.add(prop); r.current.add(prop) }
+    if prop is .Color { r.style.text.color = first_color(r.extra.under.dark) }
+    if prop is .Appearance { r.style.native_look = false; r.style.bare = true }
+}
+
+/// The initial value of `color`: canvastext.
+priv fn first_color(dark: bool) -> dom.Color { if dark { dom.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } } else { dom.Color { a: 1.0 } } }
+
+/// Reads a value with var() in it. If that gives no value, the result says what counts instead.
+priv fn RuleSet.read_varying(mut r: RuleSet, d: Decl, prop: Prop, source: Source, mut w: Work, sheet: Sheet, from: Sources, c: Context) -> DeclKind {
+    let start = w.p.tokens.list.len()
+    let inline = !(source is .Sheet(_))
+    let own: u64 = if source is .Hint { c.hints.to_u64() } else { c.inline.to_u64() }
+    let short: Option<Short> = if d.kind is .Part(s) { .Some(s) } else { .None }
+    // ::selection takes the colour out of `background`.
+    let wanted: Prop = if prop is .SelectedBackground { .BackgroundColor } else { prop }
+    if short.is_some() {
+        // The other longhands of the same declaration are already there.
+        for e in w.expansions {
+            if e.decl_from != d.from || e.inline != inline { continue }
+            if e.whole is .Some(kind) { return kind }
+            for k in e.from..e.to { if w.pieces[k].prop == wanted { return w.read_piece(Piece { prop, ..w.pieces[k] }, mut r) } }
+            return .Unset
+        }
+        w.expansions.push(Expansion { inline, decl_from: d.from, from: w.pieces.len(), to: w.pieces.len(), whole: .Some(.Unset) })
+    }
+    let ok = if inline { substitute(mut w.p.tokens, from.owns[own].tokens, d.from.to_u64(), d.to.to_u64(), from.vars, sheet, c.vars, c.own_vars, 0) }
+        else { substitute(mut w.p.tokens, sheet.tokens, d.from.to_u64(), d.to.to_u64(), from.vars, sheet, c.vars, c.own_vars, 0) }
+    if !ok { return .Unset }
+    let end = w.p.tokens.list.len()
+    if w.p.tokens.whole_keyword(start, end) is .Some(kind) {
+        if short.is_some() { w.expansions[w.expansions.len() - 1].whole = .Some(kind) }
+        return kind
+    }
+    let .Some(s) = short else {
+        w.p.unitless = source is .Hint
+        w.p.over(start, end)
+        let ok = start < end && w.p.read(prop, mut r.style, mut r.extra)
+        w.p.unitless = false
+        return if ok { .Value } else { .Unset }
+    }
+    w.p.over(start, end)
+    w.fresh.clear()
+    if !w.p.expand(s, mut w.fresh) { return .Unset }
+    // One bad part spoils all of them.
+    for k in 0..w.fresh.len() {
+        let q = w.fresh[k]
+        if q.from == q.to || q.prop == wanted { continue }
+        let known = false
+        for j in 0..k { if w.fresh[j].from == q.from && w.fresh[j].to == q.to && w.fresh[j].prop.dirt() == q.prop.dirt() { known = true } }
+        if known { continue }
+        w.p.over(q.from.to_u64(), q.to.to_u64())
+        if !w.p.read(q.prop, mut w.trial.style, mut w.trial.extra) { return .Unset }
+    }
+    let first = w.pieces.len()
+    w.pieces.append_copy(w.fresh)
+    w.expansions[w.expansions.len() - 1].to = w.pieces.len()
+    w.expansions[w.expansions.len() - 1].whole = .None
+    for k in first..w.pieces.len() { if w.pieces[k].prop == wanted { return w.read_piece(Piece { prop, ..w.pieces[k] }, mut r) } }
+    .Unset
+}
+
+priv fn Work.read_piece(mut w: Work, q: Piece, mut r: RuleSet) -> DeclKind {
+    if q.from == q.to { return .Initial }
+    w.p.over(q.from.to_u64(), q.to.to_u64())
+    if w.p.read(q.prop, mut r.style, mut r.extra) { .Value } else { .Unset }
+}
+
+/// The bits of `Under.variants` that a property decides about.
+priv fn variants_of(prop: Prop) -> u32 {
+    match prop {
+        .FontKerning => dom.FEATURE_NO_KERNING
+        .FontVariantLigatures => dom.FEATURE_NO_LIGATURES
+        .FontVariantCaps => dom.FEATURE_SMALL_CAPS
+        .FontVariantNumeric => dom.FEATURE_TABULAR | dom.FEATURE_SLASHED_ZERO | dom.FEATURE_LINING | dom.FEATURE_OLDSTYLE
+        _ => 0
+    }
+}
+
+priv fn under_from(prop: Prop, from: Under, mut to: Under) {
+    match prop {
+        .ColorScheme => { to.dark = from.dark }
+        .FontFamily => { to.monospace = from.monospace }
+        .FontSize => { to.size_word = from.size_word }
+        .FontKerning | .FontVariantLigatures | .FontVariantCaps | .FontVariantNumeric => {
+            let bits = variants_of(prop)
+            to.variants = to.variants & ~bits | from.variants & bits
+        }
+        .FontFeatureSettings => { to.settings_on = from.settings_on; to.settings_off = from.settings_off }
+        .WhiteSpaceCollapse => { to.collapse = from.collapse }
+        .TextWrapMode => { to.nowrap = from.nowrap }
+        .TextWrapStyle => { to.wrap = from.wrap }
+        .TextShadow => { to.shadow_current = from.shadow_current }
+        .Fill => { to.fill_current = from.fill_current }
+        .Stroke => { to.stroke_current = from.stroke_current }
+        _ => {}
+    }
+}
+
+/// Empty lists mean the initial value.
+priv fn reset_extra(prop: Prop, mut x: Extra) {
+    match prop {
+        .StopOpacity => { x.stop_opacity = 1.0 }
+        .BorderTopStyle => { x.relief[0] = .Flat }
+        .BorderRightStyle => { x.relief[1] = .Flat }
+        .BorderBottomStyle => { x.relief[2] = .Flat }
+        .BorderLeftStyle => { x.relief[3] = .Flat }
+        .Content => { x.generated = false; x.content.clear() }
+        .CounterReset => x.counter_reset.clear()
+        .CounterIncrement => x.counter_increment.clear()
+        .CounterSet => x.counter_set.clear()
+        .ContainerName => x.container_names.clear()
+        .TransitionProperty => x.transitions.targets.clear()
+        .TransitionDuration => x.transitions.durations.clear()
+        .TransitionTimingFunction => x.transitions.eases.clear()
+        .TransitionDelay => x.transitions.delays.clear()
+        .TransitionBehavior => x.transitions.discrete.clear()
+        .AnimationName => x.animations.names.clear()
+        .AnimationDuration => x.animations.durations.clear()
+        .AnimationTimingFunction => x.animations.eases.clear()
+        .AnimationDelay => x.animations.delays.clear()
+        .AnimationIterationCount => x.animations.counts.clear()
+        .AnimationDirection => x.animations.directions.clear()
+        .AnimationFillMode => x.animations.fills.clear()
+        .AnimationPlayState => x.animations.paused.clear()
+        .AnimationComposition => x.animations.composites.clear()
+        _ => {}
+    }
+}
+
+priv fn copy_list<T: std.Copy + std.Storable>(from: Vec<T>, mut to: Vec<T>) {
+    to.clear()
+    to.append_copy(from)
+}
+
+fn copy_extra(prop: Prop, from: Extra, mut to: Extra) {
+    match prop {
+        .StopOpacity => { to.stop_opacity = from.stop_opacity }
+        .Content => { to.generated = from.generated; to.content = from.content.clone() }
+        .CounterReset => copy_list(from.counter_reset, mut to.counter_reset)
+        .CounterIncrement => copy_list(from.counter_increment, mut to.counter_increment)
+        .CounterSet => copy_list(from.counter_set, mut to.counter_set)
+        .ContainerName => copy_list(from.container_names, mut to.container_names)
+        .TransitionProperty => copy_list(from.transitions.targets, mut to.transitions.targets)
+        .TransitionDuration => copy_list(from.transitions.durations, mut to.transitions.durations)
+        .TransitionTimingFunction => { to.transitions.eases = from.transitions.eases.clone() }
+        .TransitionDelay => copy_list(from.transitions.delays, mut to.transitions.delays)
+        .TransitionBehavior => copy_list(from.transitions.discrete, mut to.transitions.discrete)
+        .AnimationName => copy_list(from.animations.names, mut to.animations.names)
+        .AnimationDuration => copy_list(from.animations.durations, mut to.animations.durations)
+        .AnimationTimingFunction => { to.animations.eases = from.animations.eases.clone() }
+        .AnimationDelay => copy_list(from.animations.delays, mut to.animations.delays)
+        .AnimationIterationCount => copy_list(from.animations.counts, mut to.animations.counts)
+        .AnimationDirection => copy_list(from.animations.directions, mut to.animations.directions)
+        .AnimationFillMode => copy_list(from.animations.fills, mut to.animations.fills)
+        .AnimationPlayState => copy_list(from.animations.paused, mut to.animations.paused)
+        .AnimationComposition => copy_list(from.animations.composites, mut to.animations.composites)
+        _ => {}
+    }
+}
+
+/// Settles the inherited values that several properties have a part in.
+priv fn settle_text(mut s: dom.Style, u: Under) {
+    s.text.features = (u.variants | u.settings_on) & ~u.settings_off
+    s.text.white_space = match u.collapse {
+        .Collapse => if u.nowrap { .NoWrap } else { .Normal }
+        .Preserve => if u.nowrap { .Pre } else { .PreWrap }
+        .PreserveBreaks => if u.nowrap { .Pre } else { .PreLine }
+        .BreakSpaces => if u.nowrap { .Pre } else { .BreakSpaces }
+    }
+    s.text.text_wrap = if u.nowrap { .NoWrap } else { u.wrap }
+    s.text.dark = u.dark
+}
+
+/// Settles what depends on several properties. Doing it twice changes nothing.
+priv fn RuleSet.finish(mut r: RuleSet, color: dom.Color, c: Context) {
+    let u = r.extra.under
+    settle_text(mut r.style, u)
+    if u.fill_current { r.style.text.fill = .Color(color) }
+    if u.stroke_current { r.style.text.stroke = .Color(color) }
+    if u.shadow_current && !r.declared.holds(.TextShadow) { for s in mut r.style.text.text_shadow { s.color = color } }
+
+    if c.item || r.style.position is .Absolute | .Fixed {
+        r.style.display = match r.style.display { .Inline | .InlineBlock => .Block, .InlineFlex => .Flex, .InlineGrid => .Grid, other => other }
+    }
+    if c.drawing { r.style.position = .Static }
+    if r.declared.holds(.StopOpacity) {
+        if !r.declared.holds(.StopColor) { r.style.stop_color = dom.Color { a: 1.0 } }
+        r.style.stop_color.a *= r.extra.stop_opacity
+    }
+    // What a keyframe doesn't know about the rest of the element it can't settle.
+    if r.keyframe.is_some() { return }
+    if c.look != .Stays && (r.dressed || c.look is .Field | .DropDown && r.style.shadows.len() > 0) { r.style.native_look = false }
+    if c.look is .DropDown && !r.style.bare || c.look is .PushButton && r.style.native_look { r.style.text.line_height = .Normal; r.flat = true }
+
+    if r.bare.holds(.BorderTopColor) { r.style.border_top.color = color }
+    if r.bare.holds(.BorderRightColor) { r.style.border_right.color = color }
+    if r.bare.holds(.BorderBottomColor) { r.style.border_bottom.color = color }
+    if r.bare.holds(.BorderLeftColor) { r.style.border_left.color = color }
+    if r.bare.holds(.OutlineColor) { r.style.outline.color = color }
+    for i in 0..4 {
+        let relief = r.extra.relief[i]
+        if relief is .Flat { continue }
+        // Without a colour, raised and sunken borders are grey, whatever the colour of the text.
+        if r.bare.holds(SIDE_COLORS[i]) { set_side_color(mut r.style, i, RELIEF_GREY) }
+        shade_side(mut r.style, i, relief)
+        r.shaded = true
+    }
+    if r.style.border_top.style is .None { r.style.border_top.width = 0.0 }
+    if r.style.border_right.style is .None { r.style.border_right.width = 0.0 }
+    if r.style.border_bottom.style is .None { r.style.border_bottom.width = 0.0 }
+    if r.style.border_left.style is .None { r.style.border_left.width = 0.0 }
+    if r.style.outline.style is .None { r.style.outline.width = 0.0 }
+
+    let (x, y) = (r.style.overflow_x, r.style.overflow_y)
+    if x is .Visible && !(y is .Visible | .Clip) { r.style.overflow_x = .Auto }
+    if y is .Visible && !(x is .Visible | .Clip) { r.style.overflow_y = .Auto }
+}

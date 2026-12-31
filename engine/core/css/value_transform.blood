@@ -1,0 +1,178 @@
+/// Values of transform and its relatives (css-transforms-2).
+namespace css
+
+/// `none` or a list of transform functions.
+pub fn Parse.transforms(mut p: Parse, mut out: Vec<dom.Transform>) -> Option<()> {
+    out.clear()
+    if p.eat_word("none") { return .Some(()) }
+    while !p.done() {
+        if !(p.peek().kind is .Function) { return .None }
+        if p.unitless && p.function() == "rotate" { rotate_about(mut p, mut out)? } else { out.push(p.transform()?) }
+        // SVG's transform attribute allows commas between functions.
+        if p.unitless { let _ = p.eat(.Comma) }
+    }
+    if out.len() == 0 { .None } else { .Some(()) }
+}
+
+/// In SVG attributes angles and lengths are plain numbers.
+priv fn turn(mut p: Parse) -> Option<f32> {
+    if p.unitless { if p.number(0.0) is .Some(x) { return .Some(to_f32(x)) } }
+    .Some(to_f32(p.angle()?))
+}
+
+priv fn shift(mut p: Parse) -> Option<dom.Len> { if p.unitless { p.svg_len() } else { p.len() } }
+
+/// A comma, or in SVG attributes nothing at all.
+priv fn next_argument(mut p: Parse) -> bool {
+    if p.eat(.Comma) { return true }
+    p.unitless && !p.done() && !(p.peek().kind is .CloseParen)
+}
+
+priv fn numbers(mut p: Parse, mut out: [f32; 16], count: u64) -> Option<()> {
+    for i in 0..count {
+        if i > 0 && !next_argument(mut p) { return .None }
+        out[i] = to_f32(p.number(0.0)?)
+    }
+    .Some(())
+}
+
+/// SVG's `rotate(angle x y)` turns around a point: there, turn, and back.
+priv fn rotate_about(mut p: Parse, mut out: Vec<dom.Transform>) -> Option<()> {
+    p.at += 1
+    let angle = turn(mut p)?
+    if next_argument(mut p) {
+        let x = to_f32(p.number(0.0)?)
+        if !next_argument(mut p) { return .None }
+        let y = to_f32(p.number(0.0)?)
+        out.push(.Translate(dom.Len { px: x }, dom.Len { px: y }, 0.0))
+        out.push(.Rotate(angle))
+        out.push(.Translate(dom.Len { px: -x }, dom.Len { px: -y }, 0.0))
+    } else { out.push(.Rotate(angle)) }
+    if p.close() { .Some(()) } else { .None }
+}
+
+pub fn Parse.transform(mut p: Parse) -> Option<dom.Transform> {
+    let name = p.function().to_owned()
+    p.at += 1
+    let zero = dom.Len {}
+    let t: dom.Transform = match name {
+        "translate" => { let x = shift(mut p)?; .Translate(x, if next_argument(mut p) { shift(mut p)? } else { zero }, 0.0) }
+        "translatex" => .Translate(shift(mut p)?, zero, 0.0)
+        "translatey" => .Translate(zero, shift(mut p)?, 0.0)
+        "translatez" => .Translate(zero, zero, p.length()?)
+        "translate3d" => {
+            let x = p.len()?
+            if !p.eat(.Comma) { return .None }
+            let y = p.len()?
+            if !p.eat(.Comma) { return .None }
+            .Translate(x, y, p.length()?)
+        }
+        "scale" => { let x = to_f32(p.number(1.0)?); .Scale(x, if next_argument(mut p) { to_f32(p.number(1.0)?) } else { x }, 1.0) }
+        "scalex" => .Scale(to_f32(p.number(1.0)?), 1.0, 1.0)
+        "scaley" => .Scale(1.0, to_f32(p.number(1.0)?), 1.0)
+        "scalez" => .Scale(1.0, 1.0, to_f32(p.number(1.0)?))
+        "scale3d" => {
+            let x = to_f32(p.number(1.0)?)
+            if !p.eat(.Comma) { return .None }
+            let y = to_f32(p.number(1.0)?)
+            if !p.eat(.Comma) { return .None }
+            .Scale(x, y, to_f32(p.number(1.0)?))
+        }
+        "rotate" | "rotatez" => .Rotate(turn(mut p)?)
+        "rotatex" => .RotateX(turn(mut p)?)
+        "rotatey" => .RotateY(turn(mut p)?)
+        "rotate3d" => {
+            let v = [0.0f32; 16]
+            numbers(mut p, mut v, 3)?
+            if !p.eat(.Comma) { return .None }
+            .Rotate3d(v[0], v[1], v[2], turn(mut p)?)
+        }
+        "skew" => { let x = turn(mut p)?; .Skew(x, if next_argument(mut p) { turn(mut p)? } else { 0.0 }) }
+        "skewx" => .Skew(turn(mut p)?, 0.0)
+        "skewy" => .Skew(0.0, turn(mut p)?)
+        "matrix" => {
+            let v = [0.0f32; 16]
+            numbers(mut p, mut v, 6)?
+            .Matrix(dom.Affine { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] })
+        }
+        "matrix3d" => {
+            let v = [0.0f32; 16]
+            numbers(mut p, mut v, 16)?
+            matrix_function(matrix_of(dom.Style {}, .Matrix3d(v), (0.0, 0.0)))
+        }
+        "perspective" => if p.eat_word("none") { .Perspective(0.0) } else { .Perspective(std.f32.max(p.length_from_zero()?, 1.0)) }
+        _ => return .None
+    }
+    if p.close() { .Some(t) } else { .None }
+}
+
+/// The axis of `rotate`: a letter or three numbers.
+priv fn Parse.axis(mut p: Parse) -> Option<(f32, f32, f32)> {
+    let named: Option<(f32, f32, f32)> = match p.word() { "x" => .Some((1.0, 0.0, 0.0)), "y" => .Some((0.0, 1.0, 0.0)), "z" => .Some((0.0, 0.0, 1.0)), _ => .None }
+    if named.is_some() { p.at += 1; return named }
+    if !(p.peek().kind is .Number && p.ahead(1).kind is .Number) { return .None }
+    let x = to_f32(p.number(0.0)?)
+    let y = to_f32(p.number(0.0)?)
+    .Some((x, y, to_f32(p.number(0.0)?)))
+}
+
+pub fn Parse.read_transform(mut p: Parse, prop: Prop, mut s: dom.Style) -> Option<()> {
+    match prop {
+        .Transform => p.transforms(mut s.transforms)?
+        .Translate => {
+            s.translate_z = 0.0
+            if p.eat_word("none") { s.translate = .None } else {
+                let x = p.len()?
+                s.translate = .Some((x, p.len() ?? dom.Len {}))
+                s.translate_z = p.length() ?? 0.0
+            }
+        }
+        .Rotate => {
+            if p.eat_word("none") { set_turn(mut s, Turn {}); s.rotate = .None } else {
+                let before = p.axis()
+                let angle = to_f32(p.angle()?)
+                let (x, y, z) = (if before.is_some() { before } else { p.axis() }) ?? (0.0, 0.0, 1.0)
+                set_turn(mut s, turn_about(x, y, z, angle))
+            }
+        }
+        .Scale => {
+            s.scale_z = 1.0
+            if p.eat_word("none") { s.scale = .None } else {
+                let x = to_f32(p.number(1.0)?)
+                let y = if p.number(1.0) is .Some(v) { to_f32(v) } else { x }
+                s.scale = .Some((x, y))
+                s.scale_z = to_f32(p.number(1.0) ?? 1.0)
+            }
+        }
+        .TransformOrigin => {
+            let (x, y) = p.position_of(2)?
+            s.origin_x = x
+            s.origin_y = y
+            s.origin_z = p.length() ?? 0.0
+        }
+        .TransformBox => {
+            s.fill_box = p.take(match p.word() { "fill-box" | "content-box" | "stroke-box" | "border-box" => Option.Some(true), "view-box" => .Some(false), _ => .None })?
+        }
+        .Perspective => { s.perspective = if p.eat_word("none") { .None } else { .Some(std.f32.max(p.length_from_zero()?, 1.0)) } }
+        .PerspectiveOrigin => { let (x, y) = p.position()?; s.perspective_x = x; s.perspective_y = y }
+        .TransformStyle => { s.keeps_3d = p.take(match p.word() { "flat" => Option.Some(false), "preserve-3d" => .Some(true), _ => .None })? }
+        .BackfaceVisibility => { s.backface_hidden = p.take(match p.word() { "visible" => Option.Some(false), "hidden" => .Some(true), _ => .None })? }
+        .WillChange => {
+            // Only matters for the properties that make a stacking context.
+            let stacks = false
+            while !p.done() {
+                match p.word() {
+                    "" => return .None
+                    "transform" | "opacity" | "translate" | "rotate" | "scale" | "filter" | "backdrop-filter" | "perspective" | "clip-path" | "mask" | "mask-image" => { stacks = true }
+                    "mix-blend-mode" | "isolation" | "z-index" | "position" | "-webkit-transform" | "-webkit-backdrop-filter" => { stacks = true }
+                    _ => {}
+                }
+                p.at += 1
+                if !p.eat(.Comma) { break }
+            }
+            s.will_change = stacks
+        }
+        _ => return .None
+    }
+    .Some(())
+}

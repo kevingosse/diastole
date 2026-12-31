@@ -1,0 +1,98 @@
+/// What the engine reports to the script and to the window: `dia_report` in engine/include/dia_engine.h.
+namespace engine
+
+// Kinds
+pub const POINTER: u32 = 0
+pub const KEY: u32 = 1
+pub const PRESS: u32 = 2
+pub const FOCUSED: u32 = 3
+pub const EDITED: u32 = 4
+pub const SUBMIT: u32 = 5
+pub const SCROLLED: u32 = 6
+pub const MOTION: u32 = 7
+pub const RESIZED: u32 = 8
+/// The window got the keyboard (`from` is 1) or lost it. `target`: what has the focus in here.
+pub const ACTIVE: u32 = 9
+/// The script has been told everything up to a mark.
+pub const REACHED: u32 = 10
+/// The caret of a field moved, or something was selected in it, without a change of the text.
+pub const SELECTED: u32 = 11
+/// For the window: put `text` on the clipboard, or call dia_engine_text with what's on it.
+pub const COPY: u32 = 20
+pub const PASTE: u32 = 21
+/// For the window too: move with the mouse from now on, or, after a double click there, change between maximized and not.
+pub const DRAG: u32 = 22
+pub const MAXIMIZE: u32 = 23
+
+// Pointer
+pub const MOVE: u32 = 0
+pub const DOWN: u32 = 1
+pub const UP: u32 = 2
+pub const CANCEL: u32 = 3
+pub const LEAVE: u32 = 4
+pub const WHEEL: u32 = 5
+
+// Flags
+pub const TOUCH: u32 = 1
+pub const REPEAT: u32 = 2
+pub const IS_CHECKED: u32 = 4
+pub const FINAL: u32 = 8
+
+// Modifiers
+pub const CTRL: u32 = 1
+pub const SHIFT: u32 = 2
+pub const ALT: u32 = 4
+pub const META: u32 = 8
+
+// dia_group: what somebody listens to
+const G_DOWN: u32 = 1
+const G_MOVE: u32 = 2
+const G_UP: u32 = 4
+const G_WHEEL: u32 = 8
+const G_KEY: u32 = 16
+const G_SCROLL: u32 = 32
+const G_FOCUS: u32 = 64
+const G_MOTION: u32 = 128
+const G_EDIT: u32 = 256
+
+@derive(Copy, Eq, Show) @repr(C) pub struct Event {
+    pub kind: u32 = 0
+    /// The script's number of the node.
+    pub target: u32 = 0
+    /// If this isn't 0, the engine waits for DIA_C_ANSWER with it before it does what usually happens, or goes on.
+    pub number: u32 = 0
+    /// Pointer: one of the six above. Key: 0 down, 1 up. Motion: see `report_motions`.
+    pub what: u32 = 0
+    /// CSS px. Scrolled: the new position. Motion: x is the elapsed time in seconds.
+    pub x: f32 = 0.0, pub y: f32 = 0.0, pub dx: f32 = 0.0, pub dy: f32 = 0.0
+    pub button: i32 = 0, pub buttons: u32 = 0, pub mods: u32 = 0, pub clicks: u32 = 0, pub flags: u32 = 0
+    /// Ranges of the text block. Key: name and code. Edited: value and what was typed. Motion: the animation's name.
+    pub text: u32 = 0, pub text_len: u32 = 0, pub code: u32 = 0, pub code_len: u32 = 0
+    /// Edited, selected: the selection, in UTF-16 units.
+    pub start: i32 = 0, pub end: i32 = 0
+    /// Focused: what had it before.
+    pub from: u32 = 0
+    /// Resized: content and padding box, then border box, in whole px like in browsers. x and y: the content box, exactly.
+    pub w: f32 = 0.0, pub h: f32 = 0.0, pub outer_w: f32 = 0.0, pub outer_h: f32 = 0.0
+}
+
+/// Events that nobody has fetched yet, and their text.
+pub struct Outbox { pub list: Vec<Event> = [], pub text: Vec<u8> = [], priv number: u32 = 0 }
+
+pub fn Outbox.clear(mut o: Outbox) {
+    o.list.clear()
+    o.text.clear()
+}
+
+fn Outbox.say(mut o: Outbox, text: str) -> (u32, u32) {
+    let at = o.text.len().to_u32()
+    o.text.push_str(text)
+    (at, text.len().to_u32())
+}
+
+/// A new number to ask the script with.
+fn Outbox.ask(mut o: Outbox) -> u32 {
+    o.number += 1
+    if o.number == 0 { o.number = 1 }
+    o.number
+}

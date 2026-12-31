@@ -1,0 +1,138 @@
+/// Declarations an element brings along: its style attribute, and SVG attributes that are CSS properties.
+namespace css
+
+pub struct Own {
+    /// Hash of what it was read from.
+    pub text: u64 = 0
+    pub tokens: Tokens = Tokens {}, pub decls: Vec<Decl> = []
+    /// The properties it sets, and which of them are important. Custom ones are not in here.
+    pub props: Set = Set {}, pub important: Set = Set {}
+    /// Those with `revert`: they are what the browser's stylesheet says.
+    pub reverts: Set = Set {}
+    /// The custom properties its values use, as `name % 256`.
+    pub uses: Set = Set {}
+    /// Numbers and lengths have no units.
+    pub unitless: bool = false
+    /// Any custom property among them.
+    pub customs: bool = false
+}
+
+pub fn Own.reads(o: Own, text: str) -> bool { o.text == hash(text) }
+
+/// Replaces the declarations.
+pub fn Own.read(mut o: Own, text: str, mut p: Parse, mut names: Names, mut x: Scratch) {
+    o.text = hash(text)
+    o.tokens.clear()
+    o.decls.clear()
+    o.props = Set {}
+    o.important = Set {}
+    o.reverts = Set {}
+    o.uses = Set {}
+    o.customs = false
+    tokenize(text, mut o.tokens, mut names)
+    let end = o.tokens.list.len()
+    std.mem.swap(mut p.tokens, mut o.tokens)
+    p.unitless = o.unitless
+    p.declare_all(0, end, mut x, mut o.decls)
+    p.unitless = false
+    std.mem.swap(mut p.tokens, mut o.tokens)
+    for d in o.decls {
+        o.uses = o.uses.or(d.uses)
+        if d.custom != 0 { o.customs = true; continue }
+        o.props.add(d.prop)
+        if d.important { o.important.add(d.prop) }
+    }
+    for d in o.decls {
+        if d.custom != 0 || !(d.kind is .Revert | .RevertLayer) { continue }
+        let .Some(last) = o.find(d.prop, 0) else { continue }
+        if !(last.kind is .Revert | .RevertLayer) { continue }
+        // The layer of a style attribute is the attribute itself, so `revert-layer` takes it back.
+        if last.kind is .Revert { o.reverts.add(d.prop) }
+        o.props.drop(d.prop.index())
+        o.important.drop(d.prop.index())
+    }
+}
+
+/// The declaration that counts: the last one, or the last important one.
+pub fn Own.find(o: Own, prop: Prop, custom: u32) -> Option<Decl> {
+    let found: Option<Decl> = .None
+    for d in o.decls {
+        if d.custom != custom || custom == 0 && d.prop != prop { continue }
+        if found is .Some(f) { if f.important && !d.important { continue } }
+        found = .Some(d)
+    }
+    found
+}
+
+priv fn same_decl(a: Own, x: Decl, b: Own, y: Decl) -> bool {
+    x.kind == y.kind && x.important == y.important && same_tokens(a.tokens, x.from.to_u64(), x.to.to_u64(), b.tokens, y.from.to_u64(), y.to.to_u64())
+}
+
+/// How two versions of an element's declarations differ: the names of custom properties go to `names`, and the
+/// result tells about the other properties.
+pub fn differ(a: Own, b: Own, mut names: Set) -> bool {
+    let other = a.props != b.props || a.important != b.important || a.reverts != b.reverts
+    if a.customs || b.customs {
+        note_customs(a, b, mut names)
+        note_customs(b, a, mut names)
+    }
+    if other { return true }
+    let rest = a.props
+    while rest.pull() is .Some(prop) {
+        let (x, y) = (a.find(prop, 0) ?? Decl {}, b.find(prop, 0) ?? Decl {})
+        if !same_decl(a, x, b, y) { return true }
+    }
+    false
+}
+
+priv fn note_customs(a: Own, b: Own, mut names: Set) {
+    for d in a.decls {
+        if d.custom == 0 { continue }
+        if b.find(.Color, d.custom) is .Some(y) { if same_decl(a, d, b, y) { continue } }
+        names.put((d.custom & 255).to_u64())
+    }
+}
+
+/// Writes the attributes of an element that count as declarations into `out`, as CSS.
+pub fn read_hints(node: dom.Node, mut out: str) {
+    out.clear()
+    let drawing = node.role is .Svg | .SvgChild
+    let sized = node.role is .Svg || node.tag is "img" | "video" | "iframe" | "embed" | "object"
+    if !drawing && !sized && node.tag != "canvas" { return }
+    for a in node.attrs {
+        if !(sized && a.name is "width" | "height" || drawing && is_drawing_property(a.name)) { continue }
+        // Nothing but one value.
+        if a.value == "" || a.value.contains(";") || a.value.contains("{") || a.value.contains("}") || a.value.contains("!") { continue }
+        out.push(a.name)
+        out.push(":")
+        if a.name == "transform" { push_transform(a.value, mut out) } else { out.push(a.value) }
+        out.push(";")
+    }
+    // Room for the picture before it's there.
+    if node.tag is "img" | "canvas" | "video" {
+        if node.attr("width") is .Some(w) { if node.attr("height") is .Some(h) { if is_count(w) && is_count(h) { out.push("aspect-ratio:auto ${w}/${h};") } } }
+    }
+}
+
+priv fn is_count(text: str) -> bool {
+    let b: [u8] = text
+    for c in b { if c < '0' || c > '9' { return false } }
+    b.len > 0
+}
+
+/// SVG allows a space between the name of a function and its parenthesis.
+priv fn push_transform(value: str, mut out: str) {
+    if !value.contains(" (") { out.push(value); return }
+    out.push(std.text.replace(value, " (", "("))
+}
+
+/// The presentation attributes of SVG, in lower case like all attribute names.
+priv fn is_drawing_property(name: str) -> bool {
+    match name {
+        "fill" | "stroke" | "stroke-width" | "transform" | "opacity" | "color" | "display" | "visibility" | "cursor" | "overflow" | "mask" | "filter" | "clip-path" => true
+        "fill-opacity" | "fill-rule" | "clip-rule" | "stroke-opacity" | "stroke-linecap" | "stroke-linejoin" | "stroke-miterlimit" | "stroke-dasharray" | "stroke-dashoffset" => true
+        "stop-color" | "stop-opacity" | "vector-effect" | "pointer-events" | "text-anchor" | "transform-origin" | "letter-spacing" | "word-spacing" => true
+        "font-family" | "font-size" | "font-weight" | "font-style" | "font-stretch" | "font-variant" | "text-decoration" => true
+        _ => false
+    }
+}

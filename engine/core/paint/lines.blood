@@ -1,0 +1,235 @@
+/// Lines under, over and through text. All the odd rules in here are Chromium's.
+namespace paint
+
+/// One of them. Everything is measured in the text's own pixels, or on screen if the text isn't scaled or turned.
+@derive(Copy) struct TextLine {
+    look: LineLook = .Solid, color: dom.Color = dom.Color {}
+    /// From where to where.
+    x0: f32 = 0.0, x1: f32 = 0.0
+    y: f32 = 0.0, thick: f32 = 1.0
+    /// How far away the second one of two lines is, or a wave.
+    more: f32 = 0.0
+    /// Number of the transform.
+    xform: u32 = 0
+    /// For a shadow of the line: how far away it is, and how blurred.
+    dx: f32 = 0.0, dy: f32 = 0.0, blur: f32 = 0.0
+}
+@derive(Copy, Eq) enum LineLook { Solid, Double, Dashed, Dotted, Wavy }
+
+/// Underline (1), overline (2) and line-through (4), each on top of its shadows. `which` are the ones to draw now.
+fn draw_decorations(d: dom.Doc, source: u32, block: u32, glyphs: [dom.Glyph], run: Run, which: u32, onto: Onto, mut out: Drawing) needs { Atlas, dom.Text } {
+    let n = source
+    while n != dom.NONE {
+        let s = style_of(d, n)
+        let bits = s.decoration & which
+        if bits != 0 && !s.text.size.is_nan() {
+            let k = onto.k
+            let size = s.text.size * k
+            // One that the page has chosen is a whole number of device pixels.
+            let thick = most(match s.decoration_thickness { .Some(t) => nearest(t * k), .None => size / 10.0 }, 1.0)
+            let edge = if s.text.letter_stroke > 0.0 { s.text.letter_stroke_color } else { Option<dom.Color>.None }
+            let color = s.decoration_color ?? edge ?? s.text.letter_fill ?? s.text.color
+            let look = if s.wavy { LineLook.Wavy } else { match s.decoration_style { .Double => LineLook.Double, .Dashed => LineLook.Dashed, .Dotted => LineLook.Dotted, _ => LineLook.Solid } }
+            let straight = onto.only_shifts()
+            if !straight { out.xforms.push(onto.matrix()) }
+            let x = run.x + if straight { onto.x } else { 0.0 }
+            let baseline = run.y + if straight { onto.y } else { 0.0 }
+            // The letters stand on a whole pixel. Lines through and over them count from there, but not those under them.
+            let whole = if straight { snap(baseline) } else { baseline }
+            let line = TextLine { look, color, x0: x, x1: x + run.w, thick, xform: if straight { 0 } else { out.xforms.len().to_u32() } }
+            let ascent = nearest(dom.Text.metrics(s.text.font).ascent * size)
+            if color.a > 0.0 && run.w > 0.0 {
+                let t = Lettering { glyphs, text: d.lines[block.to_u64()].text, run, baseline: whole, shadows: style_of(d, source).text.text_shadow }
+                if bits & 1 != 0 {
+                    let away = match s.underline_offset { .Some(o) => nearest(o * k), .None => most((thick / 2.0).ceil(), 1.0) }
+                    draw_line(TextLine { y: baseline + away, more: thick + 1.0, ..line }, t, onto, mut out)
+                }
+                if bits & 2 != 0 { draw_line(TextLine { y: whole - ascent - thick.floor(), more: -thick - 1.0, ..line }, t, onto, mut out) }
+                // This one goes through the letters.
+                if bits & 4 != 0 { draw_line(TextLine { y: whole - ascent / 3.0 - thick / 2.0, more: if s.wavy { 0.0 } else { thick.floor() + 1.0 }, ..line }, Lettering { glyphs: glyphs[0..0], ..t }, onto, mut out) }
+            }
+        }
+        if n == block { return }
+        n = node_of(d, n).parent
+    }
+}
+
+/// The letters at a line, and what else it has to know about the text.
+struct Lettering { glyphs: [dom.Glyph], text: view str, run: Run, baseline: f32, shadows: [dom.Shadow] }
+
+fn draw_line(l: TextLine, t: Lettering, onto: Onto, mut out: Drawing) needs { Atlas } {
+    let clear = least(l.thick, 13.0)
+    // A dashed line is as thick as the next whole number, and a solid one has only the whole pixels.
+    let width = nearest(l.thick)
+    let middle = (l.y + most(l.thick / 2.0, 0.5)).floor()
+    let swing = 0.5 + (3.0 * l.thick + 0.5).round()
+    // How high the letters may not reach: all of the line but half a pixel at both edges.
+    let (top, bottom) = match l.look {
+        .Solid => (l.y, l.y + l.thick)
+        .Double => (l.y + least(l.more, 0.0), l.y + most(l.more, 0.0) + l.thick)
+        .Dashed | .Dotted => (middle - width / 2.0, middle + width / 2.0)
+        .Wavy => {
+            let reach = swing * 0.288675 + l.thick / 2.0
+            (l.y + l.more + (0.5 - reach).floor(), l.y + l.more + (0.5 + reach).ceil())
+        }
+    }
+    let parts: Vec<Stretch> = []
+    leave_out_letters(l, t, top + 0.5 - t.baseline, bottom - 0.5 - t.baseline, clear, onto, mut parts)
+    // The first shadow in the list is on top.
+    for i in 0..t.shadows.len + 1 {
+        if i == t.shadows.len { draw_parts(l, parts, middle, width, swing, top, bottom, onto, mut out); break }
+        let s = t.shadows[t.shadows.len - 1 - i]
+        if s.color.a > 0.0 { draw_parts(TextLine { color: s.color, dx: s.x * onto.k, dy: s.y * onto.k, blur: s.blur * onto.k * 0.5, ..l }, parts, middle, width, swing, top, bottom, onto, mut out) }
+    }
+}
+
+fn draw_parts(l: TextLine, parts: [Stretch], middle: f32, width: f32, swing: f32, top: f32, bottom: f32, onto: Onto, mut out: Drawing) needs { Atlas } {
+    match l.look {
+        .Solid | .Double => {
+            let count: u32 = if l.look is .Double { 2 } else { 1 }
+            for i in 0..count {
+                let y = snap(l.y + i.to_f32() * l.more)
+                for p in parts { add_bar(l, p.x0, y, p.x1, y + l.thick.floor(), Radii {}, onto, mut out) }
+            }
+        }
+        .Dashed | .Dotted => draw_dashes(l, middle - (width / 2.0).floor(), width, parts, onto, mut out)
+        .Wavy => draw_wave(l, swing, parts, top, bottom, onto, mut out)
+    }
+}
+
+/// A part of a line that no letter is in the way of.
+@derive(Copy, Show) struct Stretch { x0: f32 = 0.0, x1: f32 = 0.0 }
+
+/// `top` and `bottom` count from the baseline. `clear`: what stays free on both sides of a letter.
+fn leave_out_letters(l: TextLine, t: Lettering, top: f32, bottom: f32, clear: f32, onto: Onto, mut parts: Vec<Stretch>) needs { Atlas } {
+    let run = t.run
+    let whole = l.xform == 0
+    let from = l.x0
+    let pen = l.x0
+    for g in t.glyphs {
+        let at = pen + g.dx * onto.k
+        pen += g.advance * onto.k
+        // What was rasterized to draw the letter tells most of them apart.
+        if run.size * onto.m.d <= LARGEST_GLYPH && whole {
+            let slot = Atlas.glyph(g.font, g.id, run.size, 0)
+            let y = slot.top.to_f32() + g.dy * onto.k
+            if slot.h == 0 || y > bottom + 1.0 || y + slot.h.to_f32() < top - 1.0 { continue }
+        }
+        if !may_interrupt(t.text, g.at.to_u64()) { continue }
+        let one = vector.Path.new()
+        Atlas.outline(g.font, g.id, mut one)
+        if run.size <= 0.0 { continue }
+        let .Some((x0, x1)) = one.between((top - g.dy * onto.k) / run.size, (bottom - g.dy * onto.k) / run.size) else { continue }
+        // Pixels are in or out, by their middle.
+        let a = at + x0 * run.size - clear
+        let b = at + x1 * run.size + clear
+        let end = if whole { (a - 0.5).ceil() } else { a }
+        if end > from { parts.push(Stretch { x0: from, x1: least(end, l.x1) }) }
+        from = most(from, if whole { (b - 0.5).ceil() } else { b })
+        if from >= l.x1 { return }
+    }
+    if from < l.x1 { parts.push(Stretch { x0: from, x1: l.x1 }) }
+}
+
+/// Lines go through these: slashes, the underscore, Chinese, Japanese and Korean.
+fn may_interrupt(text: view str, at: u64) -> bool {
+    if at >= text.len() || !text.is_char_boundary(at) { return true }
+    let c = std.text.decode_char(text, at).c
+    !(c == 0x2F || c == 0x5C || c == 0x5F || c >= 0x1100 && c < 0x1200 || c >= 0x2E80 && c < 0xD800 || c >= 0xF900 && c < 0xFB00 || c >= 0xFF00 && c < 0xFFF0 || c >= 0x20000 && c < 0x40000)
+}
+
+fn add_bar(l: TextLine, x0: f32, y0: f32, x1: f32, y1: f32, radii: Radii, onto: Onto, mut out: Drawing) {
+    let blurred = l.blur > 0.0
+    let b = if blurred { Bounds { x0, y0, x1, y1 } } else { Bounds { x0: x0 + l.dx, y0: y0 + l.dy, x1: x1 + l.dx, y1: y1 + l.dy } }
+    let inst = filled(b, radii, l.color)
+    // Its ends may be between two pixels.
+    inst.kind = if blurred { SHADOW } else { BOX }
+    if blurred { inst.a = f4(l.dx, l.dy, l.blur, 0.0) }
+    inst.xform = l.xform
+    let far = l.blur * 3.0
+    let seen = if blurred { Bounds { x0: x0 + l.dx - far, y0: y0 + l.dy - far, x1: x1 + l.dx + far, y1: y1 + l.dy + far }.around(b) } else { b }
+    out.add(inst, if l.xform == 0 { seen } else { seen.through(onto.matrix()) })
+}
+
+fn draw_dashes(l: TextLine, top: f32, width: f32, parts: [Stretch], onto: Onto, mut out: Drawing) {
+    let from = l.x0.floor()
+    let to = l.x1.floor()
+    let length = to - from
+    let round = l.look is .Dotted && width > 3.0
+    let dash = if l.look is .Dotted { width } else if width >= 3.0 { width * 2.0 } else { width * 3.0 }
+    let gap = if l.look is .Dotted || width >= 3.0 { width } else { width * 2.0 }
+    if l.look is .Dashed {
+        if length <= dash * 2.0 { gap = 0.0; dash = length } else if length <= dash * 2.0 + gap {
+            let share = length / (dash * 2.0 + gap)
+            dash *= share
+            gap *= share
+        } else { gap = best_gap(length, dash, gap) }
+    }
+    // A hundredth less, so that the last dot is never lost.
+    if round { gap = if length < width * 2.0 { length } else { best_gap(length, width, width) - 0.01 } }
+    let step = dash + gap
+    if !(step > 0.0) { return }
+    // Nobody sees more of them.
+    let count = least((length / step).ceil(), 10000.0).to_u64()
+    let next: u64 = 0
+    for i in 0..count {
+        let x0 = from + i.to_f32() * step
+        let x1 = if round { x0 + width } else { least(x0 + dash, to) }
+        if round && x1 > to + 0.01 || x1 <= x0 { break }
+        while next < parts.len && parts[next].x1 <= x0 { next += 1 }
+        for p in parts[next..] {
+            if p.x0 >= x1 { break }
+            let a = most(x0, p.x0)
+            let b = least(x1, p.x1)
+            if !round { add_bar(l, a, top, b, top + width, Radii {}, onto, mut out); continue }
+            let r = width / 2.0
+            add_bar(l, x0, top, x1, top + width, Radii { x: all(r), y: all(r) }, onto, mut out)
+            if (a > x0 || b < x1) && l.blur <= 0.0 { cut_last(p, top, top + width, l, onto, mut out) }
+        }
+    }
+}
+
+/// Cuts what was added last to a part of the line.
+fn cut_last(p: Stretch, top: f32, bottom: f32, l: TextLine, onto: Onto, mut out: Drawing) {
+    let inverse = if l.xform == 0 { dom.Affine {} } else { onto.matrix().inverse() ?? dom.Affine {} }
+    out.clips.push(ClipShape { inverse, x: p.x0 + l.dx, y: top + l.dy - 1.0, w: p.x1 - p.x0, h: bottom - top + 2.0 })
+    out.insts[out.insts.len() - 1].clip = out.clips.len().to_u32()
+}
+
+/// The gap that makes a whole number of dashes fit.
+fn best_gap(length: f32, dash: f32, gap: f32) -> f32 {
+    let fewer = ((length + gap) / (dash + gap)).floor()
+    let gaps = fewer - 1.0
+    let wide = (length - fewer * dash) / gaps
+    let narrow = (length - (fewer + 1.0) * dash) / (gaps + 1.0)
+    if gaps < 1.0 { most(narrow, 0.0) } else if narrow <= 0.0 || (wide - gap).abs() < (narrow - gap).abs() { wide } else { narrow }
+}
+
+/// One curve makes a whole period, with control points above and below its middle.
+fn draw_wave(l: TextLine, swing: f32, parts: [Stretch], top: f32, bottom: f32, onto: Onto, mut out: Drawing) needs { Atlas } {
+    let period = 1.0 + 2.0 * (2.0 * l.thick + 0.5).round()
+    let middle = l.y + l.dy + l.more + 0.5
+    for p in parts {
+        // The wave runs on behind the letters.
+        let path = vector.Path.new()
+        let x = l.x0 + l.dx + ((p.x0 - l.x0) / period).floor() * period
+        path.move_to(x, middle)
+        while x < p.x1 + l.dx {
+            path.cubic_to(x + period * 0.5, middle + swing, x + period * 0.5, middle - swing, x + period, middle)
+            x += period
+        }
+        let within = FAR
+        if l.xform == 0 {
+            within.x0 = (p.x0 + l.dx).floor().to_i32()
+            within.x1 = (p.x1 + l.dx).ceil().to_i32()
+        }
+        let mask = vector.Mask.new()
+        vector.stroke(path, vector.Stroke { width: l.thick }, if l.xform == 0 { dom.Affine {} } else { onto.matrix() }, within, mut mask)
+        blur(mut mask, l.blur * size_of(onto.m))
+        let first = out.insts.len()
+        add_mask(mut mask, l.color, 0, !onto.moving, mut out)
+        if out.insts.len() == first || l.blur > 0.0 { continue }
+        cut_last(p, top, bottom, l, onto, mut out)
+        for i in first..out.insts.len() { out.insts[i].clip = out.clips.len().to_u32() }
+    }
+}

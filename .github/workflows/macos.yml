@@ -1,0 +1,49 @@
+# Builds Diastole on macOS and runs all tests there. The Windows version has to be tested on a PC: its engine's tests need a
+# real graphics card and a screen.
+name: macOS
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - machine: macos-26
+            screen: 1920 1080 2 120  # points, pixels for each, and Hz: like a MacBook's
+          - machine: macos-15
+            screen: 1920 1080
+    name: ${{ matrix.machine }}
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 30
+    steps:
+      - name: Get the sources  # by hand, because the repository uses SHA-256
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 25
+      - name: Build
+        run: ./build.sh
+      - name: Make room for the windows
+        run: |
+          build/bin/dia-screen ${{ matrix.screen }} > build/screen.txt 2>&1 &
+          for i in $(seq 40); do grep -q ready build/screen.txt && break; sleep 0.5; done
+          cat build/screen.txt
+          grep -q ready build/screen.txt
+      - name: Test the runtime
+        run: node tests/runtime/run.mjs
+      - name: Test the kit
+        if: always()
+        working-directory: kit
+        run: npm test

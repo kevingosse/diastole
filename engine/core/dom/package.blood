@@ -1,0 +1,2 @@
+/// `dom`: the document, computed styles, layout results and platform services shared by every engine package.
+Package { name: "dom", src: ".", caps: [] }

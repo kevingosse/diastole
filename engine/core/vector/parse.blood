@@ -1,0 +1,267 @@
+/// SVG path data, read by the same rules as Chromium: whatever comes before the first mistake counts.
+namespace vector
+
+pub fn Path.parse(d: str) -> Path {
+    let p = Path {}
+    Path.parse_into(d, mut p)
+    p
+}
+
+/// Like `parse`, but replaces what is in `out` and keeps its memory.
+pub fn Path.parse_into(d: str, mut out: Path) {
+    out.clear()
+    let text: [u8] = d
+    let at: u64 = 0
+    let command: u8 = 0
+    // The control point that S or T continue from, when the last segment was of the same kind.
+    let smooth: Smooth = .No
+    while true {
+        skip_spaces(text, mut at)
+        if at >= text.len { return }
+        let next = text[at]
+        if next | 0x20 >= 'a' && next | 0x20 <= 'z' {
+            if command == 0 && next != 'M' && next != 'm' { return }
+            command = next
+            at += 1
+        } else {
+            // More numbers repeat the command. After a move they mean lines.
+            match command {
+                0 | 'z' | 'Z' => return
+                'm' => command = 'l'
+                'M' => command = 'L'
+                _ => {}
+            }
+        }
+        let relative = command >= 'a'
+        let ox = if relative { out.x } else { 0.0 }
+        let oy = if relative { out.y } else { 0.0 }
+        let after: Smooth = .No
+        match command | 0x20 {
+            'z' => out.close()
+            'm' => {
+                let .Some(x) = number(text, mut at) else { return }
+                let .Some(y) = number(text, mut at) else { return }
+                if !both_finite(ox + x, oy + y) { return }
+                out.move_to(ox + x, oy + y)
+            }
+            'l' => {
+                let .Some(x) = number(text, mut at) else { return }
+                let .Some(y) = number(text, mut at) else { return }
+                out.line_to(ox + x, oy + y)
+            }
+            'h' => {
+                let .Some(x) = number(text, mut at) else { return }
+                let y = out.y
+                out.line_to(ox + x, y)
+            }
+            'v' => {
+                let .Some(y) = number(text, mut at) else { return }
+                let x = out.x
+                out.line_to(x, oy + y)
+            }
+            'c' | 's' => {
+                let ax = out.x
+                let ay = out.y
+                if command | 0x20 == 'c' {
+                    let .Some(x) = number(text, mut at) else { return }
+                    let .Some(y) = number(text, mut at) else { return }
+                    ax = ox + x
+                    ay = oy + y
+                } else if smooth is .Cubic(x, y) {
+                    ax = 2.0 * ax - x
+                    ay = 2.0 * ay - y
+                }
+                let .Some(bx) = number(text, mut at) else { return }
+                let .Some(by) = number(text, mut at) else { return }
+                let .Some(x) = number(text, mut at) else { return }
+                let .Some(y) = number(text, mut at) else { return }
+                out.cubic_to(ax, ay, ox + bx, oy + by, ox + x, oy + y)
+                after = .Cubic(ox + bx, oy + by)
+            }
+            'q' | 't' => {
+                let cx = out.x
+                let cy = out.y
+                if command | 0x20 == 'q' {
+                    let .Some(x) = number(text, mut at) else { return }
+                    let .Some(y) = number(text, mut at) else { return }
+                    cx = ox + x
+                    cy = oy + y
+                } else if smooth is .Quad(x, y) {
+                    cx = 2.0 * cx - x
+                    cy = 2.0 * cy - y
+                }
+                let .Some(x) = number(text, mut at) else { return }
+                let .Some(y) = number(text, mut at) else { return }
+                out.quad_to(cx, cy, ox + x, oy + y)
+                after = .Quad(cx, cy)
+            }
+            'a' => {
+                let .Some(rx) = number(text, mut at) else { return }
+                let .Some(ry) = number(text, mut at) else { return }
+                let .Some(degrees) = number(text, mut at) else { return }
+                let .Some(large) = flag(text, mut at) else { return }
+                let .Some(clockwise) = flag(text, mut at) else { return }
+                let .Some(x) = number(text, mut at) else { return }
+                let .Some(y) = number(text, mut at) else { return }
+                out.svg_arc(rx, ry, degrees, large, clockwise, ox + x, oy + y)
+            }
+            _ => return
+        }
+        smooth = after
+    }
+}
+
+@derive(Copy) priv enum Smooth { No, Cubic(f32, f32), Quad(f32, f32) }
+
+@inline priv fn skip_spaces(text: [u8], mut at: u64) {
+    while at < text.len && (text[at] == ' ' || text[at] == '\n' || text[at] == '\t' || text[at] == '\r' || text[at] == 0x0c) { at += 1 }
+}
+
+/// Spaces with at most one comma among them.
+@inline priv fn skip_separator(text: [u8], mut at: u64) {
+    skip_spaces(text, mut at)
+    if at < text.len && text[at] == ',' {
+        at += 1
+        skip_spaces(text, mut at)
+    }
+}
+
+/// The flags of an arc are a single character each, so nothing needs to separate them.
+priv fn flag(text: [u8], mut at: u64) -> Option<bool> {
+    if at >= text.len || (text[at] != '0' && text[at] != '1') { return .None }
+    let set = text[at] == '1'
+    at += 1
+    skip_separator(text, mut at)
+    .Some(set)
+}
+
+@inline(always) priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Digits that fit a u64 for sure. More make no difference.
+priv const MOST_DIGITS: u64 = 18
+
+/// A number and the separator after it. Fails for numbers that don't fit an f32.
+@overflow(wrap)
+priv fn number(text: [u8], mut at: u64) -> Option<f32> {
+    skip_spaces(text, mut at)
+    let k = at
+    let negative = k < text.len && text[k] == '-'
+    if k < text.len && (text[k] == '-' || text[k] == '+') { k += 1 }
+    let digits: u64 = 0
+    // Digits that count, without leading zeros.
+    let used: u64 = 0
+    let scale: i64 = 0
+    let from = k
+    while k < text.len && is_digit(text[k]) {
+        if used < MOST_DIGITS {
+            digits = digits * 10 + (text[k] - '0').to_u64()
+            if digits != 0 { used += 1 }
+        } else {
+            scale += 1
+        }
+        k += 1
+    }
+    let any = k > from
+    if k < text.len && text[k] == '.' {
+        k += 1
+        if k >= text.len || !is_digit(text[k]) { return .None }
+        any = true
+        while k < text.len && is_digit(text[k]) {
+            if used < MOST_DIGITS {
+                digits = digits * 10 + (text[k] - '0').to_u64()
+                if digits != 0 { used += 1 }
+                scale -= 1
+            }
+            k += 1
+        }
+    }
+    if !any { return .None }
+    // An exponent can't save digits that are too large without it.
+    if scale > 0 && !times_power_of_ten(digits.to_f64(), scale).to_f32().is_finite() { return .None }
+    // Units like em and ex are not exponents.
+    if k + 1 < text.len && text[k] | 0x20 == 'e' && text[k + 1] != 'x' && text[k + 1] != 'm' {
+        k += 1
+        let shrink = text[k] == '-'
+        if text[k] == '-' || text[k] == '+' { k += 1 }
+        if k >= text.len || !is_digit(text[k]) { return .None }
+        let exponent: i64 = 0
+        while k < text.len && is_digit(text[k]) {
+            if exponent < 1000 { exponent = exponent * 10 + (text[k] - '0').to_i64() }
+            k += 1
+        }
+        if exponent > 38 && !shrink { return .None }
+        scale += if shrink { -exponent } else { exponent }
+    }
+    let value = digits.to_f64()
+    if digits != 0 && scale != 0 { value = times_power_of_ten(value, scale) }
+    let small = (if negative { -value } else { value }).to_f32()
+    if !small.is_finite() { return .None }
+    at = k
+    skip_separator(text, mut at)
+    .Some(small)
+}
+
+priv fn times_power_of_ten(value: f64, power: i64) -> f64 {
+    let v = value
+    let left = power.abs()
+    // Beyond this the result is 0 or infinite anyway.
+    if left > 400 { left = 400 }
+    let base: f64 = 10.0
+    let factor: f64 = 1.0
+    while left > 0 {
+        if left & 1 == 1 { factor *= base }
+        base *= base
+        left = left >> 1
+    }
+    if power < 0 { v / factor } else { v * factor }
+}
+
+/// An arc given by its end points, as in SVG. Radii that are too small grow until they fit.
+priv fn Path.svg_arc(mut p: Path, rx: f32, ry: f32, degrees: f32, large: bool, clockwise: bool, x: f32, y: f32) {
+    if !both_finite(x, y) { return }
+    let x0 = p.x.to_f64()
+    let y0 = p.y.to_f64()
+    need_subpath(mut p, x0.to_f32(), y0.to_f32())
+    let wide = rx.to_f64().abs()
+    let high = ry.to_f64().abs()
+    if wide == 0.0 || high == 0.0 || (p.x == x && p.y == y) {
+        add_line(mut p, x, y)
+        return
+    }
+    let (sin, cos) = (degrees.to_f64() * (std.f64.PI / 180.0)).sin_cos()
+    // Half the way from the end to the start, on a unit circle instead of the ellipse.
+    let hx = (x0 - x.to_f64()) * 0.5
+    let hy = (y0 - y.to_f64()) * 0.5
+    let ux = (cos * hx + sin * hy) / wide
+    let uy = (cos * hy - sin * hx) / high
+    let square = ux * ux + uy * uy
+    if !square.is_finite() || square == 0.0 {
+        add_line(mut p, x, y)
+        return
+    }
+    let away = 0.0
+    if square > 1.0 {
+        let grow = square.sqrt()
+        wide *= grow
+        high *= grow
+        ux /= grow
+        uy /= grow
+    } else {
+        away = ((1.0 - square) / square).sqrt()
+    }
+    if large == clockwise { away = -away }
+    // The centre of that circle, seen from the middle between start and end.
+    let cx = away * uy
+    let cy = -away * ux
+    let from = (uy - cy).atan2(ux - cx)
+    let sweep = (-uy - cy).atan2(-ux - cx) - from
+    if clockwise && sweep < 0.0 { sweep += std.f64.TAU }
+    if !clockwise && sweep > 0.0 { sweep -= std.f64.TAU }
+    let arc = Arc {
+        cx: ((x0 + x.to_f64()) * 0.5 + cos * wide * cx - sin * high * cy).to_f32()
+        cy: ((y0 + y.to_f64()) * 0.5 + sin * wide * cx + cos * high * cy).to_f32()
+        ux: (wide * cos).to_f32(), uy: (wide * sin).to_f32(), vx: (-high * sin).to_f32(), vy: (high * cos).to_f32()
+        start: from.to_f32(), sweep: sweep.to_f32()
+    }
+    add_arc(mut p, arc, x, y)
+}

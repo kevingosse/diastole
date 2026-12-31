@@ -1,0 +1,449 @@
+namespace layout
+
+// Turns the CSS text in a fixture into `dom.Style`. Only what Chromium writes for computed values is understood.
+
+struct Reader { text: str = "", at: u64 = 0 }
+
+fn Reader.peek(r: Reader) -> u8 { if r.at < r.text.len() { std.text.byte(r.text, r.at) } else { 0 } }
+fn Reader.skip(mut r: Reader) { while r.peek() == 32 { r.at += 1 } }
+fn Reader.take(mut r: Reader, c: u8) -> bool {
+    r.skip()
+    if r.peek() != c { return false }
+    r.at += 1
+    true
+}
+fn Reader.done(mut r: Reader) -> bool { r.skip(); r.at >= r.text.len() }
+
+/// A name, or "" when there is none here.
+fn Reader.word(mut r: Reader) -> str {
+    r.skip()
+    let from = r.at
+    loop {
+        let c = r.peek()
+        if !(c >= 97 && c <= 122 || c >= 65 && c <= 90 || c == 45 || c == 95 || c >= 128 || r.at > from && c >= 48 && c <= 57) { break }
+        r.at += 1
+    }
+    r.text[from..r.at].clone()
+}
+
+fn Reader.number(mut r: Reader) -> Option<f64> {
+    r.skip()
+    let from = r.at
+    let sign: f64 = 1.0
+    if r.peek() == 45 { sign = -1.0; r.at += 1 } else if r.peek() == 43 { r.at += 1 }
+    let v: f64 = 0.0
+    let scale: f64 = 0.0
+    let any = false
+    loop {
+        let c = r.peek()
+        if c == 46 && scale == 0.0 { scale = 1.0 }
+        else if c >= 48 && c <= 57 { v = v * 10.0 + (c - 48).to_f64(); scale *= 10.0; any = true }
+        else { break }
+        r.at += 1
+    }
+    if !any { r.at = from; return .None }
+    if scale > 0.0 { v /= scale }
+    // 1e+06
+    if r.peek() == 101 && r.at + 1 < r.text.len() {
+        let next = std.text.byte(r.text, r.at + 1)
+        if next == 43 || next == 45 || next >= 48 && next <= 57 {
+            r.at += if next >= 48 { 1 } else { 2 }
+            let e: u32 = 0
+            while r.peek() >= 48 && r.peek() <= 57 { e = e * 10 + (r.peek() - 48).to_u32(); r.at += 1 }
+            for _ in 0..e { if next == 45 { v /= 10.0 } else { v *= 10.0 } }
+        }
+    }
+    .Some(sign * v)
+}
+
+/// Something in a calc(): a number, or a length.
+@derive(Copy) struct Term { len: dom.Len = dom.Len {}, plain: bool = false }
+
+fn leaf(mut exprs: Vec<dom.Expr>, l: dom.Len) -> u32 {
+    if l.expr != 0 { return l.expr }
+    exprs.push(.Leaf(l))
+    exprs.len().to_u32()
+}
+
+fn Reader.term(mut r: Reader, mut exprs: Vec<dom.Expr>) -> Term {
+    if r.take(40) { let t = r.sum(mut exprs); let _ = r.take(41); return t }
+    if r.number() is .Some(v) {
+        if r.peek() == 37 { r.at += 1; return Term { len: dom.Len { pct: (v / 100.0).to_f32() } } }
+        let unit = r.word()
+        return Term { len: dom.Len { px: v.to_f32() }, plain: unit == "" }
+    }
+    let name = r.word()
+    if name == "infinity" { return Term { len: dom.Len { px: 1000000000000.0 }, plain: true } }
+    if !r.take(40) { r.at += 1; return Term {} }
+    let first = r.sum(mut exprs)
+    if name == "calc" { let _ = r.take(41); return first }
+    let parts: Vec<Term> = [first]
+    while r.take(44) { parts.push(r.sum(mut exprs)) }
+    let _ = r.take(41)
+    if name == "clamp" && parts.len() == 3 {
+        let low = parts[0]
+        let inner = pick(mut exprs, parts[1], parts[2], false)
+        return pick(mut exprs, low, inner, true)
+    }
+    let out = parts[0]
+    for k in 1..parts.len() { out = pick(mut exprs, out, parts[k], name == "max") }
+    out
+}
+
+/// max(a, b) or min(a, b).
+fn pick(mut exprs: Vec<dom.Expr>, a: Term, b: Term, largest: bool) -> Term {
+    if a.len.expr == 0 && b.len.expr == 0 && a.len.pct == 0.0 && b.len.pct == 0.0 { return if (a.len.px > b.len.px) == largest { a } else { b } }
+    let x = leaf(mut exprs, a.len)
+    let y = leaf(mut exprs, b.len)
+    exprs.push(if largest { .Max(x, y) } else { .Min(x, y) })
+    Term { len: dom.Len { expr: exprs.len().to_u32() } }
+}
+
+fn scaled(mut exprs: Vec<dom.Expr>, t: Term, by: f32) -> Term {
+    if t.len.expr == 0 { return Term { len: dom.Len { px: t.len.px * by, pct: t.len.pct * by }, plain: t.plain } }
+    exprs.push(.Scale(t.len.expr, by))
+    Term { len: dom.Len { expr: exprs.len().to_u32() } }
+}
+
+fn Reader.product(mut r: Reader, mut exprs: Vec<dom.Expr>) -> Term {
+    let a = r.term(mut exprs)
+    loop {
+        if r.take(42) {
+            let b = r.term(mut exprs)
+            a = if b.plain { scaled(mut exprs, a, b.len.px) } else { scaled(mut exprs, b, a.len.px) }
+        }
+        else if r.take(47) { let b = r.term(mut exprs); a = scaled(mut exprs, a, 1.0 / b.len.px) }
+        else { return a }
+    }
+}
+
+fn Reader.sum(mut r: Reader, mut exprs: Vec<dom.Expr>) -> Term {
+    let a = r.product(mut exprs)
+    loop {
+        let minus = false
+        if r.take(45) { minus = true } else if !r.take(43) { return a }
+        let b = r.product(mut exprs)
+        if minus { b = scaled(mut exprs, b, -1.0) }
+        if a.len.expr == 0 && b.len.expr == 0 { a = Term { len: dom.Len { px: a.len.px + b.len.px, pct: a.len.pct + b.len.pct }, plain: a.plain && b.plain }; continue }
+        let x = leaf(mut exprs, a.len)
+        let y = leaf(mut exprs, b.len)
+        exprs.push(.Add(x, y))
+        a = Term { len: dom.Len { expr: exprs.len().to_u32() } }
+    }
+}
+
+fn len_of(mut s: dom.Style, text: str) -> dom.Len {
+    let r = Reader { text: text.clone() }
+    let t = r.sum(mut s.exprs)
+    // `0%` is a percentage, too.
+    if t.len.expr == 0 && t.len.px == 0.0 && t.len.pct == 0.0 && std.text.contains(text, "%") { return dom.Len { pct: 0.0000000001 } }
+    t.len
+}
+
+fn size_of(mut s: dom.Style, text: str) -> dom.Size {
+    if text == "auto" { return .Auto }
+    if text == "none" { return .None }
+    if text == "min-content" { return .MinContent }
+    if text == "max-content" || text == "content" { return .MaxContent }
+    if text == "fit-content" { return .FitContent }
+    if text == "stretch" || text == "-webkit-fill-available" { return .Stretch }
+    .Fixed(len_of(mut s, text))
+}
+
+fn number_in(text: str) -> f32 {
+    let r = Reader { text: text.clone() }
+    (r.number() ?? 0.0).to_f32()
+}
+
+fn align_from(text: str) -> dom.Align {
+    let t = text.clone()
+    for word in ["safe ", "unsafe ", "first ", "last ", "legacy "] { if std.text.starts_with(t, word) { t = t[word.len()..t.len()].clone() } }
+    if t == "auto" { return .Auto }
+    if t == "start" || t == "self-start" || t == "left" { return .Start }
+    if t == "end" || t == "self-end" || t == "right" { return .End }
+    if t == "center" || t == "anchor-center" { return .Center }
+    if t == "stretch" { return .Stretch }
+    if t == "baseline" { return .Baseline }
+    if t == "flex-start" { return .FlexStart }
+    if t == "flex-end" { return .FlexEnd }
+    if t == "space-between" { return .SpaceBetween }
+    if t == "space-around" { return .SpaceAround }
+    if t == "space-evenly" { return .SpaceEvenly }
+    .Normal
+}
+
+fn Reader.breadth(mut r: Reader, mut exprs: Vec<dom.Expr>) -> dom.Breadth {
+    let from = r.at
+    let name = r.word()
+    if name == "auto" { return .Auto }
+    if name == "min-content" { return .MinContent }
+    if name == "max-content" { return .MaxContent }
+    if name == "fit-content" { let _ = r.take(40); let t = r.sum(mut exprs); let _ = r.take(41); return .FitContent(t.len) }
+    r.at = from
+    let v = r.number()
+    if v is .Some(x) { if r.peek() == 102 { r.at += 2; return .Fr(x.to_f32()) } }
+    r.at = from
+    let zero = r.at
+    let t = r.sum(mut exprs)
+    if t.len.expr == 0 && t.len.px == 0.0 && t.len.pct == 0.0 && std.text.contains(r.text[zero..r.at].clone(), "%") { return .Fixed(dom.Len { pct: 0.0000000001 }) }
+    .Fixed(t.len)
+}
+
+fn Reader.track(mut r: Reader, mut exprs: Vec<dom.Expr>) -> dom.Track {
+    r.skip()
+    let from = r.at
+    if r.word() == "minmax" {
+        let _ = r.take(40)
+        let low = r.breadth(mut exprs)
+        let _ = r.take(44)
+        let high = r.breadth(mut exprs)
+        let _ = r.take(41)
+        return dom.Track { min: if low is .Fr(_) { .Auto } else { low }, max: high }
+    }
+    r.at = from
+    let b = r.breadth(mut exprs)
+    match b { .Fr(_) | .FitContent(_) => dom.Track { min: .Auto, max: b }, _ => dom.Track { min: b, max: b } }
+}
+
+/// `end`: the byte that ends the list, 0 for the end of the text.
+fn Reader.tracks(mut r: Reader, mut exprs: Vec<dom.Expr>, end: u8) -> Vec<dom.TrackItem> {
+    let out: Vec<dom.TrackItem> = []
+    loop {
+        r.skip()
+        if r.at >= r.text.len() || end != 0 && r.peek() == end { return out }
+        let from = r.at
+        if r.take(91) {
+            let names: Vec<str> = []
+            while !r.take(93) { let w = r.word(); if w == "" { r.at += 1 } else { names.push(w) } }
+            out.push(.Names(names))
+            continue
+        }
+        let word = r.word()
+        if word == "none" { return out }
+        if word == "repeat" {
+            let _ = r.take(40)
+            let count = r.number()
+            let how = if count is .None { r.word() } else { "" }
+            let _ = r.take(44)
+            let inner = r.tracks(mut exprs, 41)
+            let _ = r.take(41)
+            if count is .Some(n) { for _ in 0..n.to_u64() { for t in inner { out.push(t.clone()) } } }
+            else { out.push(.Repeat { fit: how == "auto-fit", tracks: inner }) }
+            continue
+        }
+        r.at = from
+        out.push(.One(r.track(mut exprs)))
+        if r.at == from { r.at += 1 }
+    }
+}
+
+fn areas_of(text: str) -> Vec<dom.GridArea> {
+    let out: Vec<dom.GridArea> = []
+    if text == "none" { return out }
+    let row: u32 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if std.text.byte(text, at) != 34 { at += 1; continue }
+        let end = at + 1
+        while std.text.byte(text, end) != 34 { end += 1 }
+        let column: u32 = 0
+        let names = std.text.split_whitespace(text[at + 1..end])
+        for name in names {
+            if std.text.byte(name, 0) != 46 {
+                let known_area = false
+                for k in 0..out.len() {
+                    if out[k].name == name {
+                        out[k].rows = row - out[k].row + 1
+                        if column >= out[k].column + out[k].columns { out[k].columns = column - out[k].column + 1 }
+                        known_area = true
+                    }
+                }
+                if !known_area { out.push(dom.GridArea { name: name.clone(), row, column }) }
+            }
+            column += 1
+        }
+        row += 1
+        at = end + 1
+    }
+    out
+}
+
+fn line_from(text: str) -> dom.GridLine {
+    if text == "auto" { return .Auto }
+    let span = false
+    let number: i32 = 0
+    let name = ""
+    let words = std.text.split_whitespace(text)
+    for w in words {
+        if w == "span" { span = true; continue }
+        let r = Reader { text: w.clone() }
+        if r.number() is .Some(n) { number = n.to_i32() } else { name = w.clone() }
+    }
+    if span { if name == "" { .Span(if number > 0 { number.to_u32() } else { 1 }) } else { .SpanNamed(name, if number > 0 { number.to_u32() } else { 1 }) } }
+    else if name == "" { .Line(number) } else { .Named(name, number) }
+}
+
+fn border_from(text: str) -> dom.Border { let w = number_in(text); if w > 0.0 { dom.Border { width: w, style: .Solid } } else { dom.Border {} } }
+
+fn overflow_from(text: str) -> dom.Overflow {
+    if text == "hidden" { .Hidden } else if text == "clip" { .Clip } else if text == "auto" { .Auto } else if text == "scroll" { .Scroll } else { .Visible }
+}
+
+/// White space is three properties in Chromium.
+@derive(Copy) struct Spaces { preserve: u32 = 0, no_wrap: bool = false }
+
+fn white_space_from(w: Spaces) -> dom.WhiteSpace {
+    if w.preserve == 1 { if w.no_wrap { .Pre } else { .PreWrap } }
+    else if w.preserve == 2 { .PreLine } else if w.preserve == 3 { .BreakSpaces }
+    else if w.no_wrap { .NoWrap } else { .Normal }
+}
+
+fn set_property(mut s: dom.Style, mut w: Spaces, name: str, v: str) {
+    if name == "display" {
+        s.display = if v == "none" { .None } else if v == "contents" { .Contents } else if v == "block" { .Block } else if v == "flow-root" || v == "-webkit-box" { .FlowRoot }
+            else if v == "inline-block" || v == "-webkit-inline-box" { .InlineBlock } else if v == "flex" { .Flex } else if v == "inline-flex" { .InlineFlex }
+            else if v == "grid" { .Grid } else if v == "inline-grid" { .InlineGrid } else { .Inline }
+    }
+    else if name == "position" { s.position = if v == "relative" { .Relative } else if v == "absolute" { .Absolute } else if v == "fixed" { .Fixed } else if v == "sticky" { .Sticky } else { .Static } }
+    else if name == "box-sizing" { s.border_box = v == "border-box" }
+    else if name == "top" { s.top = size_of(mut s, v) }
+    else if name == "right" { s.right = size_of(mut s, v) }
+    else if name == "bottom" { s.bottom = size_of(mut s, v) }
+    else if name == "left" { s.left = size_of(mut s, v) }
+    else if name == "width" { s.width = size_of(mut s, v) }
+    else if name == "height" { s.height = size_of(mut s, v) }
+    else if name == "min-width" { s.min_width = size_of(mut s, v) }
+    else if name == "min-height" { s.min_height = size_of(mut s, v) }
+    else if name == "max-width" { s.max_width = size_of(mut s, v) }
+    else if name == "max-height" { s.max_height = size_of(mut s, v) }
+    else if name == "aspect-ratio" {
+        s.ratio_auto = std.text.contains(v, "auto")
+        let r = Reader { text: v.clone() }
+        if s.ratio_auto { let _ = r.word() }
+        if r.number() is .Some(a) {
+            let b: f64 = 1.0
+            if r.take(47) { b = r.number() ?? 1.0 }
+            if a > 0.0 && b > 0.0 { s.ratio = .Some((a / b).to_f32()) }
+        }
+    }
+    else if name == "margin-top" { s.margin_top = size_of(mut s, v) }
+    else if name == "margin-right" { s.margin_right = size_of(mut s, v) }
+    else if name == "margin-bottom" { s.margin_bottom = size_of(mut s, v) }
+    else if name == "margin-left" { s.margin_left = size_of(mut s, v) }
+    else if name == "padding-top" { s.padding_top = len_of(mut s, v) }
+    else if name == "padding-right" { s.padding_right = len_of(mut s, v) }
+    else if name == "padding-bottom" { s.padding_bottom = len_of(mut s, v) }
+    else if name == "padding-left" { s.padding_left = len_of(mut s, v) }
+    else if name == "border-top-width" { s.border_top = border_from(v) }
+    else if name == "border-right-width" { s.border_right = border_from(v) }
+    else if name == "border-bottom-width" { s.border_bottom = border_from(v) }
+    else if name == "border-left-width" { s.border_left = border_from(v) }
+    else if name == "overflow-x" { s.overflow_x = overflow_from(v) }
+    else if name == "overflow-y" { s.overflow_y = overflow_from(v) }
+    else if name == "scrollbar-width" {
+        s.scrollbar_hidden = v == "none"
+        s.scrollbar_thin = v == "thin"
+        s.scrollbar_standard = true
+        s.scrollbar_w = if v == "none" { 0.0 } else { 10.0 }
+        s.scrollbar_h = s.scrollbar_w
+    }
+    else if name == "scrollbar-color" {
+        s.scrollbar_standard = true
+        if !s.scrollbar_hidden && !s.scrollbar_thin { s.scrollbar_w = 15.0; s.scrollbar_h = 15.0 }
+    }
+    // What ::-webkit-scrollbar says.
+    else if name == "--bar-w" { if !s.scrollbar_standard { s.scrollbar_w = number_in(v) } }
+    else if name == "--bar-h" { if !s.scrollbar_standard { s.scrollbar_h = number_in(v) } }
+    else if name == "scrollbar-gutter" { s.scrollbar_stable = std.text.starts_with(v, "stable") }
+    else if name == "container-type" { s.container = if v == "size" { 2 } else if v == "inline-size" { 1 } else { 0 } }
+    else if name == "order" { s.order = number_in(v).to_i32() }
+    else if name == "flex-direction" { s.direction = if v == "row-reverse" { .RowReverse } else if v == "column" { .Column } else if v == "column-reverse" { .ColumnReverse } else { .Row } }
+    else if name == "flex-wrap" { s.wrap = if v == "wrap" { .Wrap } else if v == "wrap-reverse" { .WrapReverse } else { .NoWrap } }
+    else if name == "flex-grow" { s.grow = number_in(v) }
+    else if name == "flex-shrink" { s.shrink = number_in(v) }
+    else if name == "flex-basis" { s.basis = size_of(mut s, v) }
+    else if name == "align-items" { s.align_items = align_from(v) }
+    else if name == "align-self" { s.align_self = align_from(v) }
+    else if name == "align-content" { s.align_content = align_from(v) }
+    else if name == "justify-items" { s.justify_items = align_from(v) }
+    else if name == "justify-self" { s.justify_self = align_from(v) }
+    else if name == "justify-content" { s.justify_content = align_from(v) }
+    else if name == "row-gap" { s.row_gap = len_of(mut s, v) }
+    else if name == "column-gap" { s.column_gap = len_of(mut s, v) }
+    else if name == "grid-template-columns" { let r = Reader { text: v.clone() }; s.columns = r.tracks(mut s.exprs, 0) }
+    else if name == "grid-template-rows" { let r = Reader { text: v.clone() }; s.rows = r.tracks(mut s.exprs, 0) }
+    else if name == "grid-template-areas" { s.areas = areas_of(v) }
+    else if name == "grid-auto-columns" || name == "grid-auto-rows" {
+        let r = Reader { text: v.clone() }
+        let tracks: Vec<dom.Track> = []
+        for t in r.tracks(mut s.exprs, 0) { if t is .One(k) { tracks.push(k) } }
+        if name == "grid-auto-columns" { s.auto_columns = move tracks } else { s.auto_rows = move tracks }
+    }
+    else if name == "grid-auto-flow" { s.flow_column = std.text.contains(v, "column"); s.flow_dense = std.text.contains(v, "dense") }
+    else if name == "grid-column-start" { s.column_start = line_from(v) }
+    else if name == "grid-column-end" { s.column_end = line_from(v) }
+    else if name == "grid-row-start" { s.row_start = line_from(v) }
+    else if name == "grid-row-end" { s.row_end = line_from(v) }
+    else if name == "vertical-align" {
+        s.vertical_align = if v == "top" { .Top } else if v == "bottom" { .Bottom } else if v == "middle" { .Middle } else if v == "text-top" { .TextTop } else if v == "text-bottom" { .TextBottom }
+            else if v == "sub" { .Sub } else if v == "super" { .Super }
+            else if v == "baseline" { .Baseline } else { let len = len_of(mut s, v); .Shift(len.px + len.pct * line_height_px(s.text)) }
+    }
+    else if name == "text-overflow" { s.ellipsis = v == "ellipsis" }
+    else if name == "-webkit-line-clamp" { s.line_clamp = number_in(v).to_u32() }
+    else if name == "font-size" { s.text.size = number_in(v) }
+    else if name == "line-height" { s.text.line_height = if v == "normal" { .Normal } else if std.text.contains(v, "px") { .Px(number_in(v)) } else { .Number(number_in(v)) } }
+    else if name == "letter-spacing" { s.text.letter_spacing = if v == "normal" { 0.0 } else { number_in(v) } }
+    else if name == "word-spacing" { s.text.word_spacing = number_in(v) }
+    else if name == "text-indent" { s.text.indent = len_of(mut s, v) }
+    else if name == "text-align" { s.text.align = if v == "center" || v == "-webkit-center" { .Center } else if v == "right" { .Right } else if v == "left" { .Left } else if v == "end" { .End } else if v == "justify" { .Justify } else { .Start } }
+    else if name == "text-transform" { s.text.transform = if v == "uppercase" { .Uppercase } else if v == "lowercase" { .Lowercase } else if v == "capitalize" { .Capitalize } else { .None } }
+    else if name == "white-space-collapse" { w.preserve = if v == "preserve" { 1 } else if v == "preserve-breaks" { 2 } else if v == "break-spaces" { 3 } else { 0 } }
+    else if name == "text-wrap-mode" { w.no_wrap = v == "nowrap" }
+    else if name == "text-wrap-style" { s.text.text_wrap = if v == "balance" { .Balance } else if v == "pretty" { .Pretty } else { .Wrap } }
+    else if name == "word-break" { s.text.word_break = if v == "break-all" { .BreakAll } else if v == "keep-all" { .KeepAll } else if v == "break-word" { .BreakWord } else { .Normal } }
+    else if name == "overflow-wrap" { s.text.overflow_wrap = if v == "break-word" { .BreakWord } else if v == "anywhere" { .Anywhere } else { .Normal } }
+    else if name == "tab-size" { s.text.tab_size = number_in(v) }
+    else if name == "transform" { s.transforms.push(.Translate(dom.Len {}, dom.Len {}, 0.0)) }
+    else if name == "field-sizing" { s.field_content = v == "content" }
+    else if name == "appearance" { s.native_look = v != "none"; s.bare = !s.native_look }
+    else if name == "transform-style" { s.keeps_3d = v == "preserve-3d" }
+    else if name == "backface-visibility" { s.backface_hidden = v == "hidden" }
+}
+
+/// Ahem's own line height is one em.
+fn line_height_px(t: dom.Inherited) -> f32 { match t.line_height { .Normal => t.size, .Number(n) => n * t.size, .Px(p) => p } }
+
+fn read_style(text: str) -> dom.Style {
+    let s = dom.Style { text: dom.Inherited { font: 1 }, native_look: false }
+    let w = Spaces {}
+    let align = ""
+    let parts = std.text.split(text, ";")
+    for part in parts {
+        let at: u64 = 0
+        while at < part.len() && std.text.byte(part, at) != 58 { at += 1 }
+        if at >= part.len() { continue }
+        let name = part[0..at].clone()
+        let value = part[at + 1..part.len()].clone()
+        // Its percentages need the line height.
+        if name == "vertical-align" { align = value } else { set_property(mut s, mut w, name, value) }
+    }
+    if align != "" { set_property(mut s, mut w, "vertical-align", align) }
+    s.text.white_space = white_space_from(w)
+    if w.no_wrap && w.preserve > 1 { s.text.text_wrap = .NoWrap }
+    s
+}
+
+test "computed values are read" {
+    let s = read_style("width:calc(50% + 10px);min-width:min(100%, 280px);margin-left:auto;grid-template-columns:repeat(2, minmax(0px, 1fr)) [end] auto;grid-template-areas:\"a a b\" \"a a .\"")
+    let .Fixed(w) = s.width else { assert false; return }
+    assert s.resolve(w, 200.0) == 110.0
+    let .Fixed(m) = s.min_width else { assert false; return }
+    assert s.resolve(m, 200.0) == 200.0
+    assert s.resolve(m, 400.0) == 280.0
+    assert s.margin_left == .Auto
+    assert s.columns.len() == 4
+    assert s.areas.len() == 2
+    assert s.areas[0].rows == 2
+    assert s.areas[0].columns == 2
+}

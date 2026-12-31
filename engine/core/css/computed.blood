@@ -1,0 +1,266 @@
+/// Styles as text, for getComputedStyle.
+namespace css
+
+/// The value of a property as a script sees it, "" for names that mean nothing here. Sizes come from the last layout.
+/// Knows what Svelte's transitions ask for and other plain values, and every custom property.
+pub fn Engine.computed(e: Engine, d: dom.Doc, node: u32, property: str) -> str {
+    let at = node.to_u64()
+    if at >= e.entries.len() || at >= d.nodes.len() || !e.entries[at].styled { return "" }
+    let out = ""
+    if property.starts_with("--") {
+        e.push_custom(node, property, mut out)
+        return out
+    }
+    let name = dashed(property)
+    let s = d.styles[at]
+    let b = d.boxes[at]
+    let shown = b.shown && !(s.display is .None | .Inline | .Contents)
+    // What percentages of margins and paddings mean.
+    let holder = d.boxes[at].holder.to_u64()
+    let around = if holder == 0 || holder >= d.boxes.len() { d.width } else { content_size(d.boxes[holder]).0 }
+    match name {
+        "opacity" => push_rounded(s.opacity.to_f64(), mut out)
+        "transform" => {
+            if s.transforms.len() == 0 || s.display is .None { return "none" }
+            let m = matrix_from(s, 0, (b.w, b.h))
+            let flat = is_flat(m)
+            out.push(if flat { "matrix(" } else { "matrix3d(" })
+            for i in 0..16 {
+                if flat && !(i is 0 | 1 | 4 | 5 | 12 | 13) { continue }
+                if i > 0 { out.push(", ") }
+                push_rounded(m[i], mut out)
+            }
+            out.push(")")
+        }
+        "filter" => push_filters(s.filters, mut out)
+        "backdrop-filter" => push_filters(s.backdrop_filters, mut out)
+        "width" => if shown { push_px(if s.border_box { b.w } else { b.w - b.border.left - b.border.right - b.padding.left - b.padding.right }, mut out) } else { push_size(s, s.width, mut out) }
+        "height" => if shown { push_px(if s.border_box { b.h } else { b.h - b.border.top - b.border.bottom - b.padding.top - b.padding.bottom }, mut out) } else { push_size(s, s.height, mut out) }
+        "padding-top" => push_px(s.resolve(s.padding_top, around), mut out)
+        "padding-right" => push_px(s.resolve(s.padding_right, around), mut out)
+        "padding-bottom" => push_px(s.resolve(s.padding_bottom, around), mut out)
+        "padding-left" => push_px(s.resolve(s.padding_left, around), mut out)
+        "margin-top" => push_px(resolve_size(s, s.margin_top, around), mut out)
+        "margin-right" => push_px(resolve_size(s, s.margin_right, around), mut out)
+        "margin-bottom" => push_px(resolve_size(s, s.margin_bottom, around), mut out)
+        "margin-left" => push_px(resolve_size(s, s.margin_left, around), mut out)
+        "border-top-width" => push_px(s.border_top.width, mut out)
+        "border-right-width" => push_px(s.border_right.width, mut out)
+        "border-bottom-width" => push_px(s.border_bottom.width, mut out)
+        "border-left-width" => push_px(s.border_left.width, mut out)
+        "row-gap" => push_px(s.resolve(s.row_gap, 0.0), mut out)
+        "column-gap" => push_px(s.resolve(s.column_gap, 0.0), mut out)
+        "overflow" => {
+            out.push(overflow_word(s.overflow_x))
+            if s.overflow_x != s.overflow_y { out.push(" "); out.push(overflow_word(s.overflow_y)) }
+        }
+        "overflow-x" => out.push(overflow_word(s.overflow_x))
+        "overflow-y" => out.push(overflow_word(s.overflow_y))
+        "color" => push_color(s.text.color, mut out)
+        "background-color" => push_color(s.background, mut out)
+        "border-top-color" => push_color(s.border_top.color, mut out)
+        "border-right-color" => push_color(s.border_right.color, mut out)
+        "border-bottom-color" => push_color(s.border_bottom.color, mut out)
+        "border-left-color" => push_color(s.border_left.color, mut out)
+        "outline-color" => push_color(s.outline.color, mut out)
+        "fill" => push_svg_paint(s.text.fill, mut out)
+        "stroke" => push_svg_paint(s.text.stroke, mut out)
+        "stroke-width" => push_px(s.resolve(s.text.stroke_width, 0.0), mut out)
+        "stroke-dashoffset" => push_px(s.resolve(s.text.dash_offset, 0.0), mut out)
+        "display" => out.push(display_word(s.display))
+        "position" => out.push(position_word(s.position))
+        "visibility" => out.push(if s.text.visible { "visible" } else { "hidden" })
+        "pointer-events" => out.push(if s.text.pointer_events { "auto" } else { "none" })
+        "cursor" => out.push(s.text.cursor)
+        "z-index" => { if s.z_index is .Some(z) { out.push("${z}") } else { out.push("auto") } }
+        "font-size" => push_px(s.text.size, mut out)
+        "font-weight" => push_rounded(s.text.weight.to_f64(), mut out)
+        "font-family" => out.push(s.text.family)
+        "font-style" => out.push(if s.text.italic { "italic" } else { "normal" })
+        "text-align" => out.push(match s.text.align { .Start => "start", .End => "end", .Left => "left", .Right => "right", .Center => "center", .Justify => "justify" })
+        "text-transform" => out.push(match s.text.transform { .None => "none", .Uppercase => "uppercase", .Lowercase => "lowercase", .Capitalize => "capitalize" })
+        // Only whether the browser's own look is switched off can be told.
+        "appearance" => out.push(if s.bare { "none" } else { "auto" })
+        "letter-spacing" => { if s.text.letter_spacing == 0.0 { out.push("normal") } else { push_px(s.text.letter_spacing, mut out) } }
+        "line-height" => match s.text.line_height {
+            .Normal => out.push("normal")
+            .Number(n) => push_px(n * s.text.size, mut out)
+            .Px(x) => push_px(x, mut out)
+        }
+        _ => {}
+    }
+    out
+}
+
+/// `paddingTop` as `padding-top`.
+priv fn dashed(name: str) -> str {
+    let out = ""
+    let b: [u8] = name
+    for c in b {
+        if c >= 128 { return "" }
+        if c >= 'A' && c <= 'Z' { out.push("-"); out.push_byte(c + 32) } else { out.push_byte(c) }
+    }
+    out
+}
+
+priv fn overflow_word(o: dom.Overflow) -> str { match o { .Visible => "visible", .Hidden => "hidden", .Clip => "clip", .Auto => "auto", .Scroll => "scroll" } }
+priv fn position_word(p: dom.Position) -> str { match p { .Static => "static", .Relative => "relative", .Absolute => "absolute", .Fixed => "fixed", .Sticky => "sticky" } }
+priv fn display_word(x: dom.Display) -> str {
+    match x {
+        .None => "none", .Contents => "contents", .Block => "block", .FlowRoot => "flow-root", .Inline => "inline", .InlineBlock => "inline-block"
+        .Flex => "flex", .InlineFlex => "inline-flex", .Grid => "grid", .InlineGrid => "inline-grid"
+    }
+}
+
+/// Six significant digits, which is what Chromium gives.
+priv fn push_rounded(x: f64, mut out: str) {
+    if x == 0.0 || !std.f64.is_finite(x) { out.push("0"); return }
+    let scale = std.f64.pow(10.0, 5.0 - std.f64.floor(std.f64.log10(x.abs())))
+    let y = std.f64.round(x * scale) / scale
+    if y == std.f64.floor(y) && y.abs() < 1000000000.0 { out.push("${y.to_i64()}") } else { out.push("${y}") }
+}
+
+priv fn push_px(x: f32, mut out: str) { push_rounded(x.to_f64(), mut out); out.push("px") }
+
+priv fn push_size(s: dom.Style, x: dom.Size, mut out: str) {
+    match x {
+        .Fixed(l) => push_len(l, mut out)
+        .MinContent => out.push("min-content")
+        .MaxContent => out.push("max-content")
+        .FitContent => out.push("fit-content")
+        .Stretch => out.push("stretch")
+        _ => out.push("auto")
+    }
+}
+
+priv fn push_len(l: dom.Len, mut out: str) {
+    if l.pct == 0.0 { push_px(l.px, mut out); return }
+    if l.px != 0.0 { out.push("calc(") }
+    push_rounded(l.pct.to_f64() * 100.0, mut out)
+    out.push("%")
+    if l.px == 0.0 { return }
+    out.push(if l.px < 0.0 { " - " } else { " + " })
+    push_px(l.px.abs(), mut out)
+    out.push(")")
+}
+
+/// Margins that are `auto` count as 0.
+priv fn resolve_size(s: dom.Style, x: dom.Size, basis: f32) -> f32 { if x is .Fixed(l) { s.resolve(l, basis) } else { 0.0 } }
+
+/// Old notations come out as rgb(), all others as color(): what they were written in isn't known any more.
+pub fn push_color(c: dom.Color, mut out: str) {
+    if c.modern {
+        out.push("color(srgb")
+        for x in [c.r, c.g, c.b] { out.push(" "); push_rounded(x.to_f64(), mut out) }
+        if c.a < 1.0 { out.push(" / "); push_rounded(c.a.to_f64(), mut out) }
+        out.push(")")
+        return
+    }
+    out.push(if c.a < 1.0 { "rgba(" } else { "rgb(" })
+    for x in [c.r, c.g, c.b] {
+        if !out.ends_with("(") { out.push(", ") }
+        out.push("${(std.f32.clamp(x, 0.0, 1.0) * 255.0).round().to_u32()}")
+    }
+    if c.a < 1.0 {
+        out.push(", ")
+        // Two digits if they stand for the same of 256 steps, otherwise three.
+        let step = std.f64.round(c.a.to_f64() * 255.0)
+        let short = std.f64.round(step / 2.55) / 100.0
+        push_rounded(if std.f64.round(short * 255.0) == step { short } else { std.f64.round(step / 0.255) / 1000.0 }, mut out)
+    }
+    out.push(")")
+}
+
+priv fn push_svg_paint(p: dom.SvgPaint, mut out: str) {
+    match p { .None => out.push("none"), .Color(c) => push_color(c, mut out), .Url(u) => { out.push("url(\""); out.push(u); out.push("\")") } }
+}
+
+priv fn push_filters(list: Vec<dom.Filter>, mut out: str) {
+    if list.len() == 0 { out.push("none"); return }
+    for f in list {
+        if out.len() > 0 { out.push(" ") }
+        let (name, x): (str, f32) = match f {
+            .Blur(r) => { out.push("blur("); push_px(r, mut out); out.push(")"); continue }
+            .HueRotate(a) => { out.push("hue-rotate("); push_rounded(a.to_f64(), mut out); out.push("deg)"); continue }
+            .DropShadow(w) => {
+                out.push("drop-shadow(")
+                push_color(w.color, mut out)
+                for v in [w.x, w.y, w.blur] { out.push(" "); push_px(v, mut out) }
+                out.push(")")
+                continue
+            }
+            .Brightness(v) => ("brightness", v), .Contrast(v) => ("contrast", v), .Grayscale(v) => ("grayscale", v), .Invert(v) => ("invert", v)
+            .Opacity(v) => ("opacity", v), .Saturate(v) => ("saturate", v), .Sepia(v) => ("sepia", v)
+        }
+        out.push(name)
+        out.push("(")
+        push_rounded(x.to_f64(), mut out)
+        out.push(")")
+    }
+}
+
+/// The value of a custom property with every var() replaced.
+priv fn Engine.push_custom(e: Engine, n: u32, name: str, mut out: str) {
+    let id = e.sheet.names.find(name)
+    if id == 0 { return }
+    let .Some(v) = look_up(e.sources.vars, e.sheet.registered, id, e.entries[n.to_u64()].vars, e.owns_vars(n)) else { return }
+    if v.set == 0 { push_tokens(e.sheet.tokens, v, mut out) } else { push_tokens(e.sources.vars[v.set.to_u64()].tokens, v, mut out) }
+}
+
+priv fn push_tokens(t: Tokens, v: Value, mut out: str) {
+    let i = v.from.to_u64()
+    while i < v.to.to_u64() {
+        let k = t.list[i]
+        if k.spaced && i > v.from.to_u64() { out.push(" ") }
+        i += 1
+        if k.kind is .Function && t.said(k) == EXACT_COLOR {
+            let c = [0.0f32; 5]
+            for j in 0..5 { c[j] = t.at(i + j).number().to_f32() }
+            push_color(dom.Color { r: c[0], g: c[1], b: c[2], a: c[3], modern: c[4] != 0.0 }, mut out)
+            i += 6
+            continue
+        }
+        push_token(t, k, mut out)
+    }
+}
+
+priv fn push_token(t: Tokens, k: Token, mut out: str) {
+    match k.kind {
+        .Word => out.push(t.said(k))
+        .Function => { out.push(t.said(k)); out.push("(") }
+        .At => { out.push("@"); out.push(t.said(k)) }
+        .Hash => { out.push("#"); out.push(t.said(k)) }
+        .Quoted => {
+            let text: [u8] = t.text
+            out.push("\"")
+            let from = k.from.to_u64()
+            for i in from..k.to.to_u64() {
+                if !(text[i] is '"' | '\\') { continue }
+                out.push(t.text[from..i])
+                out.push("\\")
+                from = i
+            }
+            out.push(t.text[from..k.to.to_u64()])
+            out.push("\"")
+        }
+        .Url => { out.push("url("); out.push(t.said(k)); out.push(")") }
+        .Number => push_rounded(k.number(), mut out)
+        .Percent => { push_rounded(k.number(), mut out); out.push("%") }
+        .Dimension => { push_rounded(k.number(), mut out); out.push(unit_text(k.unit)) }
+        .Comma => out.push(","), .Colon => out.push(":"), .Semicolon => out.push(";")
+        .OpenParen => out.push("("), .CloseParen => out.push(")"), .OpenSquare => out.push("["), .CloseSquare => out.push("]")
+        .OpenCurly => { let c: u8 = '{'; out.push_byte(c) }
+        .CloseCurly => { let c: u8 = '}'; out.push_byte(c) }
+        .Delim => { if k.bits < 128 { out.push_byte(k.bits.to_u8()) } }
+        .End | .Bad => {}
+    }
+}
+
+priv fn unit_text(u: Unit) -> str {
+    match u {
+        .None | .Unknown => "", .Px => "px", .Em => "em", .Rem => "rem", .Ex => "ex", .Rex => "rex", .Ch => "ch", .Rch => "rch", .Cap => "cap", .Rcap => "rcap"
+        .Ic => "ic", .Ric => "ric", .Lh => "lh", .Rlh => "rlh", .Vw => "vw", .Vh => "vh", .Vmin => "vmin", .Vmax => "vmax", .Cqw => "cqw", .Cqh => "cqh"
+        .Cqmin => "cqmin", .Cqmax => "cqmax", .Cm => "cm", .Mm => "mm", .Q => "q", .In => "in", .Pt => "pt", .Pc => "pc", .Deg => "deg", .Grad => "grad"
+        .Rad => "rad", .Turn => "turn", .Second => "s", .Millisecond => "ms", .Fr => "fr"
+    }
+}

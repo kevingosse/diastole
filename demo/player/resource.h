@@ -1,0 +1,1 @@
+#define IDR_CONTRACT 101

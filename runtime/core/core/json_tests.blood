@@ -1,0 +1,22 @@
+namespace core
+
+fn round_trip(text: [u8]) -> str {
+    let v = parse_json(text) catch { e => return "error: ${e.text()}" }
+    v.to_text()
+}
+
+test "texts that come back as they were" {
+    for text in ["null", "true", "false", "0", "-12", "87.4", "1.5e-09", "123456789012", "\"\"", "\"a\\\"b\\\\c\\n\"", "[]", "{}"
+                 "[1,[2,[3]],{\"a\":{\"b\":[null]}}]", "{\"z\":1,\"a\":2}", "\"é € 🎵\"", "1e+15", "1234567890123456768", "0.001", "1e-04", "12345.678"
+                 "1180591620717411303424", "1.2345678901234569e+23", "-0.5", "1.7976931348623157e+308", "5e-324"] {
+        assert round_trip(text) == text
+    }
+    assert round_trip(" [ 1 , 2 ] ") == "[1,2]"
+    assert round_trip("100000") == "100000"
+    assert round_trip("1e3") == "1000"
+    assert round_trip("-0") == "0"
+    assert round_trip("\"\\u0041\\ud83c\\udfb5\\u0000\"") == "\"A🎵\\u0000\""
+    assert round_trip("\"\\ud83c!\"") == "\"\u{FFFD}!\""
+    assert round_trip("1e-999") == "0"
+    assert round_trip("0.00000000000000000000000001") == "1e-26"
+}

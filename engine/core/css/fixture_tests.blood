@@ -1,0 +1,587 @@
+/// Compares the styles of whole documents with Chromium's, before and after each of many changes.
+/// `fixtures/capture.js` describes the files and makes them.
+namespace css
+
+/// The values one element or pseudo-element should have.
+priv struct Expected {
+    /// Pairs of property and value that aren't the default, as indices into `Replay.props` and `Replay.values`.
+    pairs: Vec<(u32, u32)> = []
+    there: bool = false
+    /// Text of the `content` property, and the sizes of the scrollbars.
+    says: Option<u32> = .None, bars: Option<u32> = .None
+    /// What Chromium didn't tell.
+    unknown: Set = Set {}
+    style: dom.Style = dom.Style {}, extra: Extra = Extra {}
+}
+
+/// What the fixture says about a font.
+priv struct FontFact { family: str, weight: f32, stretch: f32, italic: bool, metrics: dom.FontMetrics }
+
+/// The fonts Chromium used. Handles are indices, counted from 1.
+layer FixtureFonts(facts: Vec<FontFact>): dom.Text {
+    fn font(families: view str, weight: f32, stretch: f32, italic: bool) -> u32 {
+        for i in 0..facts.len() { if facts[i].family == families && facts[i].weight == weight && facts[i].stretch == stretch && facts[i].italic == italic { return i.to_u32() + 1 } }
+        0
+    }
+    fn metrics(font: u32) -> dom.FontMetrics { if font == 0 { dom.FontMetrics {} } else { facts[font.to_u64() - 1].metrics } }
+    fn shape(font: u32, size: f32, features: u32, text: view str, mut out: Vec<dom.Glyph>) -> () {}
+    fn words(text: view str, mut out: Vec<u32>) -> () {}
+}
+
+priv fn part_of(x: std.json.Cursor, i: u64) -> f32 fails { std.json.Bad } { x.index(i)?.as_f64()?.to_f32() }
+
+priv fn read_fonts(text: str) -> Vec<FontFact> fails { std.json.Bad } {
+    let out: Vec<FontFact> = []
+    let list = std.json.Cursor.new(text).field("fonts")?
+    while list.next_elem()? is .Some(x) {
+        out.push(FontFact {
+            family: x.index(0)?.as_str()?, weight: part_of(x, 1)?, stretch: part_of(x, 2)?, italic: x.index(3)?.as_bool()?
+            metrics: dom.FontMetrics { zero: part_of(x, 4)?, x_height: part_of(x, 5)?, cap_height: part_of(x, 6)?, ascent: part_of(x, 7)?, descent: part_of(x, 8)?, line_gap: part_of(x, 9)? }
+        })
+    }
+    out
+}
+
+/// Differences in one property.
+priv struct Wrong { prop: str, count: u64 = 0, examples: Vec<str> = [] }
+/// How many examples are shown for one property.
+const MOST_EXAMPLES: u64 = 6
+
+/// Room for the parts of an element: itself, pseudo-elements, and PART_TAGS from FIRST_PART on.
+const PARTS: u64 = 16
+const FIRST_PART: u64 = 4
+
+struct Replay {
+    d: dom.Doc, e: Engine
+    values: Vec<str> = [], props: Vec<Option<Prop>> = []
+    /// The properties the fixture has values for.
+    known: Set = Set {}
+    /// Nodes by the fixture's ids.
+    nodes: Vec<u32> = [0]
+    /// By id * PARTS + part.
+    expected: Vec<Expected> = []
+    boxes: Vec<(u32, f32, f32)> = []
+    compared: u64 = 0, wrong: Vec<Wrong> = []
+    p: Parse = Parse {}, step: u64 = 0
+}
+
+priv fn role_of(tag: str, in_svg: bool) -> dom.Role {
+    if in_svg { return .SvgChild }
+    match tag { "button" => .Button, "input" => .Input, "textarea" => .TextArea, "img" => .Image, "canvas" => .Canvas, "svg" => .Svg, "br" => .Break, _ => .Plain }
+}
+
+priv fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in std.text.split_whitespace(text) { out.push(w.clone()) }
+    out
+}
+
+/// `parent`, `tag` and the rest of what a fixture says about a new node.
+fn Replay.make(mut r: Replay, id: u64, parent: u64, before: u32, tag: str, more: Option<std.json.Cursor>) fails { std.json.Bad } {
+    while r.nodes.len() <= id { r.nodes.push(0) }
+    let up = r.nodes[parent]
+    if tag == "#" {
+        let n = r.d.add(dom.Node { kind: .Text, text: "x" })
+        r.nodes[id] = n
+        r.d.insert(up, n, before)
+        return
+    }
+    let above = r.d.nodes[up.to_u64()].role
+    let node = dom.Node { kind: .Element, tag: tag.clone(), role: role_of(tag, (above is .Svg | .SvgChild) && r.d.nodes[up.to_u64()].tag != "foreignobject") }
+    if more is .Some(x) {
+        node.id = x.str_or("id", "")?
+        node.classes = words(x.str_or("class", "")?)
+        node.inline = x.str_or("style", "")?
+        node.state = x.u64_or("state", 0)?.to_u32()
+        if x.opt_field("attrs")? is .Some(attrs) {
+            let list = attrs
+            while list.next_field()? is .Some(f) { node.attrs.push(dom.Attr { name: f.key_str()?, value: f.value.as_str()? }) }
+        }
+    }
+    if id == 1 {
+        // The root is there from the start.
+        node.dirty = r.d.nodes[1].dirty
+        r.d.nodes[1] = move node
+        r.nodes[1] = dom.ROOT
+        return
+    }
+    let n = r.d.add(move node)
+    r.nodes[id] = n
+    r.d.insert(up, n, before)
+}
+
+priv fn Replay.apply(mut r: Replay, op: std.json.Cursor) fails { std.json.Bad } {
+    let what = op.index(0)?.as_str()?
+    let id = op.index(1)?.as_u64()?
+    if what == "insert" {
+        let before = op.index(3)?.as_u64()?
+        r.make(id, op.index(2)?.as_u64()?, r.nodes[before], op.index(4)?.as_str()?, .Some(op.index(5)?))?
+        return
+    }
+    let n = r.nodes[id]
+    match what {
+        "class" => { r.d.nodes[n.to_u64()].classes = words(op.index(2)?.as_str()?); r.d.mark(n, dom.DIRTY_STYLE) }
+        "style" => { r.d.nodes[n.to_u64()].inline = op.index(2)?.as_str()?; r.d.mark(n, dom.DIRTY_STYLE) }
+        "state" => { r.d.nodes[n.to_u64()].state = op.index(2)?.as_u64()?.to_u32(); r.d.mark(n, dom.DIRTY_STYLE) }
+        "attr" => {
+            let name = op.index(2)?.as_str()?
+            let value = op.index(3)?
+            let k: u64 = 0
+            while k < r.d.nodes[n.to_u64()].attrs.len() && r.d.nodes[n.to_u64()].attrs[k].name != name { k += 1 }
+            if value.kind()? is .Null { if k < r.d.nodes[n.to_u64()].attrs.len() { r.d.nodes[n.to_u64()].attrs.remove(k) ?? dom.Attr { name: "", value: "" } } }
+            else if k < r.d.nodes[n.to_u64()].attrs.len() { r.d.nodes[n.to_u64()].attrs[k].value = value.as_str()? }
+            else { r.d.nodes[n.to_u64()].attrs.push(dom.Attr { name: move name, value: value.as_str()? }) }
+            r.d.mark(n, dom.DIRTY_STYLE)
+        }
+        "remove" => {
+            r.d.detach(n)
+            r.d.drop_tree(n)
+            for k in 1..r.nodes.len() { if r.nodes[k] != 0 && r.d.nodes[r.nodes[k].to_u64()].kind is .Free { r.nodes[k] = 0 } }
+        }
+        "move" => { let before = op.index(3)?.as_u64()?; r.d.insert(r.nodes[op.index(2)?.as_u64()?], n, r.nodes[before]) }
+        _ => { assert false }
+    }
+}
+
+/// Asked for the style of a scrollbar's part, Chromium takes the state of the element for that of the part.
+priv fn Replay.pass_states(mut r: Replay) -> bool {
+    let any = false
+    for n in 1..r.d.nodes.len() {
+        if r.d.nodes[n].kind is .Free { continue }
+        let part = r.d.nodes[n].parts
+        while part != dom.NONE {
+            let k = part.to_u64()
+            let state = r.d.nodes[n].state & (dom.HOVER | dom.ACTIVE)
+            if r.d.nodes[k].state != state && r.d.nodes[k].tag.starts_with("scrollbar") { r.d.nodes[k].state = state; r.d.mark(part, dom.DIRTY_STYLE); any = true }
+            part = r.d.nodes[k].next
+        }
+    }
+    any
+}
+
+/// Takes in what changed in one step.
+priv fn Replay.expect(mut r: Replay, values: std.json.Cursor) fails { std.json.Bad } {
+    let list = values
+    while list.next_elem()? is .Some(entry) {
+        let parts = entry
+        let numbers: Vec<u64> = []
+        while parts.next_elem()? is .Some(x) { numbers.push(x.as_u64()?) }
+        let at = numbers[0] * PARTS + numbers[1]
+        while r.expected.len() <= at { r.expected.push(Expected {}) }
+        r.expected[at].there = numbers.len() != 3
+        r.expected[at].pairs.clear()
+        r.expected[at].says = .None
+        r.expected[at].bars = .None
+        let k: u64 = 2
+        while k + 1 < numbers.len() {
+            if r.props[numbers[k]].is_some() { r.expected[at].pairs.push((numbers[k].to_u32(), numbers[k + 1].to_u32())) }
+            else if numbers[k] == r.props.len() - 1 { r.expected[at].bars = .Some(numbers[k + 1].to_u32()) }
+            else { r.expected[at].says = .Some(numbers[k + 1].to_u32()) }
+            k += 2
+        }
+    }
+}
+
+/// Reads the expected values of one element. Its parent's have been read before.
+priv fn Replay.read_expected(mut r: Replay, at: u64, parent: Option<u64>) {
+    let s = dom.Style {}
+    let x = Extra {}
+    s.text.family = "\"Times New Roman\""
+    // Chromium's initial value. Only controls have another one.
+    s.native_look = false
+    s.bare = true
+    s.outline.width = 3.0
+    if parent is .Some(p) {
+        s.text = r.expected[p].style.text.clone()
+        x.under = r.expected[p].extra.under
+        let inherited = r.expected[p].style.underline_offset
+        s.underline_offset = inherited
+        let drag = r.expected[p].style.drag_window
+        s.drag_window = drag
+    }
+    let read: Set = Set {}
+    r.expected[at].unknown = Set {}
+    for i in 0..r.expected[at].pairs.len() {
+        let (k, v) = r.expected[at].pairs[i]
+        let prop = r.props[k.to_u64()] ?? .Color
+        if r.values[v.to_u64()] == "unknown" { r.expected[at].unknown.add(prop); continue }
+        if prop is .StopColor { x.stop_opacity = 1.0 }
+        r.p.tokens.clear()
+        r.p.tokens.push_plain(r.values[v.to_u64()])
+        r.p.over(0, r.p.tokens.list.len())
+        r.p.env.color = s.text.color
+        std.mem.swap(mut r.p.exprs, mut s.exprs)
+        let ok = r.p.read(prop, mut s, mut x)
+        std.mem.swap(mut r.p.exprs, mut s.exprs)
+        if !ok { r.note(prop, "Chromium's value can't be read: ${r.values[v.to_u64()]}") }
+        read.add(prop)
+    }
+    // Defaults that are the element's own colour.
+    let color = s.text.color
+    if !read.holds(.BorderTopColor) { s.border_top.color = color }
+    if !read.holds(.BorderRightColor) { s.border_right.color = color }
+    if !read.holds(.BorderBottomColor) { s.border_bottom.color = color }
+    if !read.holds(.BorderLeftColor) { s.border_left.color = color }
+    if !read.holds(.OutlineColor) { s.outline.color = color }
+    if !read.holds(.TextDecorationColor) { s.decoration_color = .Some(color) }
+    if !read.holds(.CaretColor) { s.text.caret_color = .Some(color) }
+    if !read.holds(.TextFillColor) { s.text.letter_fill = .Some(color) }
+    if !read.holds(.TextStrokeColor) { s.text.letter_stroke_color = .Some(color) }
+    // Chromium tells the declared colours, and shades them when it draws.
+    for i in 0..4 { shade_side(mut s, i, x.relief[i]) }
+    s.stop_color.a *= x.stop_opacity
+    settle_text(mut s, x.under)
+    r.expected[at].style = move s
+    r.expected[at].extra = move x
+}
+
+priv fn Replay.note(mut r: Replay, prop: Prop, example: str) {
+    for w in mut r.wrong {
+        if w.prop != prop.css() { continue }
+        w.count += 1
+        // The next one is more telling when it's another element.
+        if w.examples.len() < MOST_EXAMPLES && w.count % 7 == 1 { w.examples.push(example.clone()) }
+        return
+    }
+    r.wrong.push(Wrong { prop: prop.css(), count: 1, examples: [example.clone()] })
+}
+
+/// Compares everything there is now. Pseudo-elements that shouldn't be there count as differences too.
+priv fn Replay.compare(mut r: Replay) {
+    let id: u64 = 1
+    while id < r.nodes.len() {
+        let n = r.nodes[id]
+        let at = id * PARTS
+        id += 1
+        if n == 0 || at >= r.expected.len() || !(r.d.nodes[n.to_u64()].kind is .Element) { continue }
+        if !r.expected[at].there { continue }
+        let p = r.d.nodes[n.to_u64()].parent
+        r.read_expected(at, if p == dom.NONE { .None } else { .Some(r.id_of(p) * PARTS) })
+        r.compare_one(at, n)
+        r.compare_bars(at, n)
+        for i in 0..PART_TAGS.len {
+            let k = at + FIRST_PART + i
+            let q = r.d.part(n, PART_TAGS[i])
+            let there = k < r.expected.len() && r.expected[k].there
+            if !there { if q != dom.NONE { r.note(.Content, "${r.about(n)} shouldn't have a ${PART_TAGS[i]}") }; continue }
+            if q == dom.NONE {
+                // Chromium has a style for it all the same, but then nobody said anything about it.
+                r.read_expected(k, .Some(at))
+                if !r.is_plain(k, at) { r.note(.Content, "${r.about(n)} has no ${PART_TAGS[i]}") }
+                continue
+            }
+            r.read_expected(k, .Some(at))
+            r.compare_one(k, q)
+        }
+        for part in 1..4u64 {
+            let q = match part { 1 => r.e.entries[n.to_u64()].before, 2 => r.e.entries[n.to_u64()].after, _ => r.e.entries[n.to_u64()].placeholder }
+            // Without `content` text it's still there, but only if it's displayed.
+            let there = at + part < r.expected.len() && r.expected[at + part].there
+            if q == 0 { if there { r.note(.Content, "${r.about(n)} has no part ${part}") }; continue }
+            if !there { if !(r.d.styles[n.to_u64()].display is .None) && !(r.d.styles[q.to_u64()].display is .None) { r.note(.Content, "${r.about(n)} shouldn't have part ${part}") }; continue }
+            r.read_expected(at + part, .Some(at))
+            r.compare_one(at + part, q)
+            if r.expected[at + part].says is .Some(v) {
+                r.p.tokens.clear()
+                r.p.tokens.push_plain(r.values[v.to_u64()])
+                let text = ""
+                let plain = true
+                for t in r.p.tokens.list { if t.kind is .Quoted { text.push(r.p.tokens.said(t)) } else { plain = false } }
+                if plain && text != r.d.nodes[q.to_u64()].text { r.note(.Content, "${r.about(n)} says ${r.d.nodes[q.to_u64()].text}, not ${text}") }
+            }
+        }
+    }
+}
+
+/// Whether an expected style of a part is the one that parts have without any rules.
+priv fn Replay.is_plain(r: Replay, at: u64, element: u64) -> bool {
+    for x in r.expected[at].pairs {
+        let prop = r.props[x.0.to_u64()] ?? .Color
+        if !(prop is .Display | .BoxSizing | .Appearance | .FlexGrow | .FlexShrink | .FlexBasis | .MinWidth | .MinHeight | .AlignSelf | .LineHeight | .Width | .Height) { return false }
+    }
+    true
+}
+
+/// The width of the vertical scrollbar and the height of the horizontal one.
+priv fn Replay.compare_bars(mut r: Replay, at: u64, n: u32) {
+    let .Some(v) = r.expected[at].bars else { return }
+    let sizes = words(r.values[v.to_u64()])
+    let s = r.d.styles[n.to_u64()]
+    let have = ["${s.scrollbar_w.to_i32()}", "${s.scrollbar_h.to_i32()}"]
+    for i in 0..2 {
+        if sizes[i] == "-" { continue }
+        r.compared += 1
+        if sizes[i] != have[i] { r.note(.ScrollbarWidth, "${r.about(n)} has scrollbars of ${have[0]} ${have[1]} instead of ${r.values[v.to_u64()]}") }
+    }
+}
+
+priv fn Replay.id_of(r: Replay, n: u32) -> u64 {
+    for i in 1..r.nodes.len() { if r.nodes[i] == n { return i } }
+    0
+}
+
+priv fn Replay.about(r: Replay, of: u32) -> str {
+    let n = if r.d.nodes[of.to_u64()].kind is .Pseudo { r.d.nodes[of.to_u64()].parent } else { of }
+    let node = r.d.nodes[n.to_u64()]
+    let out = "step ${r.step} node ${r.id_of(n)} ${node.tag}"
+    if node.id != "" { out.push("#${node.id}") }
+    for c in node.classes { out.push(".${c}") }
+    out
+}
+
+priv fn no_empty_minimum(mut s: dom.Style) {
+    if s.min_width == dom.Size.Fixed(dom.Len {}) { s.min_width = .Auto }
+    if s.min_height == dom.Size.Fixed(dom.Len {}) { s.min_height = .Auto }
+}
+
+/// Turns around one axis can be written in two ways.
+priv fn turns_alike(mut list: Vec<dom.Transform>) {
+    for t in mut list { t = match t { .RotateX(a) => .Rotate3d(1.0, 0.0, 0.0, a), .RotateY(a) => .Rotate3d(0.0, 1.0, 0.0, a), .Rotate3d(x, y, z, a) => if x == 0.0 && y == 0.0 && z == 1.0 { .Rotate(a) } else { t }, other => other } }
+}
+
+priv fn say_selected(mut s: dom.Style) {
+    if s.text.selected_color.is_none() { s.text.selected_color = .Some(s.text.color) }
+    if s.text.selected_background.is_none() { s.text.selected_background = .Some(dom.Color {}) }
+}
+
+fn Replay.compare_one(mut r: Replay, at: u64, n: u32) {
+    let wanted = std.mem.replace(mut r.expected[at].style, dom.Style {})
+    let have = r.d.styles[n.to_u64()].clone()
+    // The same thing, said differently.
+    if have.decoration_color.is_none() { have.decoration_color = .Some(have.text.color) }
+    if have.text.caret_color.is_none() { have.text.caret_color = .Some(have.text.color) }
+    if have.text.letter_fill.is_none() { have.text.letter_fill = .Some(have.text.color) }
+    if have.text.letter_stroke_color.is_none() { have.text.letter_stroke_color = .Some(have.text.color) }
+    // Nobody can see whether ::selection says nothing, or the same as the element.
+    let inherited = (wanted.text.selected_color, wanted.text.selected_background)
+    say_selected(mut have)
+    say_selected(mut wanted)
+    have.text.font = wanted.text.font
+    turns_alike(mut have.transforms)
+    turns_alike(mut wanted.transforms)
+    if wanted.outline.style is .None { have.outline.width = wanted.outline.width }
+    let part = at % PARTS
+    if part != 0 && part < FIRST_PART + SLIDER_TAGS {
+        // For pseudo-elements Chromium only tells what these come to.
+        no_empty_minimum(mut have)
+        no_empty_minimum(mut wanted)
+        if have.text.line_height is .Number(x) { if wanted.text.line_height is .Px(_) { have.text.line_height = .Px(x * have.text.size) } }
+    }
+    let all = r.known
+    while all.pull() is .Some(prop) {
+        if prop is .StopOpacity { continue }
+        if r.expected[at].unknown.holds(prop) { continue }
+        // Set while something moves.
+        if prop is .WillChange | .Isolation && r.e.entries[n.to_u64()].motion != 0 { continue }
+        // The resolved value is a matrix.
+        if prop is .Transform && part != 0 && part < FIRST_PART + SLIDER_TAGS { continue }
+        if prop is .Appearance {
+            // `auto` stays the computed value when the page dresses a control. looks.json has the truth about that.
+            // And it only matters for controls.
+            let dressed = wanted.native_look && look_of(r.d.nodes[n.to_u64()]) != .Stays
+            if dressed || !(r.d.nodes[n.to_u64()].role is .Input) && part != FIRST_PART + 4 { have.native_look = wanted.native_look }
+        }
+        // The size of a scrollbar's parts includes their borders, whatever Chromium says.
+        if prop is .BoxSizing && part >= FIRST_PART { continue }
+        // Chromium keeps its own size as long as the input or the thumb has its own look.
+        if prop is .Width | .Height && part == FIRST_PART + SLIDER_TAGS + 1 && (have.native_look || r.d.styles[r.d.nodes[n.to_u64()].parent.to_u64()].native_look) { continue }
+        // Where Chromium's own stylesheet puts the track of a slider.
+        if prop is .FlexGrow | .FlexShrink | .FlexBasis | .MinWidth | .AlignSelf && part == FIRST_PART + SLIDER_TAGS { continue }
+        // Chromium drops it for everything in SVG.
+        if prop is .TextUnderlineOffset && r.d.nodes[n.to_u64()].role is .Svg | .SvgChild { continue }
+        // The size of a <rect> is no style here.
+        if prop is .Width | .Height && r.d.nodes[n.to_u64()].role is .SvgChild { continue }
+        r.compared += 1
+        if prop is .Transform {
+            // Attributes of SVG elements come as one matrix, and so does what blends as one.
+            if wanted.transforms.len() == 1 && (wanted.transforms[0] is .Matrix(_) | .Matrix3d(_)) {
+                have.transforms = [all_numbers(have)]
+                wanted.transforms = [all_numbers(wanted)]
+            }
+        }
+        if prop is .Rotate && wanted.rotate.is_some() && have.rotate.is_some() && have.axis_x * wanted.axis_x + have.axis_y * wanted.axis_y + have.axis_z * wanted.axis_z < 0.0 {
+            // The other way round about the opposite axis is the same.
+            have.axis_x = -have.axis_x
+            have.axis_y = -have.axis_y
+            have.axis_z = -have.axis_z
+            have.rotate = .Some(360.0 - (have.rotate ?? 0.0))
+        }
+        if same(prop, wanted, have) || nearly(prop, wanted, have) { continue }
+        let (a, b) = (only(prop, wanted), only(prop, have))
+        r.note(prop, "${r.about(n)} part ${part} should be ${shown_difference(a, b)}")
+    }
+    wanted.text.selected_color = inherited.0
+    wanted.text.selected_background = inherited.1
+    r.expected[at].style = move wanted
+}
+
+/// All transforms as one matrix with depth, even if it has none. Matrices that only differ by a factor do the same.
+priv fn all_numbers(s: dom.Style) -> dom.Transform {
+    let m = matrix_from(s, 0, (0.0, 0.0))
+    let out = [0.0f32; 16]
+    for i in 0..16 { out[i] = to_f32(if m[15] == 0.0 { m[i] } else { m[i] / m[15] }) }
+    .Matrix3d(out)
+}
+
+/// A style with nothing but this property, as text.
+priv fn only(prop: Prop, from: dom.Style) -> str {
+    let s = dom.Style {}
+    if prop is .BackgroundPositionX | .BackgroundPositionY | .BackgroundSize | .BackgroundRepeat | .BackgroundOrigin | .BackgroundClip | .BackgroundBlendMode { copy(.BackgroundImage, from, mut s) }
+    if prop is .MaskPositionX | .MaskPositionY | .MaskSize | .MaskRepeat | .MaskOrigin | .MaskClip | .MaskComposite { copy(.MaskImage, from, mut s) }
+    copy(prop, from, mut s)
+    "${s}"
+}
+
+/// The parts of two texts that aren't the same.
+fn shown_difference(a: str, b: str) -> str {
+    let x: [u8] = a
+    let y: [u8] = b
+    let from: u64 = 0
+    while from < x.len && from < y.len && x[from] == y[from] { from += 1 }
+    let (i, j) = (x.len, y.len)
+    while i > from && j > from && x[i - 1] == y[j - 1] { i -= 1; j -= 1 }
+    // Back to where the field starts.
+    while from > 0 && x[from] != ' ' { from -= 1 }
+    let start = from
+    let steps: u64 = 0
+    while start > 0 && steps < 3 { start -= 1; if x[start] == ' ' { steps += 1 } }
+    while !a.is_char_boundary(start) { start -= 1 }
+    let i2 = std.num.min(i + 12, x.len)
+    let j2 = std.num.min(j + 12, y.len)
+    while !a.is_char_boundary(i2) { i2 -= 1 }
+    while !b.is_char_boundary(j2) { j2 -= 1 }
+    "${a[start..i2]} but is ${b[start..j2]}"
+}
+
+/// Whether two values only differ by rounding. Chromium writes six digits, and keeps old colours in 8 bits.
+priv fn nearly(prop: Prop, a: dom.Style, b: dom.Style) -> bool {
+    let (x, y) = (only(prop, a), only(prop, b))
+    let (p, q) = (words(x), words(y))
+    if p.len() != q.len() { return false }
+    let field = ""
+    for i in 0..p.len() {
+        if p[i] != q[i] {
+            let (.Some(v), .Some(w)) = (number_in(p[i]), number_in(q[i])) else { return false }
+            let most: f64 = if field.ends_with("px:") { 0.03 } else { 0.0045 }
+            if (v - w).abs() > most + v.abs() * 0.0001 { return false }
+        }
+        field = p[i].clone()
+    }
+    true
+}
+
+/// The number in something like `Scale(1.5,`.
+priv fn number_in(word: str) -> Option<f64> {
+    let b: [u8] = word
+    let from: u64 = 0
+    while from < b.len && !(b[from] >= '0' && b[from] <= '9' || b[from] == '-') { from += 1 }
+    let to = from
+    while to < b.len && (b[to] >= '0' && b[to] <= '9' || b[to] == '.' || b[to] == '-' || b[to] == 'e') { to += 1 }
+    if from == to { return .None }
+    try { .Some(std.num.parse_f64_bytes(b[from..to])?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn load(file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("css/fixtures/${file}.json")? }
+
+/// Replays a fixture and returns how much was compared and what was wrong.
+priv fn replay(text: str) -> Replay needs { dom.Text } fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    let sheet = Sheet.parse(c.field("css")?.as_str()?)
+    let r = Replay { d: dom.Doc.new(c.f64_or("width", 1200.0)?.to_f32(), c.f64_or("height", 800.0)?.to_f32(), 1.0), e: Engine.new(move sheet, Media { hover: true }) }
+    let props = c.field("props")?
+    while props.next_elem()? is .Some(x) {
+        let name = x.as_str()?
+        let prop: Option<Prop> = match name { "content" | "-bars" => .None, "selected-background" => .Some(.SelectedBackground), "selected-color" => .Some(.SelectedColor), _ => prop_named(name) }
+        if prop is .Some(q) { r.known.add(q) }
+        r.props.push(prop)
+    }
+    let values = c.field("strings")?
+    while values.next_elem()? is .Some(x) { r.values.push(x.as_str()?) }
+    let nodes = c.field("nodes")?
+    while nodes.next_elem()? is .Some(x) { r.make(x.index(0)?.as_u64()?, x.index(1)?.as_u64()?, 0, x.index(2)?.as_str()?, if x.index(2)?.as_str()? == "#" { .None } else { .Some(x.index(3)?) })? }
+    let steps = c.field("steps")?
+    while steps.next_elem()? is .Some(step) {
+        let ops = step.field("ops")?
+        let at = step.f64_or("at", 0.0)?
+        if r.step > 0 { let _ = r.e.update(mut r.d, at) }
+        while ops.next_elem()? is .Some(op) { r.apply(op)? }
+        let _ = r.e.update(mut r.d, at)
+        // Layout would find these sizes now.
+        let boxes = step.field("boxes")?
+        while boxes.next_elem()? is .Some(b) {
+            let n = r.nodes[b.index(0)?.as_u64()?]
+            r.d.boxes[n.to_u64()] = dom.Box { w: b.index(1)?.as_f64()?.to_f32(), h: b.index(2)?.as_f64()?.to_f32() }
+        }
+        let rounds: u64 = 0
+        while r.e.containers_changed(r.d) && rounds < 10 { let _ = r.e.update(mut r.d, at); rounds += 1 }
+        if r.pass_states() { let _ = r.e.update(mut r.d, at) }
+        r.expect(step.field("values")?)?
+        r.compare()
+        r.step += 1
+    }
+    r
+}
+
+priv fn check_fixture(name: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let text = load(name)?
+    let facts = read_fonts(text)?
+    provide { FixtureFonts(facts) } {
+        let r = replay(text)?
+        let total: u64 = 0
+        for w in r.wrong { total += w.count }
+        std.sys.Stdio.eprintln("${name}: ${r.step} steps, ${r.compared} values compared, ${total} wrong, ${r.e.sheet.problems.len()} problems in the stylesheet")
+        r.wrong.sort_by({ (a: Wrong, b: Wrong) -> Ordering => b.count.cmp(a.count) })
+        for w in r.wrong { for x in w.examples { std.sys.Stdio.eprintln("  ${w.count} ${w.prop}: ${x}") } }
+        assert total == 0
+    }
+}
+
+test "kanban, still" { provide { std.sys.Host } { check_fixture("kanban")? } }
+test "music, still" { provide { std.sys.Host } { check_fixture("music")? } }
+test "monitor, still" { provide { std.sys.Host } { check_fixture("monitor")? } }
+test "chat, still" { provide { std.sys.Host } { check_fixture("chat")? } }
+test "settings, still" { provide { std.sys.Host } { check_fixture("settings")? } }
+test "hud, still" { provide { std.sys.Host } { check_fixture("hud")? } }
+test "kanban, moving" { provide { std.sys.Host } { check_fixture("kanban_moving")? } }
+test "music, moving" { provide { std.sys.Host } { check_fixture("music_moving")? } }
+test "monitor, moving" { provide { std.sys.Host } { check_fixture("monitor_moving")? } }
+test "chat, moving" { provide { std.sys.Host } { check_fixture("chat_moving")? } }
+test "settings, moving" { provide { std.sys.Host } { check_fixture("settings_moving")? } }
+test "hud, moving" { provide { std.sys.Host } { check_fixture("hud_moving")? } }
+test "player, still" { provide { std.sys.Host } { check_fixture("player")? } }
+test "player, moving" { provide { std.sys.Host } { check_fixture("player_moving")? } }
+test "stress scene" { provide { std.sys.Host } { check_fixture("stress")? } }
+test "stress scene with transforms" { provide { std.sys.Host } { check_fixture("stress_expert")? } }
+test "scrollbars and sliders" { provide { std.sys.Host } { check_fixture("parts")? } }
+test "transforms with depth" { provide { std.sys.Host } { check_fixture("transforms")? } }
+
+test "controls look like Chromium's until the page dresses them" {
+    provide { std.sys.Host } {
+        let text = load("looks")?
+        let c = std.json.Cursor.new(text)
+        let css = c.field("css")?.as_str()?
+        let kind: u64 = 0
+        let wrong: u64 = 0
+        provide { dom.Text.Ahem } {
+            let kinds = c.field("kinds")?
+            while kinds.next_elem()? is .Some(k) {
+                let (tag, type_) = (k.index(0)?.as_str()?, k.index(1)?.as_str()?)
+                let row = c.field("native")?.index(kind)?.as_str()?
+                let i: u64 = 0
+                let list = c.field("declarations")?
+                while list.next_elem()? is .Some(x) {
+                    let declaration = x.as_str()?
+                    let native = row.byte(i) == '1'
+                    i += 1
+                    // The engine doesn't know these, so they can't dress anything.
+                    if declaration.starts_with("border-image") || declaration.starts_with("background-attachment") { continue }
+                    let p = page(css, "<${tag} id=\"x\" type=\"${type_}\" style=\"${declaration}\"></${tag}>")
+                    let _ = p.pass(0.0)
+                    if p.style("x").native_look != native { wrong += 1; std.sys.Stdio.eprintln("${tag} ${type_} with ${declaration}: Chromium says ${native}") }
+                }
+                kind += 1
+            }
+        }
+        assert kind == 15 && wrong == 0
+    }
+}

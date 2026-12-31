@@ -1,0 +1,272 @@
+namespace dom
+
+/// No node. Node 1 is the root element, which fills the window.
+pub const NONE: u32 = 0
+pub const ROOT: u32 = 1
+
+@derive(Copy, Eq, Show) pub enum Kind {
+    /// A slot that can be reused.
+    Free
+    Element
+    Text
+    /// ::before, ::after, ::placeholder: made by `css`, first or last among the children of their element. Also what is in
+    /// `Node.parts`.
+    Pseudo
+}
+
+/// What layout and painting must know about an element, beyond its style.
+@derive(Copy, Eq, Show) pub enum Role { Plain, Break, Button, Input, TextArea, Image, Canvas, Svg, SvgChild }
+
+/// Bits of `Node.state`, matched by pseudo-classes.
+pub const HOVER: u32 = 1
+pub const ACTIVE: u32 = 2
+pub const FOCUS: u32 = 4
+pub const FOCUS_VISIBLE: u32 = 8
+pub const FOCUS_WITHIN: u32 = 16
+pub const DISABLED: u32 = 32
+pub const CHECKED: u32 = 64
+pub const EMPTY_VALUE: u32 = 128
+/// A checkbox that's neither on nor off.
+pub const INDETERMINATE: u32 = 512
+/// The pointer holds the thumb of this slider. No pseudo-class asks for it.
+pub const GRABBED: u32 = 256
+/// `inert`, itself or something around it: as good as not there for the pointer and the keyboard. No pseudo-class either.
+pub const INERT: u32 = 1024
+
+/// Bits of `Node.dirty`: what has to be recomputed.
+/// Set by whoever changes the document, cleared by the stage that handles it.
+pub const DIRTY_STYLE: u32 = 1
+/// The style of the whole subtree, and of following siblings.
+pub const DIRTY_TREE: u32 = 2
+pub const DIRTY_LAYOUT: u32 = 4
+pub const DIRTY_PAINT: u32 = 8
+/// Only transform or opacity changed.
+pub const DIRTY_MOVE: u32 = 16
+/// Something below has one of the bits above.
+pub const DIRTY_BELOW: u32 = 32
+
+@derive(Eq, Show) pub struct Attr { pub name: str, pub value: str }
+
+@derive(Eq, Show) pub struct Node {
+    pub kind: Kind = .Free, pub role: Role = .Plain
+    pub parent: u32 = 0, pub first: u32 = 0, pub last: u32 = 0, pub prev: u32 = 0, pub next: u32 = 0
+    /// Lower-case element name, or "before", "after", "placeholder" for a pseudo-element.
+    pub tag: str = ""
+    /// Text nodes: the characters. Inputs: the current value.
+    pub text: str = ""
+    pub id: str = "", pub classes: Vec<str> = [], pub attrs: Vec<Attr> = []
+    /// The style attribute.
+    pub inline: str = ""
+    pub state: u32 = 0, pub dirty: u32 = 0
+    pub scroll_x: f32 = 0.0, pub scroll_y: f32 = 0.0
+    /// Images and SVG: size without CSS, in px. 0 when unknown.
+    pub natural_w: f32 = 0.0, pub natural_h: f32 = 0.0
+    /// Below a <use>: the node that this one is a copy of. The rules of that one apply, but what is inherited comes from
+    /// the place where the copy is. The script doesn't know copies.
+    pub copy_of: u32 = 0
+    /// First of the parts that CSS can style although nobody wrote them, linked by `next`. Made by `css`, by tag:
+    /// "scrollbar", "scrollbar-track", "scrollbar-thumb" of what scrolls, "slider-track" and "slider-thumb" of
+    /// <input type=range>. Their `parent` is this node, but they aren't among its children, and layout doesn't know them:
+    /// `paint` places them. So whoever changes how a part looks marks its parent.
+    pub parts: u32 = 0
+}
+
+/// One border box, in px.
+@derive(Copy, Eq, Show) pub struct Box {
+    /// Top left corner, from the top left corner of `holder`'s border box, ignoring transforms and scrolling.
+    pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0
+    /// The parent, except for absolute and fixed boxes: there it's the box they are placed in.
+    pub holder: u32 = 0
+    pub border: Edges = Edges {}, pub padding: Edges = Edges {}
+    /// Everything that can be scrolled to, measured from the padding box's top left corner. At least the padding box.
+    pub scroll_w: f32 = 0.0, pub scroll_h: f32 = 0.0
+    /// Space taken by scrollbars.
+    pub bar_w: f32 = 0.0, pub bar_h: f32 = 0.0
+    /// First baseline, from the top of the border box.
+    pub baseline: f32 = 0.0
+    /// False for display: none and for text, which has pieces instead.
+    pub shown: bool = false
+}
+
+@derive(Copy, Eq, Show) pub enum PieceKind {
+    /// Glyphs of a text node on one line.
+    Text
+    /// The part of an inline element on one line: what its background and border cover.
+    Inline
+}
+
+@derive(Copy, Eq, Show) pub struct Piece {
+    pub kind: PieceKind = .Text, pub node: u32 = 0
+    /// From the top left corner of the border box of the block that lays out the lines.
+    pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0
+    pub baseline: f32 = 0.0, pub line: u32 = 0
+    /// Range in `Lines.glyphs`. Advances already include letter and word spacing and justification.
+    pub glyphs: u32 = 0, pub count: u32 = 0
+    /// Range of bytes in the node's text after white-space processing, `Lines.text`.
+    pub text_from: u32 = 0, pub text_to: u32 = 0
+    /// Inline elements split over lines: whether this piece has the left and right edge.
+    pub starts: bool = true, pub ends: bool = true
+}
+
+/// Where a line is, from the top of the border box of the block that lays it out.
+@derive(Copy, Eq, Show) pub struct Row { pub y: f32 = 0.0, pub h: f32 = 0.0, pub baseline: f32 = 0.0 }
+
+/// The lines of one block that contains inline content, in painting order.
+@derive(Eq, Show) pub struct Lines {
+    pub pieces: Vec<Piece> = [], pub glyphs: Vec<Glyph> = [], pub text: str = "", pub count: u32 = 0
+    /// Only for text fields, where the caret can be on a line without any pieces.
+    pub rows: Vec<Row> = []
+}
+
+/// Indexed by node.
+pub struct Doc {
+    pub nodes: Vec<Node> = [], pub styles: Vec<Style> = [], pub boxes: Vec<Box> = [], pub lines: Vec<Lines> = []
+    pub free: Vec<u32> = []
+    /// Goes up whenever a node is inserted, moved or removed.
+    pub edits: u32 = 0
+    /// The window's size in CSS px, and device pixels per CSS px.
+    pub width: f32 = 0.0, pub height: f32 = 0.0, pub scale: f32 = 1.0
+}
+
+pub fn Doc.new(width: f32, height: f32, scale: f32) -> Doc {
+    let d = Doc { width, height, scale }
+    let _ = d.add(Node {})
+    let _ = d.add(Node { kind: .Element, tag: "root", dirty: DIRTY_STYLE | DIRTY_TREE | DIRTY_LAYOUT })
+    d
+}
+
+/// Stores a node that isn't in the tree yet.
+pub fn Doc.add(mut d: Doc, move n: Node) -> u32 {
+    if d.free.len() > 0 {
+        let at = d.free.pop() ?? NONE
+        d.nodes[at.to_u64()] = move n
+        d.styles[at.to_u64()] = Style {}
+        d.boxes[at.to_u64()] = Box {}
+        d.lines[at.to_u64()] = Lines {}
+        return at
+    }
+    d.nodes.push(move n)
+    d.styles.push(Style {})
+    d.boxes.push(Box {})
+    d.lines.push(Lines {})
+    (d.nodes.len() - 1).to_u32()
+}
+
+/// Puts `child` into `parent`, in front of `before`, or last when that is NONE. Moves it if it's already in the tree.
+pub fn Doc.insert(mut d: Doc, parent: u32, child: u32, before: u32) {
+    d.detach(child)
+    let prev = if before == NONE { d.nodes[parent.to_u64()].last } else { d.nodes[before.to_u64()].prev }
+    d.edits += 1
+    d.nodes[child.to_u64()].parent = parent
+    d.nodes[child.to_u64()].prev = prev
+    d.nodes[child.to_u64()].next = before
+    if prev == NONE { d.nodes[parent.to_u64()].first = child } else { d.nodes[prev.to_u64()].next = child }
+    if before == NONE { d.nodes[parent.to_u64()].last = child } else { d.nodes[before.to_u64()].prev = child }
+    d.mark(child, DIRTY_STYLE | DIRTY_TREE | DIRTY_LAYOUT)
+}
+
+/// Takes a node out of the tree without freeing it.
+pub fn Doc.detach(mut d: Doc, child: u32) {
+    let parent = d.nodes[child.to_u64()].parent
+    if parent == NONE { return }
+    d.edits += 1
+    let prev = d.nodes[child.to_u64()].prev
+    let next = d.nodes[child.to_u64()].next
+    d.mark(parent, DIRTY_TREE | DIRTY_LAYOUT)
+    if prev == NONE { d.nodes[parent.to_u64()].first = next } else { d.nodes[prev.to_u64()].next = next }
+    if next == NONE { d.nodes[parent.to_u64()].last = prev } else { d.nodes[next.to_u64()].prev = prev }
+    d.nodes[child.to_u64()].parent = NONE
+    d.nodes[child.to_u64()].prev = NONE
+    d.nodes[child.to_u64()].next = NONE
+}
+
+/// Frees a detached node and everything below it, with all parts.
+pub fn Doc.drop_tree(mut d: Doc, top: u32) {
+    let todo: Vec<u32> = [top]
+    loop {
+        let at = todo.pop() ?? NONE
+        if at == NONE { break }
+        for first in [d.nodes[at.to_u64()].first, d.nodes[at.to_u64()].parts] {
+            let c = first
+            while c != NONE {
+                todo.push(c)
+                c = d.nodes[c.to_u64()].next
+            }
+        }
+        d.nodes[at.to_u64()] = Node {}
+        d.free.push(at)
+    }
+}
+
+/// Gives `n` another part: see `Node.parts`.
+pub fn Doc.add_part(mut d: Doc, n: u32, tag: str) -> u32 {
+    let made = d.add(Node { kind: .Pseudo, tag: tag.clone(), parent: n, next: d.nodes[n.to_u64()].parts })
+    d.nodes[n.to_u64()].parts = made
+    made
+}
+
+/// The part of `n` with this tag, or NONE.
+pub fn Doc.part(d: Doc, n: u32, tag: str) -> u32 {
+    let p = d.nodes[n.to_u64()].parts
+    while p != NONE && d.nodes[p.to_u64()].tag != tag { p = d.nodes[p.to_u64()].next }
+    p
+}
+
+/// Frees all parts of `n`.
+pub fn Doc.drop_parts(mut d: Doc, n: u32) {
+    let p = d.nodes[n.to_u64()].parts
+    d.nodes[n.to_u64()].parts = NONE
+    while p != NONE {
+        let next = d.nodes[p.to_u64()].next
+        d.nodes[p.to_u64()] = Node {}
+        d.free.push(p)
+        p = next
+    }
+}
+
+/// Sets dirty bits on a node and tells its ancestors.
+pub fn Doc.mark(mut d: Doc, node: u32, bits: u32) {
+    d.nodes[node.to_u64()].dirty |= bits
+    let p = d.nodes[node.to_u64()].parent
+    while p != NONE {
+        if d.nodes[p.to_u64()].dirty & DIRTY_BELOW != 0 { return }
+        d.nodes[p.to_u64()].dirty |= DIRTY_BELOW
+        p = d.nodes[p.to_u64()].parent
+    }
+}
+
+/// The element that "#id" points to.
+pub fn Doc.linked(d: Doc, link: str) -> u32 {
+    if link.len() < 2 || !link.starts_with("#") { return NONE }
+    let id = link[1..]
+    for i in 1..d.nodes.len() { if d.nodes[i].kind is .Element && d.nodes[i].id == id { return i.to_u32() } }
+    NONE
+}
+
+/// Whether the user can write text into it.
+pub fn Node.is_text_field(n: Node) -> bool {
+    match n.role {
+        .TextArea => true
+        .Input => !((n.attr("type") ?? "text") is "checkbox" | "radio" | "range" | "color" | "button" | "submit" | "reset" | "file" | "hidden" | "image")
+        _ => false
+    }
+}
+
+/// Whether the attribute is there and has this value.
+/// The `title` attribute. In SVG it's an element: the first one inside.
+pub fn Doc.title_of(d: Doc, n: u32) -> Option<view str> {
+    let node: view Node = d.nodes[n.to_u64()]
+    if !(node.role is .Svg | .SvgChild) { return node.attr("title") }
+    let first = node.first
+    while first != NONE && d.nodes[first.to_u64()].kind is .Text { first = d.nodes[first.to_u64()].next }
+    if first == NONE || d.nodes[first.to_u64()].tag != "title" { return .None }
+    let text = d.nodes[first.to_u64()].first
+    if text == NONE { .None } else { .Some(d.nodes[text.to_u64()].text) }
+}
+
+pub fn Node.says(n: Node, name: str, value: str) -> bool { (n.attr(name) ?? return false) == value }
+
+pub fn Node.attr(n: Node, name: str) -> Option<view str> {
+    for a in n.attrs { if a.name == name { return .Some(a.value) } }
+    .None
+}
