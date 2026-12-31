@@ -1,0 +1,11 @@
+[  2%] Built target dia_runtime_core_built
+[  5%] Built target player-ui
+[ 10%] Built target dia-screen
+[ 15%] Built target dia-poke
+[ 28%] Built target dia_core
+[ 35%] Built target dia-core-tests
+[ 46%] Built target dia_web
+[ 56%] Built target diastole-preview
+[ 79%] Built target diastole
+[ 89%] Built target diastole-player
+[100%] Built target dia-runtime-tests
