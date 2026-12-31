@@ -1,0 +1,286 @@
+/// Where edges come close to each other or cross within one pixel row.
+namespace vector
+
+/// Some of the lines in `Row.lines`, those from `at` up to `end`.
+@derive(Copy) priv struct Span { priv at: u64 = 0, priv end: u64 = 0 }
+
+/// A run that goes from the top of a band to its bottom.
+@derive(Copy) priv struct Crossing {
+    priv top: f32 = 0.0, priv bottom: f32 = 0.0
+    priv winding: i32 = 0
+    /// Its current line and those after it.
+    priv lines: Span = Span {}
+}
+
+priv struct Overlap {
+    /// The runs that have to be resolved.
+    priv runs: Vec<Span> = []
+    /// Those of them that start further down.
+    priv waiting: Vec<Span> = []
+    /// The heights at which lines start or end.
+    priv cuts: Vec<f32> = []
+    /// What goes through the band between two cuts, from left to right.
+    priv crossings: Vec<Crossing> = []
+    /// Where they cross each other in it.
+    priv splits: Vec<f32> = []
+    // For `sample`: how the winding number changes at each place, at one height, and how many more heights are inside to
+    // the right of a place than to its left. Each with one bit per place that tells where it isn't 0.
+    priv changes: Vec<i32> = [], priv changed: Vec<u64> = []
+    priv steps: Vec<i32> = [], priv stepped: Vec<u64> = []
+}
+
+/// Places closer than this count as equal.
+priv const CLOSE: f32 = 0.0001
+
+/// Finds the visible edges of `o.runs`, which lie between `lo` and `hi`, with `winding` to the left of them.
+///
+/// The row is cut at every height where a line starts or ends, and where two of them cross. In the bands between those
+/// cuts all lines go from top to bottom without crossing, so their order from left to right is fixed.
+@overflow(wrap)
+priv fn resolve(mut o: Overlap, lines: [Line], lo: f32, hi: f32, winding: i32, even_odd: bool, mut edges: Vec<Edge>) {
+    find_cuts(mut o.cuts, o.runs, lines)
+    if o.cuts.len() * o.runs.len() > MOST_WORK {
+        sample(mut o, lines, lo, hi, 0.0, 1.0, winding, even_odd, mut edges)
+        return
+    }
+    o.crossings.clear()
+    o.waiting.clear()
+    o.waiting.append_copy(o.runs)
+    for k in 1..o.cuts.len() {
+        let top = o.cuts[k - 1]
+        let bottom = o.cuts[k]
+        next_band(mut o, lines, top, bottom)
+        if !band(mut o, bottom - top, winding, even_odd, mut edges) { sample(mut o, lines, lo, hi, top, bottom, winding, even_odd, mut edges) }
+    }
+}
+
+/// Up to this many looks at a line per cluster and row, or per band. After that, taking samples is faster.
+priv const MOST_WORK: u64 = 2048
+
+/// Moves on to the band from `top` to `bottom`.
+@overflow(wrap)
+priv fn next_band(mut o: Overlap, lines: [Line], top: f32, bottom: f32) {
+    let kept: u64 = 0
+    for i in 0..o.waiting.len() {
+        let run = o.waiting[i]
+        if lines[run.at].y0 > top {
+            o.waiting[kept] = run
+            kept += 1
+        } else {
+            o.crossings.push(Crossing { winding: lines[run.at].winding, lines: run })
+        }
+    }
+    o.waiting.truncate(kept)
+    kept = 0
+    for i in 0..o.crossings.len() {
+        let c = o.crossings[i]
+        // Level lines are over as soon as they start, at either end of a run too.
+        while c.lines.at < c.lines.end && lines[c.lines.at].y1 <= top { c.lines.at += 1 }
+        if c.lines.at == c.lines.end { continue }
+        let l = lines[c.lines.at]
+        c.top = if l.y0 == top { l.x0 } else { c.bottom }
+        c.bottom = x_at(l, bottom)
+        o.crossings[kept] = c
+        kept += 1
+    }
+    o.crossings.truncate(kept)
+}
+
+/// All heights at which lines start or end, from top to bottom.
+@overflow(wrap)
+priv fn find_cuts(mut cuts: Vec<f32>, runs: [Span], lines: [Line]) {
+    cuts.clear()
+    let heights = runs.len
+    for r in runs { heights += r.end - r.at }
+    // `insert` is faster for a few of them, but the time it takes grows with their square.
+    if heights < 48 {
+        for r in runs {
+            insert(mut cuts, lines[r.at].y0)
+            for l in lines[r.at..r.end] { insert(mut cuts, l.y1) }
+        }
+        return
+    }
+    for r in runs {
+        cuts.push(lines[r.at].y0)
+        for l in lines[r.at..r.end] { cuts.push(l.y1) }
+    }
+    cuts.sort_unstable_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let n: u64 = 1
+    for k in 1..cuts.len() {
+        if cuts[k] != cuts[n - 1] {
+            cuts[n] = cuts[k]
+            n += 1
+        }
+    }
+    cuts.truncate(n)
+}
+
+/// Keeps `list` sorted and without duplicates.
+priv fn insert(mut list: Vec<f32>, v: f32) {
+    let k = list.len()
+    while k > 0 && list[k - 1] > v { k -= 1 }
+    if k > 0 && list[k - 1] == v { return }
+    list.push(v)
+    let j = list.len() - 1
+    while j > k {
+        list[j] = list[j - 1]
+        j -= 1
+    }
+    list[k] = v
+}
+
+/// Adds the visible ones of `o.crossings`, in a band that is `high`. Returns false, and does nothing, if too many of them
+/// cross.
+@overflow(wrap)
+priv fn band(mut o: Overlap, high: f32, winding: i32, even_odd: bool, mut edges: Vec<Edge>) -> bool {
+    let moves = find_splits(mut o.splits, mut o.crossings)
+    if too_much(o.splits, o.crossings, moves) { return false }
+    if o.splits.len() == 0 {
+        // Some came closer than CLOSE and were moved: what counts is where they are most of the time.
+        if moves > 0 { sort_crossings(mut o.crossings, 0.0, 1.0) }
+        add_crossings(o.crossings, 0.0, 1.0, high, winding, even_odd, mut edges)
+        return true
+    }
+    insert(mut o.splits, 0.0)
+    insert(mut o.splits, 1.0)
+    for s in 1..o.splits.len() {
+        let t0 = o.splits[s - 1]
+        let t1 = o.splits[s]
+        sort_crossings(mut o.crossings, t0, t1)
+        add_crossings(o.crossings, t0, t1, high * (t1 - t0), winding, even_odd, mut edges)
+    }
+    true
+}
+
+/// Finds the heights at which crossings change places, where 0 is the top of the band and 1 its bottom. Afterwards they
+/// are sorted by where they are at the bottom, unless that is too much work. Returns how many places they moved for it.
+@overflow(wrap)
+priv fn find_splits(mut splits: Vec<f32>, mut list: Vec<Crossing>) -> u64 {
+    splits.clear()
+    let moves: u64 = 0
+    for i in 1..list.len() {
+        let c = list[i]
+        let j = i
+        while j > 0 && (list[j - 1].top > c.top || (list[j - 1].top == c.top && list[j - 1].bottom > c.bottom)) {
+            list[j] = list[j - 1]
+            j -= 1
+        }
+        list[j] = c
+    }
+    // Sorting by the bottom from here on swaps exactly those that cross.
+    for i in 1..list.len() {
+        let c = list[i]
+        let j = i
+        while j > 0 && list[j - 1].bottom > c.bottom {
+            let d0 = list[j - 1].top - c.top
+            let d1 = list[j - 1].bottom - c.bottom
+            if d0 < 0.0 && d1 > CLOSE { insert(mut splits, d0 / (d0 - d1)) }
+            list[j] = list[j - 1]
+            j -= 1
+        }
+        list[j] = c
+        moves += i - j
+        if too_much(splits, list, moves) { break }
+    }
+    moves
+}
+
+@inline(always) @overflow(wrap)
+priv fn too_much(splits: Vec<f32>, list: Vec<Crossing>, moves: u64) -> bool { splits.len() * list.len() > MOST_WORK || moves > MOST_WORK }
+
+/// Sorts by the middle between the heights `t0` and `t1`.
+@overflow(wrap)
+priv fn sort_crossings(mut list: Vec<Crossing>, t0: f32, t1: f32) {
+    let t = t0 + t1
+    for i in 1..list.len() {
+        let c = list[i]
+        let x = c.top * (2.0 - t) + c.bottom * t
+        let j = i
+        while j > 0 && list[j - 1].top * (2.0 - t) + list[j - 1].bottom * t > x {
+            list[j] = list[j - 1]
+            j -= 1
+        }
+        list[j] = c
+    }
+}
+
+@overflow(wrap)
+priv fn add_crossings(crossings: [Crossing], t0: f32, t1: f32, high: f32, winding: i32, even_odd: bool, mut edges: Vec<Edge>) {
+    let w = winding
+    for c in crossings {
+        let sign = border_sign(w, w + c.winding, even_odd)
+        w += c.winding
+        if sign != 0.0 {
+            let x0 = if t0 == 0.0 { c.top } else { c.top + (c.bottom - c.top) * t0 }
+            let x1 = if t1 == 1.0 { c.bottom } else { c.top + (c.bottom - c.top) * t1 }
+            edges.push(edge(x0, x1, high * sign))
+        }
+    }
+}
+
+/// How many places `sample` tells apart per pixel.
+priv const PLACES: f32 = 32.0
+
+/// Like `resolve` for the part from `top` to `bottom` of the row, but it looks at a few heights only and rounds x a
+/// little. The time it takes just grows with the number of lines, however they lie.
+@inline(never) @overflow(wrap)
+priv fn sample(mut o: Overlap, lines: [Line], lo: f32, hi: f32, top: f32, bottom: f32, winding: i32, even_odd: bool, mut edges: Vec<Edge>) {
+    let left = lo.floor()
+    let places = ((hi - left) * PLACES).to_u32().to_u64() + 2
+    let words = places / 64 + 1
+    make_places(mut o.changes, mut o.changed, places, words)
+    make_places(mut o.steps, mut o.stepped, places, words)
+    let changes = o.changes.slice_mut(0, places)
+    let changed = o.changed.slice_mut(0, words)
+    let steps = o.steps.slice_mut(0, places)
+    let stepped = o.stepped.slice_mut(0, words)
+    let count: u64 = 0
+    for r in o.runs { count += r.end - r.at }
+    let per_row: f32 = if count > 200000 { 1.0 } else if count > 20000 { 4.0 } else if count > 4000 { 8.0 } else { 16.0 }
+    let heights = ((bottom - top) * per_row).ceil().to_u32()
+    let share = (bottom - top) / heights.to_f32()
+    for h in 0..heights {
+        let y = top + (h.to_f32() + 0.5) * share
+        for r in o.runs {
+            for l in lines[r.at..r.end] {
+                if l.y0 <= y && l.y1 > y {
+                    let k = ((x_at(l, y) - left) * PLACES + 0.5).to_u32().to_u64()
+                    changes[k] += l.winding
+                    changed[k >> 6] |= 1u64 << (k & 63)
+                }
+            }
+        }
+        let w = winding
+        for i in 0..words {
+            let bits = changed[i]
+            changed[i] = 0
+            while bits != 0 {
+                let k = i * 64 + bits.trailing_zeros()
+                bits = bits & (bits - 1)
+                let sign = border_sign(w, w + changes[k], even_odd)
+                w += changes[k]
+                changes[k] = 0
+                if sign != 0.0 {
+                    steps[k] += if sign > 0.0 { 1 } else { -1 }
+                    stepped[i] |= 1u64 << (k & 63)
+                }
+            }
+        }
+    }
+    for i in 0..words {
+        let bits = stepped[i]
+        stepped[i] = 0
+        while bits != 0 {
+            let k = i * 64 + bits.trailing_zeros()
+            bits = bits & (bits - 1)
+            let x = left + k.to_u32().to_f32() / PLACES
+            if steps[k] != 0 { edges.push(edge(x, x, share * steps[k].to_f32())) }
+            steps[k] = 0
+        }
+    }
+}
+
+priv fn make_places(mut places: Vec<i32>, mut marks: Vec<u64>, count: u64, words: u64) {
+    if places.len() < count { places.append_copy(Vec.filled<i32>(2 * count - places.len(), 0)) }
+    if marks.len() < words { marks.append_copy(Vec.filled<u64>(2 * words - marks.len(), 0)) }
+}

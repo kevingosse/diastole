@@ -1,0 +1,53 @@
+/// Everything the core does with files. The rest of it only asks for this service, so whoever runs the core can put something
+/// around it: the C interface lets go of the lock meanwhile, and no thread of the app ever has to wait for a disk.
+namespace core
+
+pub service Disk {
+    /// Reads and checks a package.
+    fn open_package(path: str) -> Package fails { Refused }
+    /// Nothing if it can't be read.
+    fn read(path: str) -> Option<Vec<u8>>
+    /// Replaces a file in one step, so that a crash of the app can't leave half of it.
+    fn write(path: str, bytes: Vec<u8>) -> ()
+    fn remove(path: str) -> ()
+    fn size(path: str) -> Option<u64>
+    fn make_folder(path: str) -> ()
+}
+
+pub layer Disk.Real: Disk needs { std.sys.Fs, std.sys.Clock } {
+    fn open_package(path: str) -> Package fails { Refused } {
+        let stat = std.sys.Fs.stat(path) catch { _ => fail Refused { why: "can't read the package $path" } }
+        if stat.len > LARGEST_PACKAGE { fail Refused { why: "the package is larger than 512 MB" } }
+        let bytes = std.sys.Fs.read(path) catch { _ => fail Refused { why: "can't read the package $path" } }
+        parse_package(move bytes)?
+    }
+    fn read(path: str) -> Option<Vec<u8>> {
+        let bytes = std.sys.Fs.read(path) catch { _ => return .None }
+        .Some(bytes)
+    }
+    // Not std.sys.Fs.write_atomic(): that waits until everything is on the disk itself, which takes up to 80 ms. It would
+    // help if the PC lost its power right now, but then the app has other worries than which UI was the last one.
+    fn write(path: str, bytes: Vec<u8>) -> () {
+        // Another instance of the app may write the same file, so each writer needs its own temporary name.
+        let (process, seed) = std.sys.Fs.temp_seed(path)
+        let temp = "$path.$process-$seed.tmp"
+        let done = false
+        try {
+            std.sys.Fs.write(temp, bytes)?
+            // A virus scanner or another instance may hold the old file open for a moment.
+            for _ in 0..10 {
+                done = true
+                std.sys.Fs.rename(temp, path) catch { _ => done = false }
+                if done { break }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+        } catch { _ => {} }
+        if !done { std.sys.Fs.remove(temp) catch { _ => {} } }
+    }
+    fn remove(path: str) -> () { std.sys.Fs.remove(path) catch { _ => {} } }
+    fn size(path: str) -> Option<u64> {
+        let stat = std.sys.Fs.stat(path) catch { _ => return .None }
+        .Some(stat.len)
+    }
+    fn make_folder(path: str) -> () { std.sys.Fs.make_dir_all(path) catch { _ => {} } }
+}

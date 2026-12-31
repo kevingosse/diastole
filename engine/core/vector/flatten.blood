@@ -1,0 +1,515 @@
+/// From curves to straight lines, in device pixels, cropped to what is visible.
+namespace vector
+
+/// How far a curve may bulge out over the line that replaces it, in pixels.
+priv const BULGE: f32 = 0.02
+/// Lines shorter than this gain nothing: errors even out inside a pixel. See `Outline.cubic`.
+priv const SHORT: f32 = 0.5
+priv const MAX_STEPS: f32 = 1024.0
+/// From here on every curve becomes a single line. Only hostile input gets this far.
+priv const MAX_POINTS: u64 = 4_000_000
+
+/// Closed polygons. `xs` and `ys` hold `len` points, the rest is spare room.
+priv struct Outline {
+    priv xs: Vec<f32> = [], priv ys: Vec<f32> = []
+    priv len: u64 = 0
+    /// The first point of the current polygon.
+    priv start: u64 = 0
+    /// Where each finished polygon starts and ends in `xs`.
+    priv polygons: Vec<Range> = []
+}
+
+@derive(Copy, Eq, Show) priv struct Range { priv from: u64, priv to: u64 }
+
+priv fn clear_outline(mut o: Outline) {
+    o.len = 0
+    o.start = 0
+    o.polygons.clear()
+}
+
+/// Makes room for `extra` more points and one SIMD store beyond them.
+@inline priv fn Outline.room(mut o: Outline, extra: u64) {
+    if o.len + extra + 8 > o.xs.len() { o.grow(extra) }
+}
+
+@cold priv fn Outline.grow(mut o: Outline, extra: u64) {
+    let more: Vec<f32> = Vec.filled<f32>(o.len + 2 * extra + 256, 0.0)
+    o.xs.append_copy(more)
+    o.ys.append_copy(more)
+}
+
+@inline priv fn Outline.push(mut o: Outline, x: f32, y: f32) {
+    o.room(1)
+    o.xs[o.len] = x
+    o.ys[o.len] = y
+    o.len += 1
+}
+
+/// Ends the current polygon. It is turned so that it starts where its direction changes between up and down:
+/// from there on it falls apart into whole up and down runs.
+priv fn Outline.finish(mut o: Outline) {
+    let from = o.start
+    o.start = o.len
+    if o.len < from + 3 {
+        o.len = from
+        o.start = from
+        return
+    }
+    if o.xs[o.len - 1] != o.xs[from] || o.ys[o.len - 1] != o.ys[from] { o.push(o.xs[from], o.ys[from]) }
+    let turn = first_turn(o.ys[from..o.len])
+    if turn == 0 {
+        // Without height there is no area.
+        o.len = from
+        o.start = from
+        return
+    }
+    o.room(turn)
+    for k in 1..=turn {
+        o.xs[o.len] = o.xs[from + k]
+        o.ys[o.len] = o.ys[from + k]
+        o.len += 1
+    }
+    o.start = o.len
+    o.polygons.push(Range { from: from + turn, to: o.len })
+}
+
+/// The index of the first corner where the line changes from going down to going up or the other way round, or 0.
+priv fn first_turn(ys: [f32]) -> u64 {
+    let down = false
+    let up = false
+    for k in 1..ys.len {
+        if ys[k] > ys[k - 1] {
+            if up { return k - 1 }
+            down = true
+        } else if ys[k] < ys[k - 1] {
+            if down { return k - 1 }
+            up = true
+        }
+    }
+    0
+}
+
+/// Adds every subpath of `p`, transformed, as a polygon. With `crop`, curves outside of 0..w, 0..h are not refined.
+priv fn trace(mut o: Outline, p: Path, m: dom.Affine, crop: Option<Size>) {
+    let at: u64 = 0
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    for op in p.ops {
+        match op {
+            .Move => {
+                o.finish()
+                x = m.a * p.xs[at] + m.c * p.ys[at] + m.e
+                y = m.b * p.xs[at] + m.d * p.ys[at] + m.f
+                o.push(x, y)
+                at += 1
+            }
+            .Lines(n) => {
+                let count = n.to_u64()
+                o.lines(p.xs[at..at + count], p.ys[at..at + count], m)
+                x = o.xs[o.len - 1]
+                y = o.ys[o.len - 1]
+                at += count
+            }
+            .Quad => {
+                let bx = m.a * p.xs[at] + m.c * p.ys[at] + m.e
+                let by = m.b * p.xs[at] + m.d * p.ys[at] + m.f
+                let cx = m.a * p.xs[at + 1] + m.c * p.ys[at + 1] + m.e
+                let cy = m.b * p.xs[at + 1] + m.d * p.ys[at + 1] + m.f
+                let q = Quad { x0: x, y0: y, x1: bx, y1: by, x2: cx, y2: cy }
+                if crop is .Some(size) { o.quad_in(q, size, 40) } else { o.quad(q) }
+                x = cx
+                y = cy
+                at += 2
+            }
+            .Cubic => {
+                let bx = m.a * p.xs[at] + m.c * p.ys[at] + m.e
+                let by = m.b * p.xs[at] + m.d * p.ys[at] + m.f
+                let cx = m.a * p.xs[at + 1] + m.c * p.ys[at + 1] + m.e
+                let cy = m.b * p.xs[at + 1] + m.d * p.ys[at + 1] + m.f
+                let dx = m.a * p.xs[at + 2] + m.c * p.ys[at + 2] + m.e
+                let dy = m.b * p.xs[at + 2] + m.d * p.ys[at + 2] + m.f
+                let c = Cubic { x0: x, y0: y, x1: bx, y1: by, x2: cx, y2: cy, x3: dx, y3: dy }
+                if crop is .Some(size) { o.cubic_in(c, size, 40) } else { o.cubic(c) }
+                x = dx
+                y = dy
+                at += 3
+            }
+            .Arc => {
+                let a = transform_arc(arc_at(p, at), m)
+                let ex = m.a * p.xs[at + 4] + m.c * p.ys[at + 4] + m.e
+                let ey = m.b * p.xs[at + 4] + m.d * p.ys[at + 4] + m.f
+                if crop is .Some(size) { o.arc_in(a, x, y, ex, ey, size) } else { o.arc(a, ex, ey) }
+                x = ex
+                y = ey
+                at += 5
+            }
+            .Close => o.finish()
+        }
+    }
+    o.finish()
+}
+
+@derive(Copy) priv struct Size { priv w: f32, priv h: f32 }
+@derive(Copy) priv struct Quad { priv x0: f32, priv y0: f32, priv x1: f32, priv y1: f32, priv x2: f32, priv y2: f32 }
+@derive(Copy) priv struct Cubic { priv x0: f32, priv y0: f32, priv x1: f32, priv y1: f32, priv x2: f32, priv y2: f32, priv x3: f32, priv y3: f32 }
+
+@overflow(wrap)
+priv fn Outline.lines(mut o: Outline, xs: [f32], ys: [f32], m: dom.Affine) {
+    let n = xs.len
+    o.room(n)
+    let out_x = o.xs.slice_mut(o.len, o.len + n + 8)
+    let out_y = o.ys.slice_mut(o.len, o.len + n + 8)
+    let k: u64 = 0
+    if n >= 8 && ys.len >= n {
+        let a = std.simd.f32x8.splat(m.a)
+        let b = std.simd.f32x8.splat(m.b)
+        let c = std.simd.f32x8.splat(m.c)
+        let d = std.simd.f32x8.splat(m.d)
+        let e = std.simd.f32x8.splat(m.e)
+        let f = std.simd.f32x8.splat(m.f)
+        while k + 8 <= n {
+            let x = std.simd.f32x8.load_slice(xs, k)
+            let y = std.simd.f32x8.load_slice(ys, k)
+            std.simd.f32x8.store_slice(a * x + c * y + e, mut out_x, k)
+            std.simd.f32x8.store_slice(b * x + d * y + f, mut out_y, k)
+            k += 8
+        }
+    }
+    while k < n {
+        out_x[k] = m.a * xs[k] + m.c * ys[k] + m.e
+        out_y[k] = m.b * xs[k] + m.d * ys[k] + m.f
+        k += 1
+    }
+    o.len += n
+}
+
+/// 1/8 of a second derivative of length `bend` is how far one step bulges out. Steps divide it by their square.
+@inline priv fn Outline.steps(o: Outline, bend: f32, length: f32) -> u64 {
+    if o.len > MAX_POINTS { return 1 }
+    let n = least((bend / (8.0 * BULGE)).sqrt(), length / SHORT + 1.0)
+    // Written so that NaN gives 1.
+    if n > 1.0 { least(n, MAX_STEPS).ceil().to_u32().to_u64() } else { 1 }
+}
+
+@inline(always) priv fn hypot(x: f32, y: f32) -> f32 { (x * x + y * y).sqrt() }
+
+// Lines between points on a curve all lie on its inner side, which makes round shapes a little too small. So the
+// points between the ends move outwards by 1/12 of step * step * second derivative: then the lines enclose the same
+// area as the curve. That only changes the polynomial's coefficients.
+
+@overflow(wrap)
+priv fn Outline.cubic(mut o: Outline, c: Cubic) {
+    let ux = c.x0 - 2.0 * c.x1 + c.x2
+    let uy = c.y0 - 2.0 * c.y1 + c.y2
+    let vx = c.x1 - 2.0 * c.x2 + c.x3
+    let vy = c.y1 - 2.0 * c.y2 + c.y3
+    let bend = 6.0 * most(ux * ux + uy * uy, vx * vx + vy * vy).sqrt()
+    let length = hypot(c.x1 - c.x0, c.y1 - c.y0) + hypot(c.x2 - c.x1, c.y2 - c.y1) + hypot(c.x3 - c.x2, c.y3 - c.y2)
+    let n = o.steps(bend, length)
+    if n > 1 {
+        let h = 1.0 / n.to_f32()
+        let hh = h * h
+        let ax = vx - ux
+        let ay = vy - uy
+        let bx = 3.0 * ux
+        let by = 3.0 * uy
+        o.polynomial(n, h, Poly {
+            ax, bx, cx: 3.0 * (c.x1 - c.x0) - 0.5 * hh * ax, dx: c.x0 - hh * bx / 6.0
+            ay, by, cy: 3.0 * (c.y1 - c.y0) - 0.5 * hh * ay, dy: c.y0 - hh * by / 6.0
+        })
+    }
+    o.push(c.x3, c.y3)
+}
+
+@overflow(wrap)
+priv fn Outline.quad(mut o: Outline, q: Quad) {
+    let bx = q.x0 - 2.0 * q.x1 + q.x2
+    let by = q.y0 - 2.0 * q.y1 + q.y2
+    let length = hypot(q.x1 - q.x0, q.y1 - q.y0) + hypot(q.x2 - q.x1, q.y2 - q.y1)
+    let n = o.steps(2.0 * hypot(bx, by), length)
+    if n > 1 {
+        let h = 1.0 / n.to_f32()
+        o.polynomial(n, h, Poly {
+            ax: 0.0, bx, cx: 2.0 * (q.x1 - q.x0), dx: q.x0 - h * h * bx / 6.0
+            ay: 0.0, by, cy: 2.0 * (q.y1 - q.y0), dy: q.y0 - h * h * by / 6.0
+        })
+    }
+    o.push(q.x2, q.y2)
+}
+
+/// a * t^3 + b * t^2 + c * t + d on each axis.
+@derive(Copy) priv struct Poly {
+    priv ax: f32, priv bx: f32, priv cx: f32, priv dx: f32, priv ay: f32, priv by: f32, priv cy: f32, priv dy: f32
+}
+
+/// The points between the ends of a curve cut into `n` steps of `h`.
+@overflow(wrap)
+priv fn Outline.polynomial(mut o: Outline, n: u64, h: f32, p: Poly) {
+    let count = n - 1
+    o.room(count)
+    let xs = o.xs.slice_mut(o.len, o.len + count + 8)
+    let ys = o.ys.slice_mut(o.len, o.len + count + 8)
+    let ax = std.simd.f32x8.splat(p.ax)
+    let bx = std.simd.f32x8.splat(p.bx)
+    let cx = std.simd.f32x8.splat(p.cx)
+    let dx = std.simd.f32x8.splat(p.dx)
+    let ay = std.simd.f32x8.splat(p.ay)
+    let by = std.simd.f32x8.splat(p.by)
+    let cy = std.simd.f32x8.splat(p.cy)
+    let dy = std.simd.f32x8.splat(p.dy)
+    let step = std.simd.f32x8.splat(h)
+    let index = std.simd.f32x8.from_array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+    let k: u64 = 0
+    while k < count {
+        let t = index * step
+        std.simd.f32x8.store_slice(((ax * t + bx) * t + cx) * t + dx, mut xs, k)
+        std.simd.f32x8.store_slice(((ay * t + by) * t + cy) * t + dy, mut ys, k)
+        index = index + std.simd.f32x8.splat(8.0)
+        k += 8
+    }
+    o.len += count
+}
+
+/// The arc's points after its start, up to its exact end.
+@overflow(wrap)
+priv fn Outline.arc(mut o: Outline, a: Arc, ex: f32, ey: f32) {
+    // The longer half axis of the ellipse.
+    let squares = a.ux * a.ux + a.uy * a.uy + a.vx * a.vx + a.vy * a.vy
+    let area = 2.0 * (a.ux * a.vy - a.uy * a.vx).abs()
+    let radius = 0.5 * ((squares + area).sqrt() + most(squares - area, 0.0).sqrt())
+    let turn = a.sweep.abs()
+    let n = o.steps(radius * turn * turn, radius * turn)
+    // Even a dot needs corners.
+    let few = (turn * 1.2).ceil().to_u32().to_u64()
+    if n < few { n = few }
+    if n > 1 {
+        let step = a.sweep / n.to_f32()
+        let (sin0, cos0) = a.start.sin_cos()
+        let grow = 1.0 + step * step / 12.0
+        // The arc as centre + p * cos(k * step) + q * sin(k * step).
+        let px = std.simd.f32x8.splat((a.ux * cos0 + a.vx * sin0) * grow)
+        let py = std.simd.f32x8.splat((a.uy * cos0 + a.vy * sin0) * grow)
+        let qx = std.simd.f32x8.splat((a.vx * cos0 - a.ux * sin0) * grow)
+        let qy = std.simd.f32x8.splat((a.vy * cos0 - a.uy * sin0) * grow)
+        let cx = std.simd.f32x8.splat(a.cx)
+        let cy = std.simd.f32x8.splat(a.cy)
+        let (s1, c1) = step.sin_cos()
+        let s2 = 2.0 * s1 * c1
+        let c2 = 1.0 - 2.0 * s1 * s1
+        let s3 = s2 * c1 + c2 * s1
+        let c3 = c2 * c1 - s2 * s1
+        let s4 = 2.0 * s2 * c2
+        let c4 = 1.0 - 2.0 * s2 * s2
+        let s8 = 2.0 * s4 * c4
+        let c8 = 1.0 - 2.0 * s4 * s4
+        let sin = std.simd.f32x8.from_array([s1, s2, s3, s4, s4 * c1 + c4 * s1, s4 * c2 + c4 * s2, s4 * c3 + c4 * s3, s8])
+        let cos = std.simd.f32x8.from_array([c1, c2, c3, c4, c4 * c1 - s4 * s1, c4 * c2 - s4 * s2, c4 * c3 - s4 * s3, c8])
+        let turn_s = std.simd.f32x8.splat(s8)
+        let turn_c = std.simd.f32x8.splat(c8)
+        let count = n - 1
+        o.room(count)
+        let xs = o.xs.slice_mut(o.len, o.len + count + 8)
+        let ys = o.ys.slice_mut(o.len, o.len + count + 8)
+        let k: u64 = 0
+        while k < count {
+            std.simd.f32x8.store_slice(cx + px * cos + qx * sin, mut xs, k)
+            std.simd.f32x8.store_slice(cy + py * cos + qy * sin, mut ys, k)
+            let next = sin * turn_c + cos * turn_s
+            cos = cos * turn_c - sin * turn_s
+            sin = next
+            k += 8
+        }
+        o.len += count
+    }
+    o.push(ex, ey)
+}
+
+// Cropping. A curve that is entirely on one side of the visible area counts like a straight line there. A long curve
+// is halved until that is so, or until it is short enough to be drawn as a whole.
+
+/// More steps than this and halving first is worth it.
+priv const WHOLE: u64 = 16
+
+@inline priv fn beside(a: f32, b: f32, c: f32, d: f32, size: f32) -> bool {
+    most(most(a, b), most(c, d)) <= 0.0 || least(least(a, b), least(c, d)) >= size
+}
+
+priv fn Outline.cubic_in(mut o: Outline, c: Cubic, size: Size, depth: u32) {
+    if beside(c.x0, c.x1, c.x2, c.x3, size.w) || beside(c.y0, c.y1, c.y2, c.y3, size.h) {
+        o.push(c.x3, c.y3)
+        return
+    }
+    let ux = c.x0 - 2.0 * c.x1 + c.x2
+    let uy = c.y0 - 2.0 * c.y1 + c.y2
+    let vx = c.x1 - 2.0 * c.x2 + c.x3
+    let vy = c.y1 - 2.0 * c.y2 + c.y3
+    let bend = 6.0 * most(ux.abs() + uy.abs(), vx.abs() + vy.abs())
+    if depth == 0 || o.steps(bend, std.f32.INFINITY) <= WHOLE {
+        o.cubic(c)
+        return
+    }
+    let ax = 0.5 * c.x0 + 0.5 * c.x1
+    let ay = 0.5 * c.y0 + 0.5 * c.y1
+    let bx = 0.5 * c.x1 + 0.5 * c.x2
+    let by = 0.5 * c.y1 + 0.5 * c.y2
+    let dx = 0.5 * c.x2 + 0.5 * c.x3
+    let dy = 0.5 * c.y2 + 0.5 * c.y3
+    let abx = 0.5 * ax + 0.5 * bx
+    let aby = 0.5 * ay + 0.5 * by
+    let bdx = 0.5 * bx + 0.5 * dx
+    let bdy = 0.5 * by + 0.5 * dy
+    let mx = 0.5 * abx + 0.5 * bdx
+    let my = 0.5 * aby + 0.5 * bdy
+    o.cubic_in(Cubic { x0: c.x0, y0: c.y0, x1: ax, y1: ay, x2: abx, y2: aby, x3: mx, y3: my }, size, depth - 1)
+    o.cubic_in(Cubic { x0: mx, y0: my, x1: bdx, y1: bdy, x2: dx, y2: dy, x3: c.x3, y3: c.y3 }, size, depth - 1)
+}
+
+priv fn Outline.quad_in(mut o: Outline, q: Quad, size: Size, depth: u32) {
+    if beside(q.x0, q.x1, q.x2, q.x2, size.w) || beside(q.y0, q.y1, q.y2, q.y2, size.h) {
+        o.push(q.x2, q.y2)
+        return
+    }
+    let bend = 2.0 * ((q.x0 - 2.0 * q.x1 + q.x2).abs() + (q.y0 - 2.0 * q.y1 + q.y2).abs())
+    if depth == 0 || o.steps(bend, std.f32.INFINITY) <= WHOLE {
+        o.quad(q)
+        return
+    }
+    let ax = 0.5 * q.x0 + 0.5 * q.x1
+    let ay = 0.5 * q.y0 + 0.5 * q.y1
+    let bx = 0.5 * q.x1 + 0.5 * q.x2
+    let by = 0.5 * q.y1 + 0.5 * q.y2
+    let mx = 0.5 * ax + 0.5 * bx
+    let my = 0.5 * ay + 0.5 * by
+    o.quad_in(Quad { x0: q.x0, y0: q.y0, x1: ax, y1: ay, x2: mx, y2: my }, size, depth - 1)
+    o.quad_in(Quad { x0: mx, y0: my, x1: bx, y1: by, x2: q.x2, y2: q.y2 }, size, depth - 1)
+}
+
+priv fn Outline.arc_in(mut o: Outline, a: Arc, sx: f32, sy: f32, ex: f32, ey: f32, size: Size) {
+    let radius = hypot(hypot(a.ux, a.uy), hypot(a.vx, a.vy))
+    let turn = a.sweep.abs()
+    if turn < 1.6 {
+        // The arc leaves the line between its ends by at most this much.
+        let bulge = radius * turn * turn * 0.125
+        let x0 = least(sx, ex) - bulge
+        let x1 = most(sx, ex) + bulge
+        let y0 = least(sy, ey) - bulge
+        let y1 = most(sy, ey) + bulge
+        // With turns as small as the last one, that is less than the rounding errors of points at this radius.
+        if x1 <= 0.0 || x0 >= size.w || y1 <= 0.0 || y0 >= size.h || turn < 0.0005 {
+            o.push(ex, ey)
+            return
+        }
+    }
+    if o.steps(radius * turn * turn, std.f32.INFINITY) <= WHOLE {
+        o.arc(a, ex, ey)
+        return
+    }
+    let half = a.sweep * 0.5
+    let (s, c) = (a.start + half).sin_cos()
+    let mx = a.cx + a.ux * c + a.vx * s
+    let my = a.cy + a.uy * c + a.vy * s
+    o.arc_in(Arc { sweep: half, ..a }, sx, sy, mx, my, size)
+    o.arc_in(Arc { start: a.start + half, sweep: half, ..a }, mx, my, ex, ey, size)
+}
+
+/// Copies the polygons of `from`, with everything outside of 0..w, 0..h moved to the nearest point of the border.
+/// Inside, nothing changes: what is above, below or to the right has no influence there, and what is to the left only
+/// counts by its height.
+priv fn crop(mut o: Outline, from: Outline, size: Size) {
+    for r in from.polygons {
+        let box = points_box(from.xs[r.from..r.to], from.ys[r.from..r.to])
+        // A whole polygon outside goes down as much as up, so it doesn't count either.
+        if box.x1 <= 0.0 || box.y1 <= 0.0 || box.x0 >= size.w || box.y0 >= size.h { continue }
+        if box.x0 >= 0.0 && box.y0 >= 0.0 && box.x1 <= size.w && box.y1 <= size.h {
+            o.repeat(from.xs[r.from..r.to], from.ys[r.from..r.to])
+            continue
+        }
+        let ax = from.xs[r.from]
+        let ay = from.ys[r.from]
+        o.border(ax.clamp(0.0, size.w), ay.clamp(0.0, size.h), size)
+        for k in r.from + 1..r.to {
+            let bx = from.xs[k]
+            let by = from.ys[k]
+            let inside = ax >= 0.0 && ax <= size.w && ay >= 0.0 && ay <= size.h && bx >= 0.0 && bx <= size.w && by >= 0.0 && by <= size.h
+            if !inside { o.crossings(ax, ay, bx, by, size) }
+            o.border(bx.clamp(0.0, size.w), by.clamp(0.0, size.h), size)
+            ax = bx
+            ay = by
+        }
+        o.finish()
+    }
+}
+
+/// Adds a finished polygon.
+@overflow(wrap)
+priv fn Outline.repeat(mut o: Outline, xs: [f32], ys: [f32]) {
+    o.room(xs.len)
+    let from = o.len
+    let out_x = o.xs.slice_mut(from, from + xs.len + 8)
+    let out_y = o.ys.slice_mut(from, from + xs.len + 8)
+    let k: u64 = 0
+    while k + 8 <= xs.len {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(xs, k), mut out_x, k)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(ys, k), mut out_y, k)
+        k += 8
+    }
+    while k < xs.len {
+        out_x[k] = xs[k]
+        out_y[k] = ys[k]
+        k += 1
+    }
+    o.len += xs.len
+    o.start = o.len
+    o.polygons.push(Range { from, to: o.len })
+}
+
+/// Adds the points where a line crosses the four border lines, in order.
+priv fn Outline.crossings(mut o: Outline, ax: f32, ay: f32, bx: f32, by: f32, size: Size) {
+    if (ax <= 0.0 && bx <= 0.0) || (ax >= size.w && bx >= size.w) || (ay <= 0.0 && by <= 0.0) || (ay >= size.h && by >= size.h) {
+        // On one side all the way. It may still cross the lines of the two neighbouring sides.
+        if (ax >= 0.0 && ax <= size.w && bx >= 0.0 && bx <= size.w) || (ay >= 0.0 && ay <= size.h && by >= 0.0 && by <= size.h) { return }
+    }
+    let dx = bx.to_f64() - ax.to_f64()
+    let dy = by.to_f64() - ay.to_f64()
+    let at = [
+        crossing(ax, dx, 0.0), crossing(ax, dx, size.w), crossing(ay, dy, 0.0), crossing(ay, dy, size.h)
+    ]
+    for i in 1..4u64 {
+        let j = i
+        while j > 0 && at[j] < at[j - 1] {
+            let t = at[j]
+            at[j] = at[j - 1]
+            at[j - 1] = t
+            j -= 1
+        }
+    }
+    for t in at {
+        if t < 1.0 {
+            let x = (ax.to_f64() + dx * t).to_f32().clamp(0.0, size.w)
+            let y = (ay.to_f64() + dy * t).to_f32().clamp(0.0, size.h)
+            o.border(x, y, size)
+        }
+    }
+}
+
+/// How far along a line from `a` to `a + d` the value `to` is reached, or 2.0 when it isn't.
+@inline priv fn crossing(a: f32, d: f64, to: f32) -> f64 {
+    let t = (to.to_f64() - a.to_f64()) / d
+    if t > 0.0 && t < 1.0 { t } else { 2.0 }
+}
+
+/// Adds a point. A walk back and forth along one border line comes to the same as its first and last point.
+priv fn Outline.border(mut o: Outline, x: f32, y: f32, size: Size) {
+    if o.len >= o.start + 2 {
+        let px = o.xs[o.len - 1]
+        let py = o.ys[o.len - 1]
+        let side = (x == 0.0 || x == size.w) && x == px && x == o.xs[o.len - 2]
+        let cap = (y == 0.0 || y == size.h) && y == py && y == o.ys[o.len - 2]
+        if side || cap {
+            o.xs[o.len - 1] = x
+            o.ys[o.len - 1] = y
+            return
+        }
+    }
+    o.push(x, y)
+}

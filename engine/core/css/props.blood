@@ -1,0 +1,180 @@
+/// The properties the engine knows, and sets of them.
+namespace css
+
+/// Every longhand. Its CSS name is the variant's in snake case, with dashes.
+/// The order is the one values are computed in: a font size must be known before anything measured in `em`.
+@derive(Copy, Eq, Show, std.Enum) pub enum Prop {
+    ColorScheme, FontFamily, FontSize, FontWeight, FontStretch, FontStyle, LineHeight, Color
+
+    FontKerning, FontVariantLigatures, FontVariantCaps, FontVariantNumeric, FontFeatureSettings
+    WhiteSpaceCollapse, TextWrapMode, TextWrapStyle
+    LetterSpacing, WordSpacing, TextIndent, TextAlign, TextTransform, WordBreak, OverflowWrap, TabSize, TextShadow, TextUnderlineOffset
+    Visibility, PointerEvents, UserSelect, Cursor, CaretColor, AccentColor, ScrollbarColor
+    Fill, FillOpacity, FillRule, ClipRule, Stroke, StrokeOpacity, StrokeWidth, StrokeLinecap, StrokeLinejoin, StrokeMiterlimit
+    StrokeDasharray, StrokeDashoffset, AppRegion
+    TextFillColor, TextStrokeWidth, TextStrokeColor, PaintOrder
+    /// Of ::selection, which is no element of its own here.
+    SelectedBackground, SelectedColor
+    /// The last one children inherit.
+    TextAnchor
+
+    Display, Position, BoxSizing, Top, Right, Bottom, Left, Width, Height, MinWidth, MinHeight, MaxWidth, MaxHeight, AspectRatio
+    MarginTop, MarginRight, MarginBottom, MarginLeft, PaddingTop, PaddingRight, PaddingBottom, PaddingLeft
+    BorderTopStyle, BorderRightStyle, BorderBottomStyle, BorderLeftStyle, BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth
+    OverflowX, OverflowY, ScrollbarWidth, ScrollbarGutter, Order
+    FlexDirection, FlexWrap, FlexGrow, FlexShrink, FlexBasis
+    AlignItems, AlignSelf, AlignContent, JustifyItems, JustifySelf, JustifyContent, RowGap, ColumnGap
+    GridTemplateColumns, GridTemplateRows, GridTemplateAreas, GridAutoColumns, GridAutoRows, GridAutoFlow
+    GridColumnStart, GridColumnEnd, GridRowStart, GridRowEnd
+    VerticalAlign, TextOverflow, LineClamp, FieldSizing
+    /// The last one that only layout reads.
+    ContainerType
+
+    ZIndex, ObjectFit, ObjectPosition, BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor
+    BorderTopLeftRadius, BorderTopRightRadius, BorderBottomRightRadius, BorderBottomLeftRadius, BackgroundColor
+    BackgroundImage, BackgroundPositionX, BackgroundPositionY, BackgroundSize, BackgroundRepeat, BackgroundOrigin, BackgroundClip, BackgroundBlendMode
+    MaskImage, MaskPositionX, MaskPositionY, MaskSize, MaskRepeat, MaskOrigin, MaskClip, MaskComposite
+    BoxShadow, OutlineStyle, OutlineWidth, OutlineColor, OutlineOffset
+    TextDecorationLine, TextDecorationColor, TextDecorationStyle, TextDecorationThickness
+    MixBlendMode, Isolation, WillChange, TransformOrigin, TransformBox, Perspective, PerspectiveOrigin, BackfaceVisibility, TransformStyle
+    Filter, BackdropFilter, ClipPath, StopColor, StopOpacity, VectorEffect, TouchAction, Appearance, OverscrollBehaviorY, ScrollBehavior
+
+    /// The first one that can change without painting the element again.
+    Opacity, Transform, Translate, Rotate, Scale
+
+    /// The first one that isn't part of `dom.Style`, but of `Extra`.
+    Content, CounterReset, CounterIncrement, CounterSet, ContainerName
+    TransitionProperty, TransitionDuration, TransitionTimingFunction, TransitionDelay, TransitionBehavior
+    AnimationName, AnimationDuration, AnimationTimingFunction, AnimationDelay, AnimationIterationCount, AnimationDirection
+    AnimationFillMode, AnimationPlayState, AnimationComposition
+}
+
+pub fn Prop.inherited(p: Prop) -> bool { p.index() <= Prop.TextAnchor.index() }
+
+/// Whether `dom.Style` has a field for it.
+pub fn Prop.styled(p: Prop) -> bool { p.index() < Prop.Content.index() }
+
+/// The dirty bit a new value of this property needs.
+pub fn Prop.dirt(p: Prop) -> u32 {
+    let i = p.index()
+    if i >= Prop.Content.index() { return 0 }
+    if i >= Prop.Opacity.index() { return dom.DIRTY_MOVE }
+    // How something scrolls can't be seen.
+    if p is .OverscrollBehaviorY | .ScrollBehavior { return 0 }
+    if i > Prop.ContainerType.index() { return dom.DIRTY_PAINT }
+    match p {
+        .ColorScheme | .Color | .TextShadow | .TextUnderlineOffset | .Visibility | .PointerEvents | .UserSelect | .Cursor | .CaretColor | .AccentColor | .ScrollbarColor => dom.DIRTY_PAINT
+        .Fill | .FillOpacity | .FillRule | .ClipRule | .Stroke | .StrokeOpacity | .StrokeWidth | .StrokeLinecap | .StrokeLinejoin => dom.DIRTY_PAINT
+        .StrokeMiterlimit | .StrokeDasharray | .StrokeDashoffset | .TextAnchor | .AppRegion => dom.DIRTY_PAINT
+        .TextFillColor | .TextStrokeWidth | .TextStrokeColor | .PaintOrder | .SelectedBackground | .SelectedColor => dom.DIRTY_PAINT
+        // A border is part of the box and gets drawn.
+        .BorderTopStyle | .BorderRightStyle | .BorderBottomStyle | .BorderLeftStyle => dom.DIRTY_LAYOUT | dom.DIRTY_PAINT
+        .BorderTopWidth | .BorderRightWidth | .BorderBottomWidth | .BorderLeftWidth => dom.DIRTY_LAYOUT | dom.DIRTY_PAINT
+        // Clipping, stacking and glyphs can change while every box keeps its place.
+        .Display | .Position | .OverflowX | .OverflowY | .ScrollbarWidth | .ScrollbarGutter | .Order | .FontFamily | .FontSize | .FontWeight | .FontStretch | .FontStyle => dom.DIRTY_LAYOUT | dom.DIRTY_PAINT
+        _ => dom.DIRTY_LAYOUT
+    }
+}
+
+/// A set of 256 small numbers: properties, or bits of custom property names.
+@derive(Copy, Eq, Show) pub struct Set { pub w0: u64 = 0, pub w1: u64 = 0, pub w2: u64 = 0, pub w3: u64 = 0 }
+
+@inline pub fn Set.is_empty(s: Set) -> bool { s.w0 | s.w1 | s.w2 | s.w3 == 0 }
+@inline pub fn Set.meets(a: Set, b: Set) -> bool { a.w0 & b.w0 | a.w1 & b.w1 | a.w2 & b.w2 | a.w3 & b.w3 != 0 }
+@inline pub fn Set.and(a: Set, b: Set) -> Set { Set { w0: a.w0 & b.w0, w1: a.w1 & b.w1, w2: a.w2 & b.w2, w3: a.w3 & b.w3 } }
+@inline pub fn Set.or(a: Set, b: Set) -> Set { Set { w0: a.w0 | b.w0, w1: a.w1 | b.w1, w2: a.w2 | b.w2, w3: a.w3 | b.w3 } }
+@inline pub fn Set.minus(a: Set, b: Set) -> Set { Set { w0: a.w0 & ~b.w0, w1: a.w1 & ~b.w1, w2: a.w2 & ~b.w2, w3: a.w3 & ~b.w3 } }
+
+pub fn Set.put(mut s: Set, i: u64) {
+    let bit = 1u64 << (i & 63)
+    match (i >> 6) & 3 { 0 => { s.w0 |= bit }, 1 => { s.w1 |= bit }, 2 => { s.w2 |= bit }, _ => { s.w3 |= bit } }
+}
+
+pub fn Set.drop(mut s: Set, i: u64) {
+    let bit = 1u64 << (i & 63)
+    match (i >> 6) & 3 { 0 => { s.w0 &= ~bit }, 1 => { s.w1 &= ~bit }, 2 => { s.w2 &= ~bit }, _ => { s.w3 &= ~bit } }
+}
+
+@inline pub fn Set.has(s: Set, i: u64) -> bool {
+    let w = match (i >> 6) & 3 { 0 => s.w0, 1 => s.w1, 2 => s.w2, _ => s.w3 }
+    (w >> (i & 63)) & 1 != 0
+}
+
+@inline pub fn Set.holds(s: Set, p: Prop) -> bool { s.has(p.index()) }
+@inline pub fn Set.add(mut s: Set, p: Prop) { s.put(p.index()) }
+
+/// Takes out the smallest property.
+pub fn Set.pull(mut s: Set) -> Option<Prop> {
+    if s.w0 != 0 { let i = s.w0.trailing_zeros(); s.w0 &= s.w0 - 1; return .Some(Prop.of(i)) }
+    if s.w1 != 0 { let i = s.w1.trailing_zeros(); s.w1 &= s.w1 - 1; return .Some(Prop.of(i + 64)) }
+    if s.w2 != 0 { let i = s.w2.trailing_zeros(); s.w2 &= s.w2 - 1; return .Some(Prop.of(i + 128)) }
+    if s.w3 != 0 { let i = s.w3.trailing_zeros(); s.w3 &= s.w3 - 1; return .Some(Prop.of(i + 192)) }
+    .None
+}
+
+/// All numbers below n.
+priv fn first_ones(n: u64) -> Set {
+    let s = Set {}
+    for i in 0..n { s.put(i) }
+    s
+}
+
+/// The properties children inherit, and those with a field in `dom.Style`.
+pub const INHERITED: Set = first_ones(Prop.Display.index())
+pub const STYLED: Set = first_ones(Prop.Content.index())
+
+/// The property with this CSS name. Old names with a prefix count as the new ones.
+pub fn prop_named(name: str) -> Option<Prop> {
+    let b: [u8] = name
+    if b.len() == 0 { return .None }
+    if b[0] != '-' {
+        if name.contains("_") { return .None }
+        let known = Prop.from_name(std.text.replace(name, "-", "_"))
+        // These only exist with a prefix, or not at all.
+        if known is .Some(p) { if p is .TextFillColor | .TextStrokeWidth | .TextStrokeColor | .SelectedBackground | .SelectedColor { return .None } }
+        return if known.is_some() { known } else { side_named(name) }
+    }
+    match name {
+        "-webkit-user-select" => .Some(.UserSelect), "-webkit-line-clamp" => .Some(.LineClamp), "-webkit-app-region" => .Some(.AppRegion)
+        "-webkit-text-fill-color" => .Some(.TextFillColor), "-webkit-text-stroke-width" => .Some(.TextStrokeWidth), "-webkit-text-stroke-color" => .Some(.TextStrokeColor)
+        "-webkit-appearance" => .Some(.Appearance)
+        "-webkit-font-feature-settings" => .Some(.FontFeatureSettings)
+        "-webkit-backdrop-filter" => .Some(.BackdropFilter), "-webkit-filter" => .Some(.Filter), "-webkit-clip-path" => .Some(.ClipPath)
+        "-webkit-background-clip" => .Some(.BackgroundClip), "-webkit-background-size" => .Some(.BackgroundSize), "-webkit-background-origin" => .Some(.BackgroundOrigin)
+        "-webkit-mask-image" => .Some(.MaskImage), "-webkit-mask-size" => .Some(.MaskSize), "-webkit-mask-repeat" => .Some(.MaskRepeat)
+        "-webkit-mask-position-x" => .Some(.MaskPositionX), "-webkit-mask-position-y" => .Some(.MaskPositionY)
+        "-webkit-mask-origin" => .Some(.MaskOrigin), "-webkit-mask-clip" => .Some(.MaskClip), "-webkit-mask-composite" => .Some(.MaskComposite)
+        "-webkit-box-sizing" => .Some(.BoxSizing), "-webkit-box-shadow" => .Some(.BoxShadow), "-webkit-opacity" => .Some(.Opacity)
+        "-webkit-transform" => .Some(.Transform), "-webkit-transform-origin" => .Some(.TransformOrigin), "-webkit-perspective" => .Some(.Perspective)
+        "-webkit-backface-visibility" => .Some(.BackfaceVisibility), "-webkit-transform-style" => .Some(.TransformStyle), "-webkit-align-items" => .Some(.AlignItems), "-webkit-justify-content" => .Some(.JustifyContent)
+        "-webkit-flex-direction" => .Some(.FlexDirection), "-webkit-flex-wrap" => .Some(.FlexWrap)
+        "-webkit-animation-name" => .Some(.AnimationName), "-webkit-animation-duration" => .Some(.AnimationDuration), "-webkit-animation-delay" => .Some(.AnimationDelay)
+        _ => .None
+    }
+}
+
+/// Logical names. Lines always run from left to right here, and from top to bottom.
+priv fn side_named(name: str) -> Option<Prop> {
+    match name {
+        "inline-size" => .Some(.Width), "min-inline-size" => .Some(.MinWidth), "max-inline-size" => .Some(.MaxWidth)
+        "block-size" => .Some(.Height), "min-block-size" => .Some(.MinHeight), "max-block-size" => .Some(.MaxHeight)
+        "inset-inline-start" => .Some(.Left), "inset-inline-end" => .Some(.Right), "inset-block-start" => .Some(.Top), "inset-block-end" => .Some(.Bottom)
+        "margin-inline-start" => .Some(.MarginLeft), "margin-inline-end" => .Some(.MarginRight), "margin-block-start" => .Some(.MarginTop), "margin-block-end" => .Some(.MarginBottom)
+        "padding-inline-start" => .Some(.PaddingLeft), "padding-inline-end" => .Some(.PaddingRight)
+        "padding-block-start" => .Some(.PaddingTop), "padding-block-end" => .Some(.PaddingBottom)
+        "border-inline-start-width" => .Some(.BorderLeftWidth), "border-inline-start-style" => .Some(.BorderLeftStyle), "border-inline-start-color" => .Some(.BorderLeftColor)
+        "border-inline-end-width" => .Some(.BorderRightWidth), "border-inline-end-style" => .Some(.BorderRightStyle), "border-inline-end-color" => .Some(.BorderRightColor)
+        "border-block-start-width" => .Some(.BorderTopWidth), "border-block-start-style" => .Some(.BorderTopStyle), "border-block-start-color" => .Some(.BorderTopColor)
+        "border-block-end-width" => .Some(.BorderBottomWidth), "border-block-end-style" => .Some(.BorderBottomStyle), "border-block-end-color" => .Some(.BorderBottomColor)
+        "border-start-start-radius" => .Some(.BorderTopLeftRadius), "border-start-end-radius" => .Some(.BorderTopRightRadius)
+        "border-end-start-radius" => .Some(.BorderBottomLeftRadius), "border-end-end-radius" => .Some(.BorderBottomRightRadius)
+        "overflow-inline" => .Some(.OverflowX), "overflow-block" => .Some(.OverflowY), "overscroll-behavior-block" => .Some(.OverscrollBehaviorY)
+        _ => .None
+    }
+}
+
+/// The CSS name, for messages and tests.
+pub fn Prop.css(p: Prop) -> str {
+    let name = std.text.replace(p.name(), "_", "-")
+    if p is .TextFillColor | .TextStrokeWidth | .TextStrokeColor { "-webkit-$name" } else { name }
+}

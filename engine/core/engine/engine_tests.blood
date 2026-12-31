@@ -1,0 +1,789 @@
+namespace engine
+
+/// Writes commands the way engine/script does.
+struct Script { words: Vec<u32> = [], text: str = "" }
+
+fn Script.say(mut s: Script, text: str) {
+    s.words.push(s.text.len().to_u32())
+    s.words.push(text.len().to_u32())
+    s.text.push(text)
+}
+fn Script.element(mut s: Script, n: u32, parent: u32, tag: str) {
+    for w in [C_ELEMENT, n, parent, 0] { s.words.push(w) }
+    s.say(tag)
+}
+fn Script.write(mut s: Script, n: u32, parent: u32, text: str) {
+    for w in [C_TEXT, n, parent, 0] { s.words.push(w) }
+    s.say(text)
+}
+fn Script.set(mut s: Script, n: u32, name: str, value: str) {
+    s.words.push(C_SET)
+    s.words.push(n)
+    s.say(name)
+    s.say(value)
+}
+fn Script.send(mut s: Script, words: [u32]) { for w in words { s.words.push(w) } }
+
+/// Returns what apply returns.
+fn Engine.run(mut e: Engine, mut s: Script) -> bool needs { dom.Text, paint.Atlas } {
+    let answered = e.apply(s.words, s.text)
+    s = Script {}
+    answered
+}
+
+/// 200 by 100, and every character is a square with sides of 10 px.
+fn small(css: str) -> Engine {
+    let all = r"* { font: 10px/1 Ahem } "
+    all.push(css)
+    let e = Engine.new(all, 200.0, 100.0, 1.0, css.Media {})
+    e.set_active(true)
+    e.events.clear()
+    e
+}
+
+fn mouse(what: u32, x: f32, y: f32) -> PointerInput { PointerInput { what, x, y, button: 0, buttons: if what == DOWN { 1 } else { 0 } } }
+
+fn Engine.click(mut e: Engine, x: f32, y: f32) needs { dom.Text } {
+    e.pointer(mouse(DOWN, x, y), 0.0)
+    e.pointer(mouse(UP, x, y), 0.0)
+}
+
+/// Kinds and targets of everything that waits to be fetched, which is then gone.
+fn Engine.told(mut e: Engine) -> str {
+    let out = ""
+    for v in e.events.list {
+        if out.len() != 0 { out.push(" ") }
+        out.push(match v.kind { POINTER => "pointer${v.what}", KEY => "key", PRESS => "press", FOCUSED => "focus", EDITED => if v.flags & FINAL != 0 { "change" } else { "input" }, SUBMIT => "submit", SCROLLED => "scroll", COPY => "copy", PASTE => "paste", DRAG => "drag", MAXIMIZE => "maximize", ACTIVE => if v.from != 0 { "active" } else { "inactive" }, REACHED => "reached", _ => "other" })
+        out.push(":${v.target}")
+    }
+    e.events.clear()
+    out
+}
+
+test "commands build the document" provide { dom.Text.Ahem, paint.Atlas.Squares, CanvasWords } {
+    let e = small(r"p { margin: 0; width: 50px } .wide { width: 120px }")
+    let s = Script {}
+    s.element(2, 1, "div")
+    s.element(3, 2, "p")
+    s.write(4, 3, "ab")
+    s.element(5, 2, "p")
+    s.set(5, "class", " wide  tall ")
+    let _ = e.run(mut s)
+    let box = e.measure(3) ?? [0.0; 14]
+    assert box[2] == 50.0
+    assert box[3] == 10.0
+    assert (e.measure(5) ?? [0.0; 14])[2] == 120.0
+    s.send([C_MOVE, 5, 2, 3])
+    s.set(4, "ignored", "")
+    let _ = e.run(mut s)
+    assert (e.measure(5) ?? [0.0; 14])[1] == 0.0
+    s.send([C_REMOVE, 2])
+    let _ = e.run(mut s)
+    assert e.measure(3).is_none()
+    // The number can be used again.
+    s.element(3, 1, "p")
+    s.write(2, 3, "abc")
+    let _ = e.run(mut s)
+    assert (e.measure(3) ?? [0.0; 14])[3] == 10.0
+}
+
+test "frames stop when nothing moves" provide { dom.Text.Ahem, paint.Atlas.Squares, CanvasWords } {
+    let e = small(r"div { width: 50px; height: 20px; background: red }")
+    let s = Script {}
+    s.element(2, 1, "div")
+    let _ = e.run(mut s)
+    assert e.frame(0.0) & CHANGED == CHANGED
+    assert e.frame(16.0) == 0
+    s.set(2, "style", "width: 60px")
+    let _ = e.run(mut s)
+    assert e.frame(32.0) & CHANGED == CHANGED
+    assert e.frame(48.0) == 0
+}
+
+test "clicks, focus and typing" provide { dom.Text.Ahem, paint.Atlas.Squares, CanvasWords } {
+    let e = small(r"button, input { display: block; width: 100px; height: 20px; padding: 0; border: 0 }")
+    let s = Script {}
+    s.element(2, 1, "button")
+    s.element(3, 1, "input")
+    s.send([C_WANTS, G_UP | G_FOCUS])
+    let _ = e.run(mut s)
+    let _ = e.frame(0.0)
+    e.pointer(mouse(DOWN, 10.0, 10.0), 0.0)
+    e.pointer(mouse(UP, 10.0, 10.0), 50.0)
+    assert e.told() == "focus:2 pointer2:2"
+    e.pointer(mouse(DOWN, 10.0, 30.0), 1000.0)
+    e.pointer(mouse(UP, 10.0, 30.0), 1050.0)
+    assert e.told() == "focus:3 pointer2:3"
+    e.text("abc")
+    e.text("d")
+    assert e.doc.nodes[e.node(3).to_u64()].text == "abcd"
+    assert e.told() == "input:3 input:3"
+    e.key(false, "ArrowLeft", "ArrowLeft", 0, 0)
+    e.key(false, "Backspace", "Backspace", 0, 0)
+    assert e.doc.nodes[e.node(3).to_u64()].text == "abd"
+    e.key(false, "z", "KeyZ", 0, CTRL)
+    assert e.doc.nodes[e.node(3).to_u64()].text == "abcd"
+    // With a single line, "up" goes to its start and "down" to its end.
+    e.key(false, "ArrowUp", "ArrowUp", 0, 0)
+    e.text("(")
+    e.key(false, "ArrowDown", "ArrowDown", 0, 0)
+    e.text(")")
+    assert e.doc.nodes[e.node(3).to_u64()].text == "(abcd)"
+    // Leaving the field makes the value final.
+    let _ = e.told()
+    e.key(false, "Tab", "Tab", 0, 0)
+    assert e.told() == "change:3 focus:2"
+}
+
+fn Engine.look(mut e: Engine, name: u32) -> str needs { dom.Text } { "${e.style(name, "opacity")} ${e.style(name, "width")}" }
+
+test "a window without the keyboard" provide { dom.Text.Ahem, paint.Atlas.Squares, CanvasWords } {
+    let e = small(r"input { display: block; width: 100px; height: 20px; opacity: 1 } input:focus { opacity: .5 } input:focus-visible { width: 50px } div:focus-within { opacity: .25 }")
+    let s = Script {}
+    s.element(4, 1, "div")
+    s.element(2, 4, "input")
+    s.element(3, 4, "input")
+    s.send([C_WANTS, G_FOCUS, C_FOCUS, 2, 0])
+    let _ = e.run(mut s)
+    assert e.told() == "focus:2"
+    assert "${e.look(2)}, ${e.style(4, "opacity")}" == "0.5 50px, 0.25"
+    // Nothing looks focused any more, but the element keeps the focus.
+    e.set_active(false)
+    e.set_active(false)
+    assert e.told() == "inactive:2"
+    assert "${e.look(2)}, ${e.style(4, "opacity")}" == "1 100px, 1"
+    // Now the script moves the focus. That shows only when the window is active again.
+    s.send([C_FOCUS, 3, 0])
+    let _ = e.run(mut s)
+    assert e.told() == ""
+    assert e.look(3) == "1 100px"
+    e.set_active(true)
+    assert e.told() == "active:3"
+    assert "${e.look(2)}, ${e.look(3)}, ${e.style(4, "opacity")}" == "1 100px, 0.5 50px, 0.25"
+}
+
+test "the script can prevent what usually happens" provide { dom.Text.Ahem, paint.Atlas.Squares, CanvasWords } {
+    let e = small(r"input { display: block; width: 100px; height: 20px }")
+    let s = Script {}
+    s.element(2, 1, "input")
+    s.send([C_WANTS, G_KEY, C_FOCUS, 2, 0])
+    let _ = e.run(mut s)
+    e.key(false, "a", "KeyA", 0, 0)
+    e.text("a")
+    e.key(false, "b", "KeyB", 0, 0)
+    e.text("b")
+    assert e.doc.nodes[2].text == ""
+    // It isn't asked about the second key before it has answered about the first.
+    assert e.events.list.len() == 1
+    let first = e.events.list[0].number
+    s.send([C_ANSWER, first, 0])
+    let _ = e.run(mut s)
+    assert e.doc.nodes[2].text == "" && e.events.list.len() == 2
+    s.send([C_ANSWER, first + 1, 1])
+    let _ = e.run(mut s)
+    assert e.doc.nodes[2].text == "b"
+}
+
+test "what happens right after a click waits until the click has chosen the field" provide { dom.Text.Ahem, paint.Atlas.Squares, CanvasWords } {
+    let e = small(r"input { display: block; width: 100px; height: 20px }")
+    let s = Script {}
+    s.element(2, 1, "input")
+    s.send([C_WANTS, G_DOWN | G_UP | G_FOCUS])
+    let _ = e.run(mut s)
+    let _ = e.frame(0.0)
+    e.click(10.0, 10.0)
+    e.text("a")
+    e.key(false, "b", "KeyB", 0, 0)
+    e.text("b")
+    e.compose("c", 1)
+    assert e.focus.field == dom.NONE && e.doc.nodes[2].text == ""
+    let first = e.events.list[0].number
+    assert e.told() == "pointer1:2"
+    s.send([C_ANSWER, first, 1])
+    let _ = e.run(mut s)
+    // First the focus, then the button goes up.
+    assert e.focus.field == 2 && e.doc.nodes[2].text == "abc"
+    assert e.told() == "focus:2 pointer2:2 input:2 input:2 input:2"
+}
+
+test "a mark waits until the script has been told everything before it" provide { dom.Text.Ahem, paint.Atlas.Squares, CanvasWords } {
+    let e = small(r"button { display: block; width: 100px; height: 20px; padding: 0; border: 0 }")
+    let s = Script {}
+    s.element(2, 1, "button")
+    s.send([C_WANTS, 511])
+    let _ = e.run(mut s)
+    let _ = e.frame(0.0)
+    let _ = e.told()
+    e.after_input()
+    assert e.told() == "reached:0"
+    e.pointer(mouse(DOWN, 5.0, 5.0), 0.0)
+    let first = e.pending[0].number
+    e.pointer(mouse(UP, 5.0, 5.0), 0.0)
+    e.after_input()
+    e.pointer(mouse(MOVE, 6.0, 5.0), 0.0)
+    assert e.told() == "pointer1:2"
+    s.send([C_WANTS, 511])
+    assert !e.run(mut s)
+    s.send([C_ANSWER, first, 1])
+    assert e.run(mut s)
+    assert e.told() == "focus:2 pointer2:2 reached:0 pointer0:2"
+}
+
+test "checkboxes, labels and radio buttons" provide { dom.Text.Ahem, paint.Atlas.Squares, CanvasWords } {
+    let e = small(r"input { display: block; width: 20px; height: 20px; margin: 0 } label { display: block; height: 20px }")
+    let s = Script {}
+    s.element(2, 1, "input")
+    s.set(2, "type", "checkbox")
+    s.set(2, "id", "box")
+    s.element(3, 1, "label")
+    s.set(3, "for", "box")
+    s.write(4, 3, "text")
+    for i in 5..7u32 {
+        s.element(i, 1, "input")
+        s.set(i, "type", "radio")
+        s.set(i, "name", "one")
+    }
+    let _ = e.run(mut s)
+    let _ = e.frame(0.0)
+    e.click(5.0, 5.0)
+    assert e.doc.nodes[2].state & dom.CHECKED != 0
+    assert e.told() == "input:2 change:2"
+    e.click(5.0, 25.0)
+    assert e.doc.nodes[2].state & dom.CHECKED == 0
+    assert e.told() == "press:2 input:2 change:2"
+    e.click(5.0, 45.0)
+    e.click(5.0, 65.0)
+    assert e.doc.nodes[5].state & dom.CHECKED == 0 && e.doc.nodes[6].state & dom.CHECKED != 0
+}
+
+/// What can't be used, by the script's numbers.
+fn Engine.disabled(e: Engine) -> str {
+    let out = ""
+    for i in 0..e.names.len() { if e.doc.nodes[i].state & dom.DISABLED != 0 { out.push("${e.names[i]} ") } }
+    out
+}
+
+test "a disabled fieldset disables the controls in it, but not those in its legend" provide { dom.Text.Ahem, paint.Atlas.Squares, CanvasWords } {
+    let e = small("")
+    let s = Script {}
+    s.element(2, 1, "fieldset")
+    s.element(3, 2, "legend")
+    s.element(4, 3, "input")
+    s.element(5, 2, "div")
+    s.element(6, 5, "button")
+    s.set(2, "disabled", "")
+    let _ = e.run(mut s)
+    assert e.disabled() == "2 6 "
+    // Also what comes later: from another place, or in a fieldset of its own.
+    s.element(7, 1, "p")
+    s.element(8, 7, "input")
+    let _ = e.run(mut s)
+    assert e.disabled() == "2 6 "
+    s.send([C_MOVE, 7, 5, 0])
+    s.element(9, 5, "fieldset")
+    s.element(10, 9, "legend")
+    s.element(11, 10, "select")
+    let _ = e.run(mut s)
+    assert e.disabled() == "2 6 8 9 11 "
+    s.set(6, "disabled", "")
+    s.send([C_UNSET, 2])
+    s.say("disabled")
+    let _ = e.run(mut s)
+    assert e.disabled() == "6 "
+}
+
+fn Engine.tip_at(mut e: Engine, x: f32, y: f32) -> str needs { dom.Text, paint.Atlas, paint.Words } {
+    e.pointer(mouse(MOVE, x, y), 0.0)
+    let _ = e.frame(0.0)
+    e.tip()
+}
+
+test "a tooltip comes from the nearest title, and in SVG that's an element" provide { dom.Text.Ahem, paint.Atlas.Squares, CanvasWords } {
+    let e = small(r"div, svg { display: block; height: 20px } span { display: inline-block; width: 50px; height: 20px }")
+    let s = Script {}
+    s.element(2, 1, "div")
+    s.set(2, "title", "Outside")
+    s.element(3, 2, "span")
+    s.element(4, 2, "span")
+    s.set(4, "title", "")
+    s.element(5, 1, "svg")
+    s.element(6, 5, "g")
+    s.element(7, 6, "title")
+    s.write(8, 7, "Drawn")
+    s.element(9, 6, "rect")
+    for (name, value) in [("width", "50"), ("height", "20"), ("title", "no")] { s.set(9, name, value) }
+    let _ = e.run(mut s)
+    let _ = e.frame(0.0)
+    assert e.tip() == ""
+    assert e.tip_at(5.0, 5.0) == "${e.doc.nodes[3].parent} Outside"
+    assert e.tip_at(55.0, 5.0) == ""
+    assert e.tip_at(5.0, 25.0) == "${e.doc.nodes[9].parent} Drawn"
+    assert e.tip_at(105.0, 25.0) == ""
+    e.pointer(mouse(LEAVE, 0.0, 0.0), 0.0)
+    assert e.tip() == ""
+}
+
+test "a part of the page moves the window like a title bar" provide { dom.Text.Ahem, paint.Atlas.Squares, CanvasWords } {
+    let e = small(r"header { height: 20px; -webkit-app-region: drag } button { width: 50px; height: 20px; padding: 0; border: 0 }")
+    let s = Script {}
+    s.element(2, 1, "header")
+    s.element(3, 2, "button")
+    let _ = e.run(mut s)
+    let _ = e.frame(0.0)
+    e.pointer(mouse(DOWN, 100.0, 10.0), 0.0)
+    assert e.told() == "drag:0"
+    // The window's own loop swallows what follows.
+    e.pointer(mouse(CANCEL, 0.0, 0.0), 80.0)
+    e.pointer(mouse(DOWN, 101.0, 10.0), 300.0)
+    assert e.told() == "maximize:0"
+    e.pointer(mouse(UP, 101.0, 10.0), 350.0)
+    e.pointer(mouse(DOWN, 100.0, 10.0), 2000.0)
+    assert e.told() == "drag:0"
+    e.pointer(mouse(DOWN, 10.0, 10.0), 4000.0)
+    e.pointer(mouse(DOWN, 100.0, 50.0), 6000.0)
+    assert e.told() == ""
+    // Also when the script listens and is slow.
+    s.send([C_WANTS, G_DOWN | G_UP])
+    let _ = e.run(mut s)
+    for at in [8000.0f64, 8100.0] {
+        e.pointer(mouse(DOWN, 100.0, 10.0), at)
+        e.pointer(mouse(UP, 100.0, 10.0), at + 50.0)
+    }
+    let first = e.events.list[0].number
+    assert e.told() == "pointer1:2 drag:0"
+    s.send([C_ANSWER, first, 1])
+    let _ = e.run(mut s)
+    assert e.told() == "pointer2:2 pointer1:2 maximize:0"
+}
+
+test "what is inert is as good as not there" provide { dom.Text.Ahem, paint.Atlas.Squares, CanvasWords } {
+    let e = small(r"button { position: absolute; left: 0; top: 0; width: 100px; height: 20px; padding: 0; border: 0 } p { margin: 0; position: absolute; inset: 0 }")
+    let s = Script {}
+    s.element(2, 1, "button")
+    s.element(3, 1, "p")
+    s.element(4, 3, "button")
+    s.write(5, 4, "text")
+    s.send([C_WANTS, G_UP | G_FOCUS])
+    let _ = e.run(mut s)
+    let _ = e.frame(0.0)
+    e.click(5.0, 5.0)
+    assert e.told() == "focus:4 pointer2:4"
+    // The pointer gets through to what is behind, and the focus goes.
+    s.set(3, "inert", "")
+    let _ = e.run(mut s)
+    let _ = e.frame(10.0)
+    assert e.told() == "focus:0"
+    e.click(5.0, 5.0)
+    assert e.told() == "focus:2 pointer2:2"
+    e.key(false, "Tab", "Tab", 0, 0)
+    assert e.told() == ""
+    s.send([C_UNSET, 3])
+    s.say("inert")
+    s.set(2, "disabled", "")
+    let _ = e.run(mut s)
+    let _ = e.frame(20.0)
+    assert e.told() == "focus:0"
+    e.click(5.0, 5.0)
+    assert e.told() == "focus:4 pointer2:4"
+}
+
+/// Place in the text and character of every glyph in a box.
+fn Engine.glyphs(e: Engine, name: u32) -> str {
+    let out = ""
+    for g in e.doc.lines[e.node(name).to_u64()].glyphs { out.push("${g.at}:${g.id} ") }
+    out
+}
+
+/// Like Ahem, but every character has a glyph of its own.
+priv layer Letters: dom.Text {
+    fn font(families: view str, weight: f32, stretch: f32, italic: bool) -> u32 { 1 }
+    fn metrics(font: u32) -> dom.FontMetrics { dom.FontMetrics { x_height: 0.8, cap_height: 0.8, zero: 1.0, average: 1.0 } }
+    fn shape(font: u32, size: f32, features: u32, text: view str, mut out: Vec<dom.Glyph>) -> () {
+        let at: u64 = 0
+        while at < text.len() {
+            let c = std.text.decode_char(text, at)
+            out.push(dom.Glyph { font: 1, id: c.c, at: at.to_u32(), advance: size })
+            at += c.len
+        }
+    }
+}
+
+test "a password shows nothing but its length" provide { Letters, paint.Atlas.Squares, CanvasWords } {
+    let e = small(r"input { display: block; width: 100px; height: 20px; padding: 0; border: 0 }")
+    let s = Script {}
+    s.element(2, 1, "input")
+    s.set(2, "type", "password")
+    s.set(2, "value", "é b")
+    let _ = e.run(mut s)
+    let _ = e.frame(0.0)
+    assert e.glyphs(2) == "0:8226 2:8226 3:8226 "
+    // The caret still finds its way through the characters, but not from word to word.
+    e.click(12.0, 10.0)
+    e.text("+")
+    assert e.doc.nodes[e.node(2).to_u64()].text == "é+ b"
+    e.key(false, "ArrowLeft", "ArrowLeft", 0, CTRL)
+    e.text("(")
+    assert e.doc.nodes[e.node(2).to_u64()].text == "(é+ b"
+    s.set(2, "type", "text")
+    let _ = e.run(mut s)
+    let _ = e.frame(10.0)
+    assert e.glyphs(2) == "0:40 1:233 3:43 4:32 5:98 "
+}
+
+test "wheel and scrollbar" provide { dom.Text.Ahem, paint.Atlas.Squares, CanvasWords } {
+    let e = small(r"main { width: 100px; height: 50px; overflow-y: auto } div { height: 500px }")
+    let s = Script {}
+    s.element(2, 1, "main")
+    s.element(3, 2, "div")
+    s.send([C_WANTS, G_SCROLL])
+    let _ = e.run(mut s)
+    let _ = e.frame(0.0)
+    e.pointer(PointerInput { dy: 100.0, ..mouse(WHEEL, 10.0, 10.0) }, 0.0)
+    let at: f32 = 0.0
+    for i in 1..60u32 {
+        let _ = e.frame(i.to_f64() * 16.0)
+        assert e.doc.nodes[2].scroll_y >= at
+        at = e.doc.nodes[2].scroll_y
+    }
+    assert at == 100.0
+    assert e.frame(2000.0) & CONTINUES == 0
+    // The thumb is 24 px long and has 26 px to go.
+    e.pointer(mouse(DOWN, 95.0, 12.0), 0.0)
+    e.pointer(PointerInput { what: MOVE, x: 95.0, y: 200.0, buttons: 1 }, 0.0)
+    assert e.doc.nodes[2].scroll_y == 450.0
+    e.pointer(mouse(UP, 95.0, 200.0), 0.0)
+    // Less content.
+    s.set(3, "style", "height: 100px")
+    let _ = e.run(mut s)
+    let _ = e.frame(3000.0)
+    assert e.doc.nodes[2].scroll_y == 50.0
+}
+
+/// Frames every 16 ms.
+fn Engine.play(mut e: Engine, from: f64, to: f64) needs { dom.Text, paint.Atlas, paint.Words } {
+    let t = from
+    while t < to { let _ = e.frame(t); t += 16.0 }
+}
+
+test "arrows and the track of a scrollbar go on while they're held" provide { dom.Text.Ahem, paint.Atlas.Squares, CanvasWords } {
+    // Arrows of 18 px, 64 px of track, and a thumb of 17.
+    let e = small(r"main { width: 100px; height: 100px; overflow-y: auto; scrollbar-color: red white } div { height: 1000px }")
+    let s = Script {}
+    s.element(2, 1, "main")
+    s.element(3, 2, "div")
+    s.send([C_WANTS, G_DOWN])
+    let _ = e.run(mut s)
+    e.play(0.0, 100.0)
+    assert e.doc.boxes[2].bar_w == 15.0
+    // Long after the last frame.
+    e.pointer(mouse(DOWN, 92.0, 95.0), 5000.0)
+    assert e.told() == "pointer1:2"
+    e.play(5000.0, 5240.0)
+    assert (e.doc.nodes[2].scroll_y - 40.0).abs() < 1.0
+    // Due at 250, 300 .. 950.
+    e.play(5240.0, 6000.0)
+    e.pointer(mouse(UP, 92.0, 95.0), 6000.0)
+    e.play(6000.0, 7000.0)
+    assert e.doc.nodes[2].scroll_y == 640.0
+    assert e.frame(7000.0) & CONTINUES == 0
+    // The track goes on until the thumb is under the pointer: at 17.9 now, and 47 px stand for 900.
+    e.pointer(mouse(DOWN, 92.0, 25.0), 7000.0)
+    e.play(7000.0, 9000.0)
+    assert e.doc.nodes[2].scroll_y == 640.0 - 87.5 * 6.0
+    e.pointer(mouse(UP, 92.0, 25.0), 9000.0)
+}
+
+test "the parts of scrollbars and sliders light up" provide { dom.Text.Ahem, paint.Atlas.Squares, CanvasWords } {
+    let e = small(r"main { width: 100px; height: 50px; overflow-y: auto } div { height: 500px } ::-webkit-scrollbar { width: 10px } ::-webkit-scrollbar-thumb { background: #000 } ::-webkit-scrollbar-thumb:hover { background: #0f0 } ::-webkit-scrollbar-thumb:active { background: #00f } input { appearance: none; position: absolute; left: 120px; top: 40px; width: 60px; height: 4px } input::-webkit-slider-thumb { appearance: none; width: 20px; height: 20px; background: #000 } input::-webkit-slider-thumb:hover { background: #0f0 }")
+    let s = Script {}
+    s.element(2, 1, "main")
+    s.element(3, 2, "div")
+    s.element(4, 1, "input")
+    s.set(4, "type", "range")
+    let _ = e.run(mut s)
+    e.play(0.0, 100.0)
+    let bar = e.doc.part(2, "scrollbar-thumb")
+    let thumb = e.doc.part(4, "slider-thumb")
+    assert bar != dom.NONE && thumb != dom.NONE
+    e.pointer(mouse(MOVE, 95.0, 5.0), 100.0)
+    e.play(100.0, 120.0)
+    assert e.doc.styles[bar.to_u64()].background.g == 1.0
+    e.pointer(mouse(DOWN, 95.0, 5.0), 120.0)
+    e.play(120.0, 140.0)
+    assert e.doc.styles[bar.to_u64()].background.b == 1.0
+    e.pointer(mouse(UP, 95.0, 5.0), 140.0)
+    e.pointer(mouse(MOVE, 95.0, 45.0), 140.0)
+    e.play(140.0, 160.0)
+    assert e.doc.styles[bar.to_u64()].background == dom.Color { a: 1.0 }
+    // The thumb sticks out of its slider, which has a margin of 2 px: it goes from 142 to 162, and from 34 to 54.
+    assert e.painter.hit(e.doc, 150.0, 52.0).node == 4
+    assert e.painter.hit(e.doc, 150.0, 56.0).node != 4
+    e.pointer(mouse(MOVE, 150.0, 52.0), 160.0)
+    e.play(160.0, 180.0)
+    assert e.doc.styles[thumb.to_u64()].background.g == 1.0
+    e.pointer(mouse(DOWN, 150.0, 52.0), 180.0)
+    e.pointer(PointerInput { what: MOVE, x: 300.0, y: 52.0, buttons: 1 }, 190.0)
+    e.pointer(mouse(UP, 300.0, 52.0), 200.0)
+    assert paint.slider(e.doc.nodes[4]).value == 100.0
+}
+
+test "hover follows the pointer and the content" provide { dom.Text.Ahem, paint.Atlas.Squares, CanvasWords } {
+    let e = small(r"div { height: 20px } div:hover { height: 30px }")
+    let s = Script {}
+    s.element(2, 1, "div")
+    s.element(3, 1, "div")
+    let _ = e.run(mut s)
+    let _ = e.frame(0.0)
+    e.pointer(mouse(MOVE, 10.0, 25.0), 0.0)
+    let _ = e.frame(16.0)
+    assert e.doc.boxes[3].h == 30.0
+    s.send([C_REMOVE, 2])
+    let _ = e.run(mut s)
+    let _ = e.frame(32.0)
+    let _ = e.frame(48.0)
+    assert e.doc.boxes[3].h == 30.0
+    e.pointer(mouse(LEAVE, 0.0, 0.0), 0.0)
+    let _ = e.frame(64.0)
+    assert e.doc.boxes[3].h == 20.0
+}
+
+test "words and characters" {
+    let text = "ab, cd  e\u{301}f \u{1f469}\u{200d}\u{1f680}!"
+    let stops: Vec<u32> = []
+    let at: u32 = 0
+    while at.to_u64() < text.len() {
+        at = right_of(text, at)
+        stops.push(at)
+    }
+    // The accent and the astronaut are one character each.
+    assert stops.len() == 13
+    let end = text.len().to_u32()
+    for i in 0..stops.len() { assert left_of(text, stops[i]) == if i == 0 { 0 } else { stops[i - 1] } }
+    assert word_right(text, 0, false) == 2
+    assert word_right(text, 2, false) == 4
+    assert word_right(text, 4, true) == 6
+    assert word_left(text, end) == end - 1
+    assert units("a\u{1f680}b") == 4
+    assert bytes_of("a\u{1f680}b", 3) == 5
+}
+
+test "numbers are written like in JavaScript" {
+    assert number_text(3.0) == "3"
+    assert number_text(-0.25) == "-0.25"
+    assert number_text(0.1 + 0.2) == "0.3"
+    assert number_text(1200.5) == "1200.5"
+}
+
+test "a polygon cuts its box out where the box is" {
+    provide { dom.Text.Ahem, paint.Atlas.Squares, CanvasWords } {
+        let e = small("div { position: absolute; left: 50px; top: 20px; width: 60px; height: 40px; background: red; clip-path: polygon(50% 25%, 100% 50%, 50% 75%) }")
+        e.resize(200.0, 100.0, 2.0)
+        let s = Script {}
+        s.element(2, 1, "div")
+        let _ = e.run(mut s)
+        e.frame(0.0)
+        let clip = e.painter.frame.clips[1]
+        let points = e.painter.frame.points
+        assert points.len() == 3
+        assert "${points[0].x} ${points[0].y} ${points[1].x} ${points[1].y} ${points[2].x} ${points[2].y}" == "160.0 60.0 220.0 80.0 160.0 100.0"
+        assert "${clip.x} ${clip.y} ${clip.w} ${clip.h}" == "160.0 60.0 60.0 40.0"
+        assert "${clip.inverse.a} ${clip.inverse.d} ${clip.inverse.e} ${clip.inverse.f}" == "1.0 1.0 0.0 0.0"
+    }
+}
+
+test "what a user could see is counted before anything is drawn" provide { dom.Text.Ahem, paint.Atlas.Squares, CanvasWords } {
+    let e = small(r".gone { display: none } .clear { opacity: 0 } .hidden { visibility: hidden } .box { width: 20px; height: 20px; background: red } .out { position: absolute; left: 500px }")
+    let s = Script {}
+    s.element(2, 1, "div")
+    let _ = e.run(mut s)
+    assert e.marks() == 0
+    s.write(3, 2, "ab")
+    for (n, class) in [(4u32, "box"), (5, "box gone"), (6, "box clear"), (7, "box hidden"), (8, "box out")] {
+        s.element(n, 1, "div")
+        s.set(n, "class", class)
+    }
+    let _ = e.run(mut s)
+    assert e.marks() == 2
+}
+
+test "a gradient is as transparent as the shape or canvas that uses it" provide { dom.Text.Ahem, paint.Atlas.Squares, CanvasWords } {
+    let e = small("svg { position: absolute; left: 0; top: 0; width: 100px; height: 100px }")
+    let s = Script {}
+    s.element(2, 1, "svg")
+    s.element(3, 2, "linearGradient")
+    s.set(3, "id", "g")
+    for (n, color) in [(4u32, "red"), (5, "blue")] {
+        s.element(n, 3, "stop")
+        s.set(n, "offset", if n == 4 { "0" } else { "1" })
+        s.set(n, "stop-color", color)
+    }
+    s.element(6, 2, "rect")
+    for (name, value) in [("width", "50"), ("height", "50"), ("fill", "url(#g)"), ("opacity", "0.5")] { s.set(6, name, value) }
+    let _ = e.run(mut s)
+    let _ = e.frame(0.0)
+    let count: u32 = 0
+    for i in e.picture().insts { if i.paint != 0 { count += 1; assert "${i.opacity}" == "0.5" } }
+    assert count == 1
+}
+
+/// What is drawn: the colours of all areas and outlines, in order.
+fn Engine.colors(mut e: Engine) -> str needs { dom.Text, paint.Atlas, paint.Words } {
+    let _ = e.frame(0.0)
+    let out = ""
+    for i in e.picture().insts {
+        for c in [i.color, i.color2] {
+            let (r, b) = (c.lane(0).to_f32(), c.lane(2).to_f32())
+            if c.lane(3).to_f32() > 0.0 { out.push(if r > 0.5 { "r" } else if b > 0.5 { "b" } else { "?" }) }
+        }
+    }
+    out
+}
+
+test "a copy has the rules of its original and the colours of the place where it's used" provide { dom.Text.Ahem, paint.Atlas.Squares, CanvasWords } {
+    let e = small(r"svg { display: block; width: 20px; height: 20px } .sheet { display: none } .icon { fill: none; stroke: currentColor; color: red } .blue { color: blue } .line { stroke: var(--second) } .icon .line { stroke: none }")
+    let s = Script {}
+    s.element(2, 1, "svg")
+    s.set(2, "class", "icon")
+    s.element(3, 2, "use")
+    s.set(3, "href", "#i")
+    let _ = e.run(mut s)
+    assert e.colors() == ""
+    // Drawn before it's defined, and defined where nothing is displayed.
+    s.element(4, 1, "svg")
+    s.set(4, "class", "sheet")
+    s.element(5, 4, "symbol")
+    s.set(5, "id", "i")
+    s.set(5, "viewBox", "0 0 10 10")
+    for n in 6u32..9 {
+        s.element(n, 5, "rect")
+        for (name, value) in [("width", "8"), ("height", "8"), ("x", "1"), ("y", "1")] { s.set(n, name, value) }
+    }
+    s.set(7, "fill", "currentColor")
+    s.set(7, "stroke", "none")
+    s.set(8, "class", "line")
+    let _ = e.run(mut s)
+    // An outline, an area without one, and another outline: without the variable, the colour is inherited.
+    assert e.colors() == "rrr"
+    s.set(2, "class", "icon blue")
+    s.set(2, "style", "--second: red")
+    let _ = e.run(mut s)
+    // `.icon .line` doesn't match: the original isn't inside of .icon.
+    assert e.colors() == "bbr"
+    s.set(7, "fill", "none")
+    let _ = e.run(mut s)
+    assert e.colors() == "br"
+    // The script only knows the <use>.
+    let _ = e.told()
+    e.wants = 0xffff_ffff
+    e.click(2.0, 10.0)
+    assert e.told().contains("pointer1:3")
+    s.send([C_REMOVE, 5])
+    let _ = e.run(mut s)
+    assert e.colors() == ""
+}
+
+test "a picture follows when its shapes come, go and change places" provide { dom.Text.Ahem, paint.Atlas.Squares, CanvasWords } {
+    let e = small("svg { display: block; width: 20px; height: 20px } .blue { fill: blue }")
+    let s = Script {}
+    s.element(2, 1, "svg")
+    s.set(2, "fill", "red")
+    for n in 3u32..5 {
+        s.element(n, 2, "rect")
+        s.set(n, "width", "10")
+        s.set(n, "height", "10")
+    }
+    s.set(4, "class", "blue")
+    let _ = e.run(mut s)
+    assert e.colors() == "rb"
+    s.send([C_MOVE, 4, 2, 3])
+    let _ = e.run(mut s)
+    assert e.colors() == "br"
+    s.send([C_REMOVE, 3])
+    let _ = e.run(mut s)
+    assert e.colors() == "b"
+}
+
+test "copies can contain copies, but not themselves" provide { dom.Text.Ahem, paint.Atlas.Squares, CanvasWords } {
+    let e = small("svg { display: block; width: 100px; height: 100px; fill: red }")
+    let s = Script {}
+    s.element(2, 1, "svg")
+    s.element(3, 2, "defs")
+    s.element(4, 3, "rect")
+    for (name, value) in [("id", "one"), ("width", "10"), ("height", "10")] { s.set(4, name, value) }
+    s.element(5, 3, "g")
+    s.set(5, "id", "two")
+    for (n, x) in [(6u32, "0"), (7, "20")] {
+        s.element(n, 5, "use")
+        s.set(n, "href", "#one")
+        s.set(n, "x", x)
+    }
+    s.element(8, 2, "use")
+    s.set(8, "href", "#two")
+    s.element(9, 2, "g")
+    s.set(9, "id", "loop")
+    s.element(10, 9, "use")
+    s.set(10, "href", "#loop")
+    let _ = e.run(mut s)
+    assert e.colors() == "rr"
+    // 20 px from its own corner.
+    assert (e.measure(8) ?? [0.0; 14])[2] == 30.0
+}
+
+fn Script.shape(mut s: Script, n: u32, parent: u32, tag: str, attributes: str) {
+    s.element(n, parent, tag)
+    for one in attributes.split(" ") {
+        let at = one.find("=") ?? continue
+        s.set(n, one[..at], one[at + 1..])
+    }
+}
+
+/// What the pointer finds at these places, one digit each.
+fn Engine.under(mut e: Engine, places: [(f32, f32)]) -> str needs { dom.Text } {
+    let out = ""
+    for (x, y) in places { out.push("${e.painter.hit(e.doc, x, y).node}") }
+    out
+}
+
+test "shapes are cut by CSS and by a clipPath, for the eye and for the pointer" provide { dom.Text.Ahem, paint.Atlas.Squares, CanvasWords } {
+    let e = small(r"svg { display: block; width: 80px; height: 80px } .half { clip-path: inset(0 50% 0 0) }")
+    let s = Script {}
+    s.shape(2, 1, "svg", "viewBox=0,0,80,80")
+    s.shape(3, 2, "rect", "class=half width=40 height=40")
+    s.shape(4, 2, "clipPath", "id=c")
+    s.shape(5, 4, "rect", "x=50 y=50 width=10 height=10")
+    s.shape(6, 4, "circle", "cx=70 cy=70 r=5")
+    s.shape(7, 2, "g", "clip-path=url(#c)")
+    s.shape(8, 7, "rect", "x=40 y=40 width=40 height=40")
+    let _ = e.run(mut s)
+    let f = e.frame(0.0)
+    assert e.painter.frame.insts.len() == 2
+    let first = e.painter.frame.clips[e.painter.frame.insts[0].clip.to_u64()]
+    assert first.w == 20.0 && first.kind == 0
+    // The two areas of the clipPath are one mask.
+    let second = e.painter.frame.clips[e.painter.frame.insts[1].clip.to_u64()]
+    assert second.kind == 2 && second.x == 50.0 && second.w == 25.0
+    assert e.under([(10.0, 10.0), (30.0, 10.0), (55.0, 55.0), (70.0, 70.0), (62.0, 62.0)]) == "32882"
+}
+
+test "a mask is a layer of its own, and a pattern is as many copies as fit" provide { dom.Text.Ahem, paint.Atlas.Squares, CanvasWords } {
+    let e = small(r"svg { display: block; width: 80px; height: 80px }")
+    let s = Script {}
+    s.shape(2, 1, "svg", "viewBox=0,0,80,80")
+    s.shape(3, 2, "mask", "id=m")
+    s.shape(4, 3, "rect", "width=80 height=80 fill=white")
+    s.shape(5, 2, "rect", "width=40 height=40 mask=url(#m)")
+    let _ = e.run(mut s)
+    let _ = e.frame(0.0)
+    let ops = ""
+    for c in e.painter.frame.cmds { ops.push("${c.op}") }
+    // Open, the shape, open the mask, its content on black, close both.
+    assert ops == "101022"
+    s.send([C_REMOVE, 5])
+    s.shape(6, 2, "pattern", "id=p width=10 height=10 patternUnits=userSpaceOnUse")
+    s.shape(7, 6, "circle", "cx=5 cy=5 r=2")
+    s.shape(8, 2, "rect", "x=5 y=5 width=40 height=20 fill=url(#p)")
+    let _ = e.run(mut s)
+    let _ = e.frame(1.0)
+    // From 0 to 50 and from 0 to 30: five by three tiles.
+    assert e.painter.frame.insts.len() == 15
+}

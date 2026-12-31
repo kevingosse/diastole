@@ -1,0 +1,27 @@
+{
+  "title": "Harbour app, version 4",
+  "today": "2026-12-30",
+  "people": [
+    { "id": "ines", "name": "Ines Okafor", "hue": 12 }, { "id": "tom", "name": "Tom Lindqvist", "hue": 205 },
+    { "id": "yuki", "name": "Yuki Tanabe", "hue": 288 }, { "id": "sam", "name": "Sam Adeyemi-Castellanos", "hue": 145 }
+  ],
+  "columns": [
+    { "id": "ideas", "title": "Ideas", "limit": 0 }, { "id": "next", "title": "Next", "limit": 5 }, { "id": "doing", "title": "In progress", "limit": 3 },
+    { "id": "review", "title": "Review", "limit": 2 }, { "id": "done", "title": "Done", "limit": 0 }
+  ],
+  "tasks": [
+    { "id": "t1", "columnId": "ideas", "title": "Tide tables on the lock screen", "notes": "Asked for by three marinas.", "labels": ["feature"], "ownerId": null, "due": null, "stepsDone": 0, "steps": 0 },
+    { "id": "t2", "columnId": "ideas", "title": "Share a berth with another crew", "notes": "", "labels": ["feature", "research"], "ownerId": "yuki", "due": null, "stepsDone": 0, "steps": 0 },
+    { "id": "t3", "columnId": "ideas", "title": "Night mode that keeps red light only, because white light ruins the eyes of whoever is on watch", "notes": "", "labels": ["design"], "ownerId": null, "due": null, "stepsDone": 0, "steps": 0 },
+    { "id": "t4", "columnId": "next", "title": "Payment fails with two cards", "notes": "Only if the first one expired.\nSee the log from 12 December.", "labels": ["bug", "urgent"], "ownerId": "tom", "due": "2026-12-29", "stepsDone": 1, "steps": 4 },
+    { "id": "t5", "columnId": "next", "title": "Translate the arrival form", "notes": "Portuguese, Greek, Croatian", "labels": ["text"], "ownerId": "ines", "due": "2027-01-08", "stepsDone": 0, "steps": 3 },
+    { "id": "t6", "columnId": "next", "title": "Smaller map tiles", "notes": "", "labels": ["speed"], "ownerId": null, "due": "2027-01-15", "stepsDone": 0, "steps": 2 },
+    { "id": "t7", "columnId": "doing", "title": "Offline charts", "notes": "Download while in the harbour, use at sea.", "labels": ["feature"], "ownerId": "sam", "due": "2027-01-02", "stepsDone": 5, "steps": 8 },
+    { "id": "t8", "columnId": "doing", "title": "New icons for services", "notes": "", "labels": ["design"], "ownerId": "yuki", "due": "2026-12-31", "stepsDone": 11, "steps": 12 },
+    { "id": "t9", "columnId": "doing", "title": "Crash when the anchor alarm goes off during a call", "notes": "Android 17 only", "labels": ["bug"], "ownerId": "tom", "due": "2026-12-30", "stepsDone": 2, "steps": 5 },
+    { "id": "t10", "columnId": "doing", "title": "Weather warnings by area", "notes": "", "labels": ["feature"], "ownerId": "ines", "due": null, "stepsDone": 1, "steps": 6 },
+    { "id": "t11", "columnId": "review", "title": "Faster search for berths", "notes": "From 900 to 40 ms", "labels": ["speed"], "ownerId": "sam", "due": "2027-01-04", "stepsDone": 3, "steps": 3 },
+    { "id": "t12", "columnId": "done", "title": "Invoice as PDF", "notes": "", "labels": ["feature"], "ownerId": "ines", "due": "2026-12-18", "stepsDone": 4, "steps": 4 },
+    { "id": "t13", "columnId": "done", "title": "Wrong time zone in Madeira", "notes": "", "labels": ["bug"], "ownerId": "tom", "due": "2026-12-20", "stepsDone": 1, "steps": 1 }
+  ]
+}

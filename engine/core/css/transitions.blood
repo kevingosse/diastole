@@ -1,0 +1,216 @@
+/// Transitions: what starts, turns around and stops when the style of an element changes (css-transitions).
+namespace css
+
+/// A transition that runs.
+@derive(Copy) struct Run {
+    /// A property, or the name of a custom one.
+    prop: Prop = .Opacity, custom: u32 = 0
+    start: f64 = 0.0, delay: f64 = 0.0, duration: f64 = 0.0, ease: u32 = 0
+    /// Which part of its full duration it has, because it goes back where another one came from.
+    factor: f64 = 1.0
+    /// It started at `currentcolor`, which is the element's `color` at any time.
+    follows: bool = false
+    phase: Phase = .New
+    /// How far it has come, after easing.
+    part: f64 = 0.0
+    /// For a custom property: where it started, where it would have if it hadn't turned around in the middle, and where
+    /// it goes. For the others that's in the styles of the `Mover`.
+    from: Typed = .Number(0.0), adjusted: Typed = .Number(0.0), to: Typed = .Number(0.0)
+}
+
+/// Entry `i` of a list that repeats when it's too short.
+fn nth_of<T: std.Copy + std.Storable>(list: Vec<T>, i: u64, missing: T) -> T { if list.len() == 0 { missing } else { list[i % list.len()] } }
+
+/// The last entry of transition-property that covers a property. Without a declaration there is one for all of them.
+priv fn entry_for(t: Transitions, prop: Prop, custom: u32) -> Option<u64> {
+    if t.targets.len() == 0 { return .Some(0) }
+    let i = t.targets.len()
+    while i > 0 {
+        i -= 1
+        let x = t.targets[i]
+        if x.all || (if custom != 0 { x.custom == custom } else { x.props.holds(prop) }) { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether a transition takes any time at all.
+priv fn takes_time(t: Transitions, i: u64) -> bool { nth_of(t.durations, i, 0.0) + nth_of(t.delays, i, 0.0) > 0.0 }
+
+/// Whether an element that isn't to be displayed any more stays until a transition of `display` is over.
+fn Engine.lingers(e: Engine, d: dom.Doc, n: u32, s: u64) -> bool {
+    let old = e.base_display(d, n)
+    if old is .None {
+        let m = e.entries[n.to_u64()].motion.to_u64()
+        for r in e.movers[m].runs { if r.custom == 0 && r.prop is .Display { return true } }
+        return false
+    }
+    if !e.entries[n.to_u64()].styled { return false }
+    let t = e.sets[s].extra.transitions
+    let .Some(i) = entry_for(t, .Display, 0) else { return false }
+    nth_of(t.discrete, i, false) && takes_time(t, i)
+}
+
+/// What `display` was without any motion.
+fn Engine.base_display(e: Engine, d: dom.Doc, n: u32) -> dom.Display {
+    let base = e.movers[e.entries[n.to_u64()].motion.to_u64()].base
+    if base != 0 { e.stock[base.to_u64()].display } else { d.styles[n.to_u64()].display }
+}
+
+/// Compares the new base style of an element, which is in rule set `s`, with the old one, and starts and ends its
+/// transitions. `from_start`: the old one is `e.start_style`. `fresh`: the element is only now getting its first style,
+/// so nothing starts, but what already did may have to go somewhere else. Nothing happens to properties in `blocked`.
+fn Engine.start_transitions(mut e: Engine, d: dom.Doc, n: u32, s: u64, old_set: u64, from_start: bool, fresh: bool, blocked: Set) {
+    let at = n.to_u64()
+    let m = e.entries[at].motion.to_u64()
+    let base = if m == 0 { 0 } else { e.movers[m].base.to_u64() }
+    let running = m != 0 && e.movers[m].runs.len() > 0
+    if !running && !takes_any_time(e.sets[s].extra.transitions) { return }
+    let changed = if from_start { e.differences(e.start_style, s) } else if base != 0 { e.differences(e.stock[base], s) } else { e.differences(d.styles[at], s) }
+    // Colours that stand for the element's `color` follow it, they don't change by themselves.
+    let open = changed.minus(blocked).minus(UNMOVED).minus(e.sets[old_set].current.and(e.sets[s].current))
+    let (u, v) = (e.entries[at].under, e.sets[s].extra.under)
+    if u.fill_current && v.fill_current { open.drop(Prop.Fill.index()) }
+    if u.stroke_current && v.stroke_current { open.drop(Prop.Stroke.index()) }
+    if u.shadow_current && v.shadow_current { open.drop(Prop.TextShadow.index()) }
+    if running {
+        std.mem.swap(mut e.movers[m].runs, mut e.spare_runs)
+        for i in 0..e.spare_runs.len() {
+            let r = e.spare_runs[i]
+            let entry = entry_for(e.sets[s].extra.transitions, r.prop, 0)
+            if r.custom != 0 || blocked.holds(r.prop) || entry.is_some() && !changed.holds(r.prop) {
+                e.movers[m].runs.push(r)
+                continue
+            }
+            if entry is .Some(k) { e.start_run(d, n, s, r.prop, k, .Some(r), from_start, false) }
+            open.drop(r.prop.index())
+        }
+        e.spare_runs.clear()
+    }
+    if fresh && !from_start { return }
+    while open.pull() is .Some(prop) {
+        let .Some(k) = entry_for(e.sets[s].extra.transitions, prop, 0) else { continue }
+        let follows = match prop { .Fill => u.fill_current, .Stroke => u.stroke_current, _ => may_lack_color(prop) || e.sets[old_set].current.holds(prop) }
+        e.start_run(d, n, s, prop, k, .None, from_start, follows)
+    }
+}
+
+priv fn takes_any_time(t: Transitions) -> bool {
+    for i in 0..std.num.max(std.num.max(t.targets.len(), t.durations.len()), t.delays.len()) { if takes_time(t, i) { return true } }
+    false
+}
+
+/// Starts one transition by entry `k` of the lists, unless there is nothing to see. `old` is the one it takes over from.
+/// `current`: the old value could be currentcolor.
+priv fn Engine.start_run(mut e: Engine, d: dom.Doc, n: u32, s: u64, prop: Prop, k: u64, old: Option<Run>, from_start: bool, current: bool) {
+    let at = n.to_u64()
+    if !takes_time(e.sets[s].extra.transitions, k) { return }
+    let m = e.entries[at].motion.to_u64()
+    let base = if m == 0 { 0 } else { e.movers[m].base.to_u64() }
+    let size = (d.boxes[at].w, d.boxes[at].h)
+    e.mixed.exprs.clear()
+    if old is .Some(r) {
+        put(prop, e.stock[base], mut e.mixed)
+        let _ = blend(prop, e.stock[e.movers[m].from.to_u64()], e.stock[base], Way { t: r.part.to_f32() }, size, mut e.mixed)
+        settle_edge(prop, e.work.p.env.pixel, mut e.mixed)
+    } else if from_start { put(prop, e.start_style, mut e.mixed) } else if base != 0 { put(prop, e.stock[base], mut e.mixed) } else { put(prop, d.styles[at], mut e.mixed) }
+    let color = if from_start { e.start_style.text.color } else if base != 0 { e.stock[base].text.color } else { d.styles[at].text.color }
+    let follows = current && shows_color(prop, e.mixed, color)
+    tint(prop, mut e.mixed, color, true)
+    if same(prop, e.mixed, e.sets[s].style) { return }
+    e.high.exprs.clear()
+    put(prop, e.sets[s].style, mut e.high)
+    tint(prop, mut e.high, e.sets[s].style.text.color, true)
+    e.low.exprs.clear()
+    put(prop, e.mixed, mut e.low)
+    let t = e.sets[s].extra.transitions
+    if !blend(prop, e.mixed, e.high, Way { t: 0.5 }, size, mut e.low) && !nth_of(t.discrete, k, false) { return }
+
+    let run = Run { prop, follows, start: e.now, delay: nth_of(t.delays, k, 0.0), duration: nth_of(t.durations, k, 0.0), ease: if t.eases.len() == 0 { ease_id(mut e.eases, EASE) } else { ease_id(mut e.eases, t.eases[k % t.eases.len()]) } }
+    let turned = false
+    if old is .Some(r) { if same(prop, e.sets[s].style, e.stock[e.movers[m].adjusted.to_u64()]) { turned = true; run.turn_from(r) } }
+    let i = e.mover_of(n)
+    if e.movers[i].from == 0 { let x = e.take_stock(); e.movers[i].from = x }
+    if e.movers[i].adjusted == 0 { let x = e.take_stock(); e.movers[i].adjusted = x }
+    let (from, adjusted) = (e.movers[i].from.to_u64(), e.movers[i].adjusted.to_u64())
+    put(prop, e.mixed, mut e.stock[from])
+    if turned {
+        e.low.exprs.clear()
+        put(prop, e.stock[base], mut e.low)
+        put(prop, e.low, mut e.stock[adjusted])
+    } else { put(prop, e.mixed, mut e.stock[adjusted]) }
+    e.tidy(from)
+    e.tidy(adjusted)
+    e.movers[i].runs.push(run)
+}
+
+/// Goes back the way another transition came: that takes only as long as the way is.
+priv fn Run.turn_from(mut r: Run, old: Run) {
+    r.factor = std.f64.clamp(old.part * old.factor + 1.0 - old.factor, 0.0, 1.0)
+    r.duration *= r.factor
+    if r.delay < 0.0 { r.delay *= r.factor }
+}
+
+/// The same for registered custom properties. Their base values are kept in `Mover.seen`, because an element that only
+/// inherits them has no other place for it.
+fn Engine.start_name_transitions(mut e: Engine, n: u32, s: u64, shown: bool) {
+    let at = n.to_u64()
+    let watches = takes_any_time(e.sets[s].extra.transitions)
+    if !watches && e.entries[at].motion == 0 { return }
+    for i in 0..e.sheet.registered.len() {
+        let r = e.sheet.registered[i]
+        if r.syntax is .Any || r.list { continue }
+        let m = e.entries[at].motion.to_u64()
+        let entry: Option<u64> = if watches { entry_for(e.sets[s].extra.transitions, .Color, r.name) } else { .None }
+        let played = m != 0 && e.plays_name(m, r.name)
+        let value: Option<Typed> = if entry.is_some() || played { e.typed_value(n, r) } else { .None }
+        let old: Option<Typed> = if m == 0 { .None } else { e.forget_name(m, r.name) }
+        let run: Option<Run> = if m == 0 { .None } else { e.stop_name(m, r.name) }
+        let .Some(v) = value else { continue }
+        m = e.mover_of(n)
+        e.movers[m].seen.push(Named { name: r.name, value })
+        let .Some(u) = old else { continue }
+        let .Some(k) = entry else { continue }
+        if shown || played { continue }
+        if u == v {
+            if run is .Some(x) { e.movers[m].runs.push(x) }
+            continue
+        }
+        if !takes_time(e.sets[s].extra.transitions, k) { continue }
+        let from = if run is .Some(x) { x.typed_now(r.syntax) } else { u }
+        if from == v || blend_typed(from, v, Way { t: 0.5 }, r.syntax).is_none() { continue }
+        let t = e.sets[s].extra.transitions
+        let next = Run { custom: r.name, start: e.now, delay: nth_of(t.delays, k, 0.0), duration: nth_of(t.durations, k, 0.0), ease: if t.eases.len() == 0 { ease_id(mut e.eases, EASE) } else { ease_id(mut e.eases, t.eases[k % t.eases.len()]) }, from, adjusted: from, to: v }
+        if run is .Some(x) { if x.adjusted == v { next.turn_from(x); next.adjusted = x.to } }
+        e.movers[m].runs.push(next)
+    }
+}
+
+/// The value of a custom property's transition right now.
+fn Run.typed_now(r: Run, syntax: Syntax) -> Typed { blend_typed(r.from, r.to, Way { t: r.part.to_f32() }, syntax) ?? r.to }
+
+fn Engine.plays_name(e: Engine, m: u64, name: u32) -> bool {
+    for q in e.movers[m].plays { if e.frames[q.frames.to_u64()].names.contains(name) { return true } }
+    false
+}
+
+/// Takes out the base value of a custom property.
+priv fn Engine.forget_name(mut e: Engine, m: u64, name: u32) -> Option<Typed> {
+    for i in 0..e.movers[m].seen.len() {
+        if e.movers[m].seen[i].name != name { continue }
+        let x = e.movers[m].seen[i].value
+        drop_at(mut e.movers[m].seen, i)
+        return x
+    }
+    .None
+}
+
+/// Takes out the transition of a custom property.
+priv fn Engine.stop_name(mut e: Engine, m: u64, name: u32) -> Option<Run> {
+    for i in 0..e.movers[m].runs.len() {
+        let r = e.movers[m].runs[i]
+        if r.custom != name { continue }
+        drop_at(mut e.movers[m].runs, i)
+        return .Some(r)
+    }
+    .None
+}

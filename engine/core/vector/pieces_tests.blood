@@ -1,0 +1,221 @@
+/// Pieces of strokes, drawn like engine/win/shaders/piece.hlsl draws them, compared with the exact way.
+namespace vector
+
+/// The share of a pixel on the inner side of a line, `inside` pixels from the pixel's centre. (`nx`, `ny`) is the unit vector
+/// across the line.
+priv fn half_plane(inside: f32, nx: f32, ny: f32) -> f32 {
+    let low = least(nx.abs(), ny.abs())
+    let high = most(nx.abs(), ny.abs())
+    let distance = inside.abs()
+    let rest = most((high + low) * 0.5 - distance, 0.0)
+    let share = if distance < (high - low) * 0.5 { 0.5 + distance / high } else { 1.0 - rest * rest / most(2.0 * high * low, 0.000001) }
+    if inside < 0.0 { 1.0 - share } else { share }
+}
+
+/// What two lines through the same pixel leave of it together. `cosine` is the one of the angle between their normals.
+priv fn left_by_both(a: f32, b: f32, cosine: f32) -> f32 {
+    let limit = if cosine > 0.0 { least(a, b) } else { most(a + b - 1.0, 0.0) }
+    a * b + (limit - a * b) * cosine.abs()
+}
+
+priv fn disc(half: f32, x: f32, y: f32) -> f32 {
+    let r = most(hypot(x, y), 0.0001)
+    half_plane(half - r, x / r, y / r) + half_plane(half + r, x / r, y / r) - 1.0
+}
+
+/// How far a piece goes on beyond its end, at the distance `d` from its middle.
+priv fn going_on(end: u32, turn: f32, d: f32) -> f32 {
+    if end == END_CAP { return 0.0 }
+    if end == END_SMOOTH || end == END_BUTT { d * turn } else { most(d * turn, 0.0) }
+}
+
+/// The end itself, `inside` pixels away along the piece. It lies in the direction (`ux`, `uy`).
+priv fn end_line(end: u32, crossed: bool, inside: f32, turn: f32, ux: f32, uy: f32) -> f32 {
+    if end == END_CAP { return 1.0 }
+    if end != END_BUTT || crossed { return (1.0 + inside * 4.0).clamp(0.0, 1.0) }
+    let cos = 1.0 / (1.0 + turn * turn).sqrt()
+    half_plane(inside * cos, (ux + uy * turn) * cos, (uy - ux * turn) * cos)
+}
+
+priv fn cut_corner(coverage: f32, p: Piece, end: u32, turn: f32, beyond: f32, d: f32, ux: f32, uy: f32) -> f32 {
+    if end != END_MITER && end != END_BEVEL { return coverage }
+    let side = if turn < 0.0 { -1.0f32 } else { 1.0 }
+    let cos = 1.0 / (1.0 + turn * turn).sqrt()
+    let sin = turn.abs() * cos
+    let near = p.half * cos
+    if end == END_MITER {
+        near = p.half
+        sin = 2.0 * sin * cos
+        cos = 2.0 * cos * cos - 1.0
+    }
+    left_by_both(coverage, half_plane(near - d * side * cos - beyond * sin, -p.uy * side * cos + ux * sin, p.ux * side * cos + uy * sin), cos)
+}
+
+/// The coverage that a piece gives the pixel whose centre is at (`x`, `y`).
+priv fn piece_at(p: Piece, x: f32, y: f32) -> f32 {
+    let dx = x - p.x
+    let dy = y - p.y
+    let t = dx * p.ux + dy * p.uy
+    let d = dy * p.ux - dx * p.uy
+    let start = p.ends & 0xff
+    let end = p.ends >> 8
+    let coverage = half_plane(p.half + d, -p.uy, p.ux) + half_plane(p.half - d, -p.uy, p.ux) - 1.0
+    if t < 0.0 && (start == END_CAP || (start == END_ROUND && d * p.turn_in > 0.0)) { coverage = disc(p.half, dx, dy) }
+    if t > p.length && (end == END_CAP || (end == END_ROUND && d * p.turn_out > 0.0)) { coverage = disc(p.half, dx - p.ux * p.length, dy - p.uy * p.length) }
+    let from = -going_on(start, p.turn_in, d)
+    let to = p.length + going_on(end, p.turn_out, d)
+    let first = end_line(start, from > to, t - least(from, to), -p.turn_in, -p.ux, -p.uy)
+    let last = end_line(end, from > to, most(from, to) - t, p.turn_out, p.ux, p.uy)
+    coverage *= most(first + last - 1.0, 0.0)
+    coverage = cut_corner(coverage, p, start, p.turn_in, -t, d, -p.ux, -p.uy)
+    cut_corner(coverage, p, end, p.turn_out, t - p.length, d, p.ux, p.uy)
+}
+
+/// Draws the pieces of a mask into a window. Where they overlap, the larger coverage counts.
+priv fn draw_pieces(m: Mask, c: Clip) -> Vec<f32> {
+    let wide = (c.x1 - c.x0).to_u64()
+    let out: Vec<f32> = Vec.filled(wide * (c.y1 - c.y0).to_u64(), 0.0)
+    for p in m.pieces {
+        for y in 0..m.h {
+            for x in 0..m.w {
+                let at = (m.y - c.y0 + y.to_i32()).to_u64() * wide + (m.x - c.x0 + x.to_i32()).to_u64()
+                out[at] = most(out[at], piece_at(p, x.to_f32() + 0.5, y.to_f32() + 0.5) * 255.0)
+            }
+        }
+    }
+    out
+}
+
+/// How far drawings are from the truth, over all pixels that either of them touches.
+priv struct Errors { priv count: u64 = 0, priv sum: f64 = 0.0, priv over_96: u64 = 0, priv over_128: u64 = 0 }
+priv fn Errors.add(mut e: Errors, drawn: f32, truth: f32) {
+    if drawn <= 0.5 && truth <= 0.5 { return }
+    let off = (drawn - truth).abs()
+    e.count += 1
+    e.sum += off.to_f64()
+    if off > 96.0 { e.over_96 += 1 }
+    if off > 128.0 { e.over_128 += 1 }
+}
+priv fn Errors.mean(e: Errors) -> f64 { e.sum / e.count.to_f64() }
+priv fn Errors.say(e: Errors, what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("${what}: ${e.mean()} off on average, ${e.over_96} pixels by more than 96, ${e.over_128} by more than 128, of ${e.count}") }
+
+/// Cuts a stroke into pieces and draws them, however small it is.
+priv fn drawn_in_pieces(p: Path, pen: Stroke, m: dom.Affine, window: Clip, mut mask: Mask) -> Vec<f32> {
+    mask.pieces.clear()
+    mask.w = 0
+    mask.h = 0
+    if visible_area(pen, m, window) is .Some(area) {
+        split(p, pen, m, window, area, mut mask)
+        place_pieces(window, mut mask)
+    }
+    draw_pieces(mask, window)
+}
+
+@timeout(ms: 120000) test "tangles in pieces are nearly exact" {
+    let dice = Dice { state: 11 }
+    let mask = Mask.new()
+    let errors = Errors {}
+    let window = Clip { x1: 14, y1: 14 }
+    for _ in 0..3000u64 {
+        let p = neat_lines(mut dice, 14.0)
+        let pen = random_pen(mut dice)
+        let m = match dice.below(5) {
+            0 => dom.Affine { a: -1.0, e: 14.0 }
+            1 => dom.Affine { a: 0.0, b: 1.0, c: -1.0, d: 0.0, e: 14.0 }
+            _ => dom.Affine {}
+        }
+        let drawn = drawn_in_pieces(p, pen, m, window, mut mask)
+        let truth = true_stroke(p, pen, m, 14, 14)
+        for i in 0..196u64 { errors.add(drawn[i], truth[i]) }
+    }
+    if errors.mean() > 3.0 || errors.over_96 > 300 || errors.over_128 > 10 { provide { std.sys.Host } { errors.say("tangles") } }
+    assert errors.mean() <= 3.0 && errors.over_96 <= 300 && errors.over_128 <= 10
+}
+
+@timeout(ms: 120000) test "curves in pieces are nearly exact, also from very close" {
+    let dice = Dice { state: 21 }
+    let mask = Mask.new()
+    let exact = Mask.new()
+    let window = Clip { x1: 40, y1: 40 }
+    for zoom in [1.0f32, 4.0, 40.0] {
+        let errors = Errors {}
+        for _ in 0..1500u64 {
+            let p = random_path(mut dice, 40.0)
+            let pen = random_pen(mut dice)
+            pen.width *= 2.0 / zoom
+            for i in 0..pen.dashes.len() { pen.dashes[i] = pen.dashes[i] * 3.0 / zoom }
+            // Somewhere on the path, so that there is something to see.
+            let spot = p.point_at(p.length() * dice.between(0.0, 1.0)) ?? PathPoint { x: 0.0, y: 0.0, angle: 0.0 }
+            let m = if zoom == 1.0 { dom.Affine {} } else { dom.Affine { a: zoom, d: zoom, e: 20.0 - spot.x * zoom, f: 20.0 - spot.y * zoom } }
+            let drawn = drawn_in_pieces(p, pen, m, window, mut mask)
+            stroke(p, pen, m, window, mut exact)
+            for i in 0..1600u64 { errors.add(drawn[i], coverage_at(exact, (i % 40).to_i32(), (i / 40).to_i32()).to_f32()) }
+        }
+        if errors.mean() > 2.0 || errors.over_128 > 20 { provide { std.sys.Host } { errors.say("zoom ${zoom}") } }
+        assert errors.mean() <= 2.0 && errors.over_128 <= 20
+    }
+}
+
+/// A line as in a live chart: jagged, or with curves through the middle of every two points.
+priv fn chart(mut d: Dice, count: u64, step: f32, height: f32, curved: bool) -> Path {
+    let p = Path {}
+    let x: f32 = 0.0
+    let y = height * 0.5
+    p.move_to(x, y)
+    for _ in 1..count {
+        let last = (x, y)
+        x += step
+        y = (y + d.between(-0.4, 0.4) * height).clamp(4.0, height - 4.0)
+        if curved { p.quad_to(last.0, last.1, (last.0 + x) * 0.5, (last.1 + y) * 0.5) } else { p.line_to(x, y) }
+    }
+    p
+}
+
+@timeout(ms: 120000) test "charts in pieces are nearly exact" {
+    let dice = Dice { state: 3 }
+    let exact = Mask.new()
+    let mask = Mask.new()
+    let window = Clip { x0: -5, y0: -5, x1: 370, y1: 75 }
+    let m = dom.Affine { e: 0.3, f: 0.2 }
+    for width in [1.0f32, 2.0, 3.6, 12.0] {
+        for curved in [false, true] {
+            for step in [2.0f32, 5.0, 12.0] {
+                let errors = Errors {}
+                for join in 0..3u64 {
+                    let p = chart(mut dice, 30, step, 70.0, curved)
+                    let pen = Stroke { width, join: [dom.Join.Miter, dom.Join.Round, dom.Join.Bevel][join], cap: if join == 1 { .Round } else { .Butt }, miter_limit: 10.0 }
+                    let drawn = drawn_in_pieces(p, pen, m, window, mut mask)
+                    stroke(p, pen, m, window, mut exact)
+                    for i in 0..drawn.len() { errors.add(drawn[i], coverage_at(exact, window.x0 + (i % 375).to_i32(), window.y0 + (i / 375).to_i32()).to_f32()) }
+                }
+                if errors.mean() > 4.5 || errors.over_128 > 0 { provide { std.sys.Host } { errors.say("width ${width}, step ${step}, curved ${curved}") } }
+                assert errors.mean() <= 4.5 && errors.over_128 == 0
+            }
+        }
+    }
+}
+
+test "only large strokes are cut into pieces" {
+    let dice = Dice { state: 9 }
+    let mask = Mask.new()
+    let window = Clip { x1: 800, y1: 400 }
+    let long = chart(mut dice, 100, 6.0, 100.0, false)
+    assert stroke_in_pieces(long, Stroke {}, dom.Affine {}, window, mut mask)
+    assert mask.pieces.len() == 99
+    assert mask.coverage.len() == 0
+    // A large mask is worth it, too.
+    let line = Path {}
+    line.move_to(0.0, 0.0)
+    line.line_to(700.0, 300.0)
+    assert stroke_in_pieces(line, Stroke {}, dom.Affine {}, window, mut mask)
+    assert mask.pieces.len() == 1
+    // But no small one, and none that is distorted.
+    assert !stroke_in_pieces(chart(mut dice, 20, 6.0, 100.0, false), Stroke {}, dom.Affine {}, window, mut mask)
+    assert mask.pieces.len() == 0
+    assert !stroke_in_pieces(long, Stroke {}, dom.Affine { a: 2.0 }, window, mut mask)
+    // The others make masks as before, and leave no pieces behind.
+    assert stroke_in_pieces(long, Stroke {}, dom.Affine {}, window, mut mask)
+    stroke(long, Stroke {}, dom.Affine {}, window, mut mask)
+    assert mask.pieces.len() == 0
+    assert mask.coverage.len() != 0
+}

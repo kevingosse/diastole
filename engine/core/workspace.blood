@@ -1,0 +1,2 @@
+/// The packages of the engine core. `dom` holds the types every other one shares, `engine` puts them together.
+Workspace { members: ["dom", "css", "layout", "vector", "paint", "engine"], toolchain: "0.0.27" }

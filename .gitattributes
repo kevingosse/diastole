@@ -1,0 +1,7 @@
+# The same bytes everywhere: tests compare them.
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bin binary
+*.png binary
+*.ttf binary
+*.dia binary

@@ -1,0 +1,640 @@
+/// Reads values from tokens: lengths, numbers, angles, times and math functions.
+namespace css
+
+/// What a value can depend on besides itself. Lengths in px.
+@derive(Copy) pub struct Env {
+    /// The font size `em` means. While fonts are being computed that's the parent's.
+    pub em: f64 = 16.0, pub rem: f64 = 16.0
+    /// Line height: `lh` and `rlh`.
+    pub line: f64 = 18.0, pub root_line: f64 = 18.0
+    pub font: dom.FontMetrics = dom.FontMetrics {}, pub root_font: dom.FontMetrics = dom.FontMetrics {}
+    /// 1% of the window, and of the nearest container with a size.
+    pub vw: f64 = 8.0, pub vh: f64 = 6.0, pub cqw: f64 = 8.0, pub cqh: f64 = 6.0
+    /// currentColor
+    pub color: dom.Color = dom.Color { a: 1.0 }
+    /// color-scheme: dark, and whether the user prefers it where a page offers both.
+    pub dark: bool = false, pub prefers_dark: bool = false
+    pub parent_weight: f32 = 400.0
+    /// The element's place among its siblings, counted from 1, and how many there are with it.
+    pub index: f64 = 1.0, pub count: f64 = 1.0
+    /// Size of a device pixel. Borders are whole numbers of them.
+    pub pixel: f64 = 1.0
+}
+
+/// Bits of `Parse.used`: which parts of `Env` a value looked at. A value that used none is the same on every element.
+pub const USED_FONT: u32 = 1
+pub const USED_ROOT_FONT: u32 = 2
+pub const USED_WINDOW: u32 = 4
+pub const USED_CONTAINER: u32 = 8
+pub const USED_COLOR: u32 = 16
+pub const USED_SCHEME: u32 = 32
+/// Not a part of `Env`: the value lives in `Parse.exprs`.
+pub const USED_EXPR: u32 = 64
+pub const USED_SIBLINGS: u32 = 128
+
+/// Deeper nesting of functions makes a value invalid.
+const DEEPEST: u32 = 64
+/// So does a longer list of expressions. Reading one is recursive, see `dom.Style.resolve`.
+const MOST_EXPRS: u64 = 256
+
+/// A cursor over the tokens of one value: those from `at` up to `end`.
+pub struct Parse {
+    pub tokens: Tokens = Tokens {}, pub at: u64 = 0, pub end: u64 = 0
+    pub env: Env = Env {}, pub used: u32 = 0
+    /// Reading an SVG attribute: lengths and angles need no unit.
+    pub unitless: bool = false
+    /// What 100% is, where percentages can be resolved at once.
+    pub basis: Option<f64> = .None
+    /// Values that mix percentages in min() or max(). They end up in `Style.exprs`.
+    pub exprs: Vec<dom.Expr> = []
+    /// What the last border style looks like, besides being solid.
+    pub relief: Relief = .Flat
+    /// Something was understood that `dom.Style` can't say, so that it won't look the way it's written.
+    pub lost: bool = false
+    /// Whether boxes may be called `border` instead of `border-box`. Only properties that start with -webkit- know that,
+    /// which nobody can tell any more once a value is read for an element.
+    pub old_boxes: bool = true
+    /// Inside a relative colour: its channels, which words like `l` stand for.
+    pub channels: Option<Channels> = .None
+    priv depth: u32 = 0
+    /// Lists to reuse while a shorthand is taken apart: layers of a background, entries of a transition or animation.
+    priv layers: Vec<LayerParts> = [], priv entries: Vec<[Range; 8]> = []
+}
+
+@inline pub fn Parse.peek(p: Parse) -> Token { if p.at < p.end { p.tokens.list[p.at] } else { Token {} } }
+@inline pub fn Parse.ahead(p: Parse, by: u64) -> Token { if p.at + by < p.end { p.tokens.list[p.at + by] } else { Token {} } }
+@inline pub fn Parse.done(p: Parse) -> bool { p.at >= p.end }
+
+/// Moves the cursor to the tokens `from..to`.
+pub fn Parse.over(mut p: Parse, from: u64, to: u64) {
+    p.at = from
+    p.end = std.num.min(to, p.tokens.list.len())
+    p.used = 0
+    p.depth = 0
+    p.basis = .None
+    p.channels = .None
+}
+
+/// The current word in lower case, or "" when it's something else.
+pub fn Parse.word(p: Parse) -> view str {
+    let t = p.peek()
+    if t.kind is .Word { p.tokens.word(t) } else { "" }
+}
+
+/// The name of the function that starts here, or "".
+pub fn Parse.function(p: Parse) -> view str {
+    let t = p.peek()
+    if t.kind is .Function { p.tokens.word(t) } else { "" }
+}
+
+/// Steps over the current token if it's a `kind`.
+pub fn Parse.eat(mut p: Parse, kind: Tok) -> bool {
+    if p.peek().kind != kind || p.done() { return false }
+    p.at += 1
+    true
+}
+
+pub fn Parse.eat_word(mut p: Parse, word: str) -> bool {
+    if p.word() != word { return false }
+    p.at += 1
+    true
+}
+
+pub fn Parse.eat_slash(mut p: Parse) -> bool {
+    if !p.peek().is_delim('/') { return false }
+    p.at += 1
+    true
+}
+
+/// Closes a function. The end of the value closes everything that's open.
+pub fn Parse.close(mut p: Parse) -> bool { p.eat(.CloseParen) || p.done() }
+
+/// Steps over the argument of a function up to the comma or parenthesis that ends it.
+pub fn Parse.skip_argument(mut p: Parse) {
+    let open: u32 = 0
+    while !p.done() {
+        match p.peek().kind {
+            .Function | .OpenParen | .OpenSquare | .OpenCurly => { open += 1 }
+            .CloseParen | .CloseSquare | .CloseCurly => { if open == 0 { return }; open -= 1 }
+            .Comma => { if open == 0 { return } }
+            _ => {}
+        }
+        p.at += 1
+    }
+}
+
+/// Chromium's limit, so that sums in layout can't overflow.
+const LONGEST: f64 = 33554429.0
+
+pub fn to_px(x: f64) -> f32 {
+    if x != x { 0.0 } else if x > LONGEST { LONGEST.to_f32() } else if x < -LONGEST { (-LONGEST).to_f32() } else { x.to_f32() }
+}
+
+/// A finite f32.
+pub fn to_f32(x: f64) -> f32 {
+    if x != x { 0.0 } else if x > 3.4e38 { 3.4e38f32 } else if x < -3.4e38 { -3.4e38f32 } else { x.to_f32() }
+}
+
+// Math functions
+
+@derive(Copy, Eq) priv enum Sort { Number, Percent, Length, Angle, Time, Fraction }
+
+/// One operand. Percent: `v` is a fraction of 1. Length: v px + pct of the basis, or `exprs[expr - 1]` when `expr` isn't 0.
+@derive(Copy) priv struct Term { sort: Sort, v: f64, pct: f64 = 0.0, expr: u32 = 0 }
+
+priv fn Term.plain(t: Term) -> bool { t.pct == 0.0 && t.expr == 0 }
+
+priv fn number_term(v: f64) -> Term { Term { sort: .Number, v } }
+
+/// px per unit, or .None if it isn't a length.
+priv fn px_per(mut p: Parse, unit: Unit) -> Option<f64> {
+    let e = p.env
+    let (px, used): (f64, u32) = match unit {
+        .Px => return .Some(1.0)
+        .Em => (e.em, USED_FONT)
+        .Rem => (e.rem, USED_ROOT_FONT)
+        .Vw => (e.vw, USED_WINDOW)
+        .Vh => (e.vh, USED_WINDOW)
+        .Vmin => (std.num.min(e.vw, e.vh), USED_WINDOW)
+        .Vmax => (std.num.max(e.vw, e.vh), USED_WINDOW)
+        .Cqw => (e.cqw, USED_CONTAINER)
+        .Cqh => (e.cqh, USED_CONTAINER)
+        .Cqmin => (std.num.min(e.cqw, e.cqh), USED_CONTAINER)
+        .Cqmax => (std.num.max(e.cqw, e.cqh), USED_CONTAINER)
+        .Ex => (e.em * e.font.x_height.to_f64(), USED_FONT)
+        .Rex => (e.rem * e.root_font.x_height.to_f64(), USED_ROOT_FONT)
+        .Ch => (e.em * e.font.zero.to_f64(), USED_FONT)
+        .Rch => (e.rem * e.root_font.zero.to_f64(), USED_ROOT_FONT)
+        .Cap => (e.em * e.font.cap_height.to_f64(), USED_FONT)
+        .Rcap => (e.rem * e.root_font.cap_height.to_f64(), USED_ROOT_FONT)
+        .Ic => (e.em, USED_FONT)
+        .Ric => (e.rem, USED_ROOT_FONT)
+        .Lh => (e.line, USED_FONT)
+        .Rlh => (e.root_line, USED_ROOT_FONT)
+        .Cm => return .Some(96.0 / 2.54)
+        .Mm => return .Some(96.0 / 25.4)
+        .Q => return .Some(96.0 / 101.6)
+        .In => return .Some(96.0)
+        .Pt => return .Some(96.0 / 72.0)
+        .Pc => return .Some(16.0)
+        _ => return .None
+    }
+    p.used |= used
+    .Some(px)
+}
+
+priv fn degrees_per(unit: Unit) -> Option<f64> {
+    match unit { .Deg => .Some(1.0), .Grad => .Some(0.9), .Rad => .Some(180.0 / std.f64.PI), .Turn => .Some(360.0), _ => .None }
+}
+
+priv fn dimension_term(mut p: Parse, t: Token) -> Option<Term> {
+    if degrees_per(t.unit) is .Some(k) { return .Some(Term { sort: .Angle, v: t.number() * k }) }
+    match t.unit {
+        .Second => return .Some(Term { sort: .Time, v: t.number() })
+        .Millisecond => return .Some(Term { sort: .Time, v: t.number() / 1000.0 })
+        .Fr => return .Some(Term { sort: .Fraction, v: t.number() })
+        _ => {}
+    }
+    .Some(Term { sort: .Length, v: t.number() * px_per(mut p, t.unit)? })
+}
+
+priv fn percent_term(p: Parse, fraction: f64) -> Term {
+    if p.basis is .Some(b) { Term { sort: .Length, v: fraction * b } } else { Term { sort: .Percent, v: fraction } }
+}
+
+/// The index + 1 of an expression with the value of `t`.
+priv fn expr_of(mut p: Parse, t: Term) -> Option<u32> {
+    if t.expr != 0 { return .Some(t.expr) }
+    push_expr(mut p, .Leaf(dom.Len { px: to_px(t.v), pct: to_f32(t.pct) }))
+}
+
+priv fn push_expr(mut p: Parse, e: dom.Expr) -> Option<u32> {
+    if p.exprs.len() >= MOST_EXPRS { return .None }
+    p.exprs.push(e)
+    p.used |= USED_EXPR
+    .Some(p.exprs.len().to_u32())
+}
+
+priv fn as_length(t: Term) -> Term { if t.sort is .Percent { Term { sort: .Length, v: 0.0, pct: t.v } } else { t } }
+
+/// Brings two operands to one sort, or .None when they don't go together.
+priv fn alike(a: Term, b: Term) -> Option<(Term, Term)> {
+    if a.sort == b.sort { return .Some((a, b)) }
+    let x = as_length(a)
+    let y = as_length(b)
+    if x.sort is .Length && y.sort is .Length { .Some((x, y)) } else { .None }
+}
+
+priv fn add(mut p: Parse, a: Term, b: Term) -> Option<Term> {
+    let (x, y) = alike(a, b)?
+    if x.expr == 0 && y.expr == 0 { return .Some(Term { sort: x.sort, v: x.v + y.v, pct: x.pct + y.pct }) }
+    let l = expr_of(mut p, x)?
+    let r = expr_of(mut p, y)?
+    .Some(Term { sort: .Length, v: 0.0, expr: push_expr(mut p, .Add(l, r))? })
+}
+
+priv fn scale(mut p: Parse, t: Term, k: f64) -> Option<Term> {
+    if t.expr == 0 { return .Some(Term { sort: t.sort, v: t.v * k, pct: t.pct * k }) }
+    .Some(Term { sort: .Length, v: 0.0, expr: push_expr(mut p, .Scale(t.expr, to_f32(k)))? })
+}
+
+/// The smaller or the larger operand.
+priv fn pick(mut p: Parse, a: Term, b: Term, larger: bool) -> Option<Term> {
+    let (x, y) = alike(a, b)?
+    if x.v != x.v { return .Some(x) }
+    if x.expr == 0 && y.expr == 0 && x.pct == y.pct {
+        return .Some(if (y.v > x.v) == larger && y.v != x.v { y } else { x })
+    }
+    let l = expr_of(mut p, x)?
+    let r = expr_of(mut p, y)?
+    .Some(Term { sort: .Length, v: 0.0, expr: push_expr(mut p, if larger { .Max(l, r) } else { .Min(l, r) })? })
+}
+
+priv fn sum(mut p: Parse) -> Option<Term> {
+    let a = product(mut p)?
+    while true {
+        let t = p.peek()
+        let minus = t.is_delim('-')
+        if !(minus || t.is_delim('+')) { return .Some(a) }
+        if !t.spaced || !p.ahead(1).spaced { return .None }
+        p.at += 1
+        let b = product(mut p)?
+        if minus { b = scale(mut p, b, -1.0)? }
+        a = add(mut p, a, b)?
+    }
+    .None
+}
+
+priv fn product(mut p: Parse) -> Option<Term> {
+    let a = operand(mut p)?
+    while true {
+        let t = p.peek()
+        if t.is_delim('*') {
+            p.at += 1
+            let b = operand(mut p)?
+            a = if b.sort is .Number { scale(mut p, a, b.v)? } else if a.sort is .Number { scale(mut p, b, a.v)? } else { return .None }
+        } else if t.is_delim('/') {
+            p.at += 1
+            let b = operand(mut p)?
+            if b.sort is .Number { a = scale(mut p, a, 1.0 / b.v)? }
+            else if a.sort == b.sort && a.plain() && b.plain() { a = number_term(a.v / b.v) }
+            else { return .None }
+        } else {
+            return .Some(a)
+        }
+    }
+    .None
+}
+
+priv fn operand(mut p: Parse) -> Option<Term> {
+    let t = p.peek()
+    let term = match t.kind {
+        .Number => number_term(t.number())
+        .Percent => percent_term(p, t.number() / 100.0)
+        .Dimension => dimension_term(mut p, t)?
+        .Word => {
+            let v: f64 = match p.word() {
+                "e" => std.f64.E, "pi" => std.f64.PI, "infinity" => std.f64.INFINITY, "-infinity" => std.f64.NEG_INFINITY, "nan" => std.f64.NAN
+                other => p.channel(other)?
+            }
+            number_term(v)
+        }
+        .OpenParen => {
+            p.at += 1
+            return nested_sum(mut p)
+        }
+        .Function => return math(mut p)
+        _ => return .None
+    }
+    p.at += 1
+    .Some(term)
+}
+
+/// A sum in parentheses, behind the opening one.
+priv fn nested_sum(mut p: Parse) -> Option<Term> {
+    if p.depth >= DEEPEST { return .None }
+    p.depth += 1
+    let inside = sum(mut p)
+    p.depth -= 1
+    let t = inside?
+    if p.close() { .Some(t) } else { .None }
+}
+
+/// Reads the arguments that are left, folding them into `first` with `step`.
+priv fn fold_arguments(mut p: Parse, first: Term, larger: bool) -> Option<Term> {
+    let a = first
+    while p.eat(.Comma) {
+        let b = sum(mut p)?
+        a = pick(mut p, a, b, larger)?
+    }
+    .Some(a)
+}
+
+priv fn radians(t: Term) -> Option<f64> {
+    match t.sort { .Number => .Some(t.v), .Angle => .Some(t.v * std.f64.PI / 180.0), _ => .None }
+}
+
+priv fn angle_term(rad: f64) -> Term { Term { sort: .Angle, v: rad * 180.0 / std.f64.PI } }
+
+priv fn pure(t: Term) -> Option<f64> { if t.sort is .Number { .Some(t.v) } else { .None } }
+
+@derive(Copy, Eq) priv enum Rounding { Nearest, Up, Down, ToZero }
+
+priv fn round_to(how: Rounding, a: f64, step: f64) -> f64 {
+    if step == 0.0 { return std.f64.NAN }
+    if !std.f64.is_finite(step) { return if std.f64.is_finite(a) { 0.0 } else { std.f64.NAN } }
+    let s = step.abs()
+    let low = std.f64.floor(a / s) * s
+    if low == a { return a }
+    let high = low + s
+    match how {
+        .Nearest => if a - low < high - a { low } else { high }
+        .Up => high
+        .Down => low
+        .ToZero => if a < 0.0 { high } else { low }
+    }
+}
+
+priv fn is_math(name: str) -> bool {
+    name is "calc" | "-webkit-calc" | "min" | "max" | "clamp" | "round" | "progress" | "sibling-index" | "sibling-count" | "abs" | "sign" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "pow" | "sqrt" | "hypot" | "log" | "exp" | "mod" | "rem"
+}
+
+priv fn math(mut p: Parse) -> Option<Term> {
+    if p.depth >= DEEPEST || !is_math(p.function()) { return .None }
+    p.depth += 1
+    let result = math_function(mut p)
+    p.depth -= 1
+    let t = result?
+    if p.close() { .Some(t) } else { .None }
+}
+
+priv fn math_function(mut p: Parse) -> Option<Term> {
+    let name = p.function().to_owned()
+    p.at += 1
+    if name is "sibling-index" | "sibling-count" {
+        p.used |= USED_SIBLINGS
+        return .Some(number_term(if name == "sibling-index" { p.env.index } else { p.env.count }))
+    }
+    if name == "round" {
+        let how: Rounding = match p.word() { "nearest" => .Nearest, "up" => .Up, "down" => .Down, "to-zero" => .ToZero, _ => .Nearest }
+        if p.word() is "nearest" | "up" | "down" | "to-zero" {
+            p.at += 1
+            if !p.eat(.Comma) { return .None }
+        }
+        let a = sum(mut p)?
+        let b = if p.eat(.Comma) { sum(mut p)? } else { number_term(1.0) }
+        let (x, y) = alike(a, b)?
+        // There is no expression for rounding a percentage. The unrounded value is closest.
+        if !x.plain() || !y.plain() { p.lost = true; return .Some(x) }
+        return .Some(Term { sort: x.sort, v: round_to(how, x.v, y.v) })
+    }
+    if name == "clamp" {
+        let low: Option<Term> = if p.eat_word("none") { .None } else { .Some(sum(mut p)?) }
+        if !p.eat(.Comma) { return .None }
+        let v = sum(mut p)?
+        if !p.eat(.Comma) { return .None }
+        let high: Option<Term> = if p.eat_word("none") { .None } else { .Some(sum(mut p)?) }
+        if high is .Some(h) { v = pick(mut p, h, v, false)? }
+        if low is .Some(l) { v = pick(mut p, l, v, true)? }
+        return .Some(v)
+    }
+    let a = sum(mut p)?
+    match name {
+        "calc" | "-webkit-calc" => .Some(a)
+        "progress" => {
+            if !p.eat(.Comma) { return .None }
+            let start = sum(mut p)?
+            if !p.eat(.Comma) { return .None }
+            let end = sum(mut p)?
+            if a.sort != start.sort || a.sort != end.sort || !a.plain() || !start.plain() || !end.plain() { return .None }
+            let way = end.v - start.v
+            .Some(number_term(if way != 0.0 { std.f64.clamp((a.v - start.v) / way, 0.0, 1.0) } else if a.v > start.v { 1.0 } else { 0.0 }))
+        }
+        "min" => fold_arguments(mut p, a, false)
+        "max" => fold_arguments(mut p, a, true)
+        "abs" => {
+            if a.plain() { return .Some(Term { sort: a.sort, v: a.v.abs() }) }
+            let b = scale(mut p, a, -1.0)?
+            pick(mut p, a, b, true)
+        }
+        "sign" => if a.plain() { .Some(number_term(if a.v > 0.0 { 1.0 } else if a.v < 0.0 { -1.0 } else { a.v })) } else { .None }
+        "sin" => .Some(number_term(std.f64.sin(radians(a)?)))
+        "cos" => .Some(number_term(std.f64.cos(radians(a)?)))
+        "tan" => .Some(number_term(std.f64.tan(radians(a)?)))
+        "asin" => .Some(angle_term(std.f64.asin(pure(a)?)))
+        "acos" => .Some(angle_term(std.f64.acos(pure(a)?)))
+        "atan" => .Some(angle_term(std.f64.atan(pure(a)?)))
+        "sqrt" => .Some(number_term(std.f64.sqrt(pure(a)?)))
+        "exp" => .Some(number_term(std.f64.exp(pure(a)?)))
+        "log" => {
+            let x = std.f64.ln(pure(a)?)
+            if p.eat(.Comma) { x = x / std.f64.ln(pure(sum(mut p)?)?) }
+            .Some(number_term(x))
+        }
+        "hypot" => {
+            let squares = a.v * a.v
+            let plain = a.plain()
+            while p.eat(.Comma) {
+                let b = sum(mut p)?
+                if b.sort != a.sort || !b.plain() { plain = false }
+                squares += b.v * b.v
+            }
+            if plain { .Some(Term { sort: a.sort, v: std.f64.sqrt(squares) }) } else { .None }
+        }
+        _ => {
+            if !p.eat(.Comma) { return .None }
+            let b = sum(mut p)?
+            if name == "pow" { return .Some(number_term(std.f64.pow(pure(a)?, pure(b)?))) }
+            let (x, y) = alike(a, b)?
+            if !x.plain() || !y.plain() { return .None }
+            if name == "atan2" { return .Some(angle_term(std.f64.atan2(x.v, y.v))) }
+            // mod takes the sign of the divisor, rem that of the dividend.
+            let v = if y.v == 0.0 { std.f64.NAN }
+                else if !std.f64.is_finite(y.v) { x.v }
+                else if name == "mod" { x.v - y.v * std.f64.floor(x.v / y.v) }
+                else { x.v - y.v * std.f64.trunc(x.v / y.v) }
+            .Some(Term { sort: x.sort, v })
+        }
+    }
+}
+
+/// A math function at the start of a value. Leaves `at` alone when there is none.
+priv fn top_math(mut p: Parse) -> Option<Term> {
+    let start = p.at
+    let t = math(mut p)
+    if t.is_none() { p.at = start }
+    t
+}
+
+// Typed values. Each returns .None and stays where it is when something else comes.
+
+/// The sum of two lengths.
+pub fn Parse.plus(mut p: Parse, a: dom.Len, b: dom.Len) -> Option<dom.Len> {
+    let x = add(mut p, Term { sort: .Length, v: a.px.to_f64(), pct: a.pct.to_f64(), expr: a.expr }, Term { sort: .Length, v: b.px.to_f64(), pct: b.pct.to_f64(), expr: b.expr })?
+    .Some(dom.Len { px: to_px(x.v), pct: to_f32(x.pct), expr: x.expr })
+}
+
+/// <resolution>, in device pixels per px.
+pub fn Parse.resolution(mut p: Parse) -> Option<f64> {
+    let t = p.peek()
+    if !(t.kind is .Dimension) { return .None }
+    // Units the tokenizer doesn't know.
+    let text = p.tokens.said(t)
+    let k: f64 = if text.ends_with("dpi") { 1.0 / 96.0 } else if text.ends_with("dpcm") { 2.54 / 96.0 } else if text.ends_with("x") && !(t.unit is .Px) { 1.0 } else { return .None }
+    p.at += 1
+    .Some(t.number() * k)
+}
+
+/// <length-percentage>
+pub fn Parse.len(mut p: Parse) -> Option<dom.Len> {
+    let t = p.peek()
+    let term = match t.kind {
+        .Dimension => { let x = dimension_term(mut p, t)?; p.at += 1; x }
+        .Percent => { p.at += 1; percent_term(p, t.number() / 100.0) }
+        .Number => { if t.number() != 0.0 && !p.unitless { return .None }; p.at += 1; Term { sort: .Length, v: t.number() } }
+        .Function => {
+            let start = p.at
+            let x = top_math(mut p)?
+            if !(x.sort is .Length | .Percent) {
+                p.at = start
+                return .None
+            }
+            x
+        }
+        _ => return .None
+    }
+    let l = as_length(term)
+    if !(l.sort is .Length) {
+        p.at -= 1
+        return .None
+    }
+    .Some(dom.Len { px: to_px(l.v), pct: to_f32(l.pct), expr: l.expr })
+}
+
+/// <length-percentage [0,∞]>. A math function that comes out negative counts as 0.
+pub fn Parse.len_from_zero(mut p: Parse) -> Option<dom.Len> {
+    let computed = p.peek().kind is .Function
+    let l = p.len()?
+    if l.expr != 0 || l.pct != 0.0 && l.px != 0.0 { return .Some(l) }
+    if l.px >= 0.0 && l.pct >= 0.0 { return .Some(l) }
+    if computed { .Some(dom.Len {}) } else { .None }
+}
+
+/// <length>
+pub fn Parse.length(mut p: Parse) -> Option<f32> {
+    let start = p.at
+    let l = p.len()?
+    if l.pct != 0.0 || l.expr != 0 || p.tokens.at(start).kind is .Percent && p.basis.is_none() {
+        p.at = start
+        return .None
+    }
+    .Some(l.px)
+}
+
+/// <length [0,∞]>
+pub fn Parse.length_from_zero(mut p: Parse) -> Option<f32> {
+    let computed = p.peek().kind is .Function
+    let x = p.length()?
+    if x >= 0.0 { .Some(x) } else if computed { .Some(0.0) } else { .None }
+}
+
+/// <number>, or <percentage> of `full` when that isn't 0.
+pub fn Parse.number(mut p: Parse, full: f64) -> Option<f64> {
+    let t = p.peek()
+    match t.kind {
+        .Number => { p.at += 1; .Some(t.number()) }
+        .Percent => { if full == 0.0 { return .None }; p.at += 1; .Some(t.number() / 100.0 * full) }
+        .Function => {
+            let start = p.at
+            let basis = p.basis
+            p.basis = .None
+            let x = top_math(mut p)
+            p.basis = basis
+            if x is .Some(v) {
+                if v.sort is .Number { return .Some(v.v) }
+                if v.sort is .Percent && full != 0.0 { return .Some(v.v * full) }
+            }
+            p.at = start
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// <number [0,∞]>
+pub fn Parse.number_from_zero(mut p: Parse, full: f64) -> Option<f64> {
+    let computed = p.peek().kind is .Function
+    let x = p.number(full)?
+    if x >= 0.0 { .Some(x) } else if computed { .Some(0.0) } else { .None }
+}
+
+/// <integer>
+pub fn Parse.integer(mut p: Parse) -> Option<i32> {
+    let t = p.peek()
+    if t.kind is .Number && !t.whole { return .None }
+    let x = p.number(0.0)?
+    .Some(std.f64.floor(x + 0.5).to_f32().to_i32_sat())
+}
+
+/// <percentage>, as a fraction.
+pub fn Parse.percent(mut p: Parse) -> Option<f64> {
+    let t = p.peek()
+    if t.kind is .Percent {
+        p.at += 1
+        return .Some(t.number() / 100.0)
+    }
+    if !(t.kind is .Function) { return .None }
+    let start = p.at
+    let x = top_math(mut p)?
+    if x.sort is .Percent { return .Some(x.v) }
+    p.at = start
+    .None
+}
+
+/// <angle> or 0, in degrees.
+pub fn Parse.angle(mut p: Parse) -> Option<f64> {
+    let t = p.peek()
+    match t.kind {
+        .Dimension => { let k = degrees_per(t.unit)?; p.at += 1; .Some(t.number() * k) }
+        .Number => { if t.number() != 0.0 { return .None }; p.at += 1; .Some(0.0) }
+        .Function => {
+            let start = p.at
+            let x = top_math(mut p)?
+            if x.sort is .Angle { return .Some(x.v) }
+            p.at = start
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// <time>, in seconds.
+pub fn Parse.time(mut p: Parse) -> Option<f64> {
+    let t = p.peek()
+    match t.kind {
+        .Dimension => {
+            let k: f64 = match t.unit { .Second => 1.0, .Millisecond => 0.001, _ => return .None }
+            p.at += 1
+            // 420ms has to be the double nearest to 0.42, like in the browser.
+            .Some(if k == 1.0 { t.number() } else { t.number() / 1000.0 })
+        }
+        .Function => {
+            let start = p.at
+            let x = top_math(mut p)?
+            if x.sort is .Time { return .Some(x.v) }
+            p.at = start
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// <flex>: a number of `fr`.
+pub fn Parse.fraction(mut p: Parse) -> Option<f64> {
+    let t = p.peek()
+    if t.kind is .Dimension && t.unit is .Fr && t.number() >= 0.0 {
+        p.at += 1
+        return .Some(t.number())
+    }
+    .None
+}

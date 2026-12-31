@@ -1,0 +1,246 @@
+/// Scroll positions: moved by the wheel, by scrollbars and keys, and by scripts.
+namespace engine
+
+/// A scroll position on its way to (x, y).
+@derive(Copy) struct Scrolling {
+    node: u32 = 0
+    x: f32 = 0.0, y: f32 = 0.0
+    from_x: f32 = 0.0, from_y: f32 = 0.0
+    /// In ms. A duration of 0 follows the wheel, which moves the goal again and again.
+    passed: f64 = -1.0, duration: f64 = 0.0
+}
+
+/// How quickly the content catches up with the wheel, in ms.
+const WHEEL_TIME: f64 = 45.0
+
+fn can_move(o: dom.Overflow, by_user: bool) -> bool { o is .Auto | .Scroll || (!by_user && o is .Hidden) }
+
+/// The part of a box that shows its content.
+fn Engine.port(e: Engine, n: u32) -> (f32, f32) {
+    let b = e.doc.boxes[n.to_u64()]
+    (std.f32.max(b.w - b.border.left - b.border.right - b.bar_w, 0.0), std.f32.max(b.h - b.border.top - b.border.bottom - b.bar_h, 0.0))
+}
+/// The largest scroll position.
+fn Engine.scroll_range(e: Engine, n: u32) -> (f32, f32) {
+    let b = e.doc.boxes[n.to_u64()]
+    let (w, h) = e.port(n)
+    (std.f32.max(b.scroll_w - w, 0.0), std.f32.max(b.scroll_h - h, 0.0))
+}
+
+fn Engine.set_scroll(mut e: Engine, n: u32, x: f32, y: f32) {
+    // Whole device pixels, or text would blur.
+    let k = e.doc.scale
+    let left = (x * k).round() / k
+    let top = (y * k).round() / k
+    let at = n.to_u64()
+    if e.doc.nodes[at].scroll_x == left && e.doc.nodes[at].scroll_y == top { return }
+    e.doc.nodes[at].scroll_x = left
+    e.doc.nodes[at].scroll_y = top
+    e.doc.mark(n, dom.DIRTY_MOVE)
+    e.unpainted = true
+    if !e.scrolled.contains(n) { e.scrolled.push(n) }
+    let told = e.wants & G_SCROLL != 0
+    for o in e.observed { if o.node == n { told = true } }
+    if !told { return }
+    let target = e.name(n)
+    for i in 0..e.events.list.len() {
+        if e.events.list[i].kind == SCROLLED && e.events.list[i].target == target {
+            e.events.list[i].x = left
+            e.events.list[i].y = top
+            return
+        }
+    }
+    e.events.list.push(Event { kind: SCROLLED, target, x: left, y: top })
+}
+
+fn Engine.stop_scrolling(mut e: Engine, n: u32) {
+    for i in 0..e.scrolls.len() {
+        if e.scrolls[i].node == n {
+            let _ = e.scrolls.swap_remove(i) ?? Scrolling {}
+            return
+        }
+    }
+}
+
+const NEAREST: u32 = 15
+/// What scripts ask for. With 0, `scroll-behavior` decides.
+const SMOOTH: u32 = 1
+fn Engine.is_smooth(e: Engine, n: u32, said: u32) -> bool { said == SMOOTH || (said == 0 && e.doc.styles[n.to_u64()].smooth_scroll) }
+
+/// NaN leaves a direction as it is.
+fn Engine.scroll_to(mut e: Engine, n: u32, x: f32, y: f32, smooth: bool) {
+    let at = n.to_u64()
+    let (most_x, most_y) = e.scroll_range(n)
+    let now_x = e.doc.nodes[at].scroll_x
+    let now_y = e.doc.nodes[at].scroll_y
+    let goal_x = if x.is_nan() || !can_move(e.doc.styles[at].overflow_x, false) { now_x } else { std.f32.clamp(x, 0.0, most_x) }
+    let goal_y = if y.is_nan() || !can_move(e.doc.styles[at].overflow_y, false) { now_y } else { std.f32.clamp(y, 0.0, most_y) }
+    e.stop_scrolling(n)
+    let distance = std.f32.max((goal_x - now_x).abs(), (goal_y - now_y).abs()).to_f64()
+    if !smooth || e.media.reduced_motion || distance < 1.0 {
+        e.set_scroll(n, goal_x, goal_y)
+        return
+    }
+    // Chromium's duration.
+    e.scrolls.push(Scrolling { node: n, x: goal_x, y: goal_y, from_x: now_x, from_y: now_y, duration: std.f64.min(distance.sqrt(), 42.0) / 60.0 * 1000.0 })
+    e.unpainted = true
+}
+
+/// Moves by a distance, on the nearest element around `n` that can still go there.
+fn Engine.scroll_by(mut e: Engine, n: u32, dx: f32, dy: f32, smooth: bool) {
+    let up = n
+    while up != dom.NONE {
+        let at = up.to_u64()
+        let across = dx != 0.0 && can_move(e.doc.styles[at].overflow_x, true)
+        let down = dy != 0.0 && can_move(e.doc.styles[at].overflow_y, true)
+        if across || down {
+            let (most_x, most_y) = e.scroll_range(up)
+            let goal = Scrolling { node: up, x: e.doc.nodes[at].scroll_x, y: e.doc.nodes[at].scroll_y }
+            goal.from_x = goal.x
+            goal.from_y = goal.y
+            let running = false
+            for s in e.scrolls {
+                if s.node == up {
+                    goal = s
+                    running = true
+                }
+            }
+            let x = if across { std.f32.clamp(goal.x + dx, 0.0, most_x) } else { goal.x }
+            let y = if down { std.f32.clamp(goal.y + dy, 0.0, most_y) } else { goal.y }
+            if x != goal.x || y != goal.y {
+                e.stop_scrolling(up)
+                if smooth && !e.media.reduced_motion {
+                    if goal.duration > 0.0 {
+                        goal.from_x = e.doc.nodes[at].scroll_x
+                        goal.from_y = e.doc.nodes[at].scroll_y
+                    }
+                    e.scrolls.push(Scrolling { x, y, duration: 0.0, ..goal })
+                    e.unpainted = true
+                } else { e.set_scroll(up, x, y) }
+                return
+            }
+            // What is still moving keeps the wheel to itself.
+            if running { return }
+        }
+        let s = e.doc.styles[at]
+        if s.keeps_scroll && (can_move(s.overflow_x, false) || can_move(s.overflow_y, false)) { return }
+        // A dialog over a list doesn't scroll the list, even if it's inside of it in the markup.
+        up = if e.doc.boxes[at].shown { e.doc.boxes[at].holder } else { e.doc.nodes[at].parent }
+    }
+}
+
+fn Engine.move_scrolls(mut e: Engine, passed: f64) {
+    let i: u64 = 0
+    while i < e.scrolls.len() {
+        let s = e.scrolls[i]
+        // After a pause the last frame was long ago, but this scroll has only just begun.
+        let step = if s.passed < 0.0 { std.f64.min(passed, 16.0) } else { passed }
+        s.passed = std.f64.max(s.passed, 0.0) + step
+        let x = s.x
+        let y = s.y
+        let done = false
+        if s.duration > 0.0 {
+            let t = s.passed / s.duration
+            if t >= 1.0 { done = true } else {
+                let p = ease_in_out(t).to_f32()
+                x = s.from_x + (s.x - s.from_x) * p
+                y = s.from_y + (s.y - s.from_y) * p
+            }
+        } else {
+            let rest = (-step / WHEEL_TIME).exp().to_f32()
+            s.from_x = s.x + (s.from_x - s.x) * rest
+            s.from_y = s.y + (s.from_y - s.y) * rest
+            if (s.from_x - s.x).abs() < 0.4 && (s.from_y - s.y).abs() < 0.4 { done = true } else {
+                x = s.from_x
+                y = s.from_y
+            }
+        }
+        e.set_scroll(s.node, x, y)
+        if done { let _ = e.scrolls.swap_remove(i) ?? s } else {
+            e.scrolls[i] = s
+            i += 1
+        }
+    }
+}
+
+/// cubic-bezier(0.42, 0, 0.58, 1), what smooth scrolling uses in Chromium.
+fn ease_in_out(t: f64) -> f64 {
+    let low: f64 = 0.0
+    let high: f64 = 1.0
+    let s = t
+    for _ in 0..20 {
+        let x = 3.0 * (1.0 - s) * (1.0 - s) * s * 0.42 + 3.0 * (1.0 - s) * s * s * 0.58 + s * s * s
+        if (x - t).abs() < 0.0001 { break }
+        if x < t { low = s } else { high = s }
+        s = (low + high) * 0.5
+    }
+    s * s * (3.0 - 2.0 * s)
+}
+
+/// Content that got shorter pulls the scroll position back.
+fn Engine.keep_scrolls_in_range(mut e: Engine) {
+    let i: u64 = 0
+    while i < e.scrolled.len() {
+        let n = e.scrolled[i]
+        let x = e.doc.nodes[n.to_u64()].scroll_x
+        let y = e.doc.nodes[n.to_u64()].scroll_y
+        if x == 0.0 && y == 0.0 {
+            let _ = e.scrolled.swap_remove(i) ?? 0
+            continue
+        }
+        i += 1
+        // Hidden elements get their position back when they return.
+        if !e.doc.boxes[n.to_u64()].shown || e.doc.nodes[n.to_u64()].role is .Input { continue }
+        let (most_x, most_y) = e.scroll_range(n)
+        if x > most_x || y > most_y { e.set_scroll(n, std.f32.min(x, most_x), std.f32.min(y, most_y)) }
+    }
+}
+
+/// Scrolls everything around `n` so that it can be seen. `how`: 0 at the start, 1 in the middle, 2 at the end, 3 as little as possible,
+/// plus four times the same for the horizontal.
+/// `smooth` is what the script said: see SMOOTH.
+fn Engine.reveal(mut e: Engine, n: u32, how: u32, smooth: u32) {
+    let r = dom.Rect { w: e.doc.boxes[n.to_u64()].w, h: e.doc.boxes[n.to_u64()].h }
+    e.reveal_rect(n, r, how, smooth)
+}
+
+/// The same for a part of `n`, given from the corner of its border box.
+fn Engine.reveal_rect(mut e: Engine, n: u32, part: dom.Rect, how: u32, smooth: u32) {
+    let r = part
+    let at = n
+    while at != dom.ROOT && at != dom.NONE {
+        let box = e.doc.boxes[at.to_u64()]
+        let up = box.holder
+        if up == dom.NONE { return }
+        r.x += box.x
+        r.y += box.y
+        let s = e.doc.styles[up.to_u64()]
+        if can_move(s.overflow_x, false) || can_move(s.overflow_y, false) {
+            let frame = e.doc.boxes[up.to_u64()].border
+            let (w, h) = e.port(up)
+            let (most_x, most_y) = e.scroll_range(up)
+            let now_x = e.doc.nodes[up.to_u64()].scroll_x
+            let now_y = e.doc.nodes[up.to_u64()].scroll_y
+            let x = std.f32.clamp(position_for(r.x - frame.left, r.w, now_x, w, how >> 2), 0.0, most_x)
+            let y = std.f32.clamp(position_for(r.y - frame.top, r.h, now_y, h, how & 3), 0.0, most_y)
+            e.scroll_to(up, x, y, e.is_smooth(up, smooth))
+            r.x -= x
+            r.y -= y
+        }
+        at = up
+    }
+}
+
+/// The scroll position that shows `size` px from `from` on, in a window of `room` px that is at `now`.
+fn position_for(from: f32, size: f32, now: f32, room: f32, how: u32) -> f32 {
+    match how {
+        0 => from
+        1 => from + (size - room) * 0.5
+        2 => from + size - room
+        _ => {
+            let before = from < now
+            let after = from + size > now + room
+            if before == after { now } else if before == (size <= room) { from } else { from + size - room }
+        }
+    }
+}

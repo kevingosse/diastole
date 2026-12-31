@@ -1,0 +1,79 @@
+/// Computed values that `dom.Style` has no field for.
+namespace css
+
+@derive(Copy, Eq, Show) pub enum StepEdge { JumpStart, JumpEnd, JumpNone, JumpBoth }
+
+/// An easing function.
+@derive(Eq, Show) pub enum Ease {
+    Linear
+    /// cubic-bezier(x1, y1, x2, y2)
+    Cubic(f64, f64, f64, f64)
+    Steps(u32, StepEdge)
+    /// linear(): input and output of each point, inputs never falling.
+    Points(Vec<(f64, f64)>)
+}
+
+/// One entry of transition-property.
+@derive(Copy, Eq, Show) pub struct Target {
+    /// More than one for a shorthand.
+    pub props: Set = Set {}
+    /// A custom property's name, or 0.
+    pub custom: u32 = 0
+    pub all: bool = false
+}
+
+/// The transition-* lists. Shorter lists repeat.
+pub struct Transitions {
+    pub targets: Vec<Target> = [], pub durations: Vec<f64> = [], pub delays: Vec<f64> = [], pub eases: Vec<Ease> = []
+    /// transition-behavior: allow-discrete
+    pub discrete: Vec<bool> = []
+}
+
+@derive(Copy, Eq, Show) pub enum Direction { Normal, Reverse, Alternate, AlternateReverse }
+@derive(Copy, Eq, Show) pub enum Fill { None, Forwards, Backwards, Both }
+@derive(Copy, Eq, Show) pub enum Composite { Replace, Add, Accumulate }
+
+/// The animation-* lists. Shorter lists repeat.
+pub struct Animations {
+    /// Hashes of @keyframes names. 0 for none.
+    pub names: Vec<u64> = []
+    pub durations: Vec<f64> = [], pub delays: Vec<f64> = [], pub counts: Vec<f64> = [], pub eases: Vec<Ease> = []
+    pub directions: Vec<Direction> = [], pub fills: Vec<Fill> = [], pub paused: Vec<bool> = [], pub composites: Vec<Composite> = []
+}
+
+/// `separator` is only for counters().
+@derive(Eq, Show) pub enum Part { Text(str), Attribute { name: str, missing: str }, Counter { name: u64, style: CounterStyle }, Counters { name: u64, separator: str, style: CounterStyle } }
+@derive(Copy, Eq, Show) pub enum CounterStyle { Decimal, LeadingZero, LowerAlpha, UpperAlpha, LowerRoman, UpperRoman, None }
+@derive(Copy, Eq, Show) pub struct CounterStep { pub name: u64, pub value: i32 }
+
+/// Inherited values that end up in `dom.Style` only combined with others.
+@derive(Copy, Eq, Show) pub struct Under {
+    /// color-scheme: dark
+    pub dark: bool = false
+    /// The font size as a keyword, 1 for xx-small to 8 for xxx-large, or 0: it means less for monospace fonts.
+    pub size_word: u8 = 4
+    pub monospace: bool = false
+    /// Features turned on by font-variant-* and on or off by font-feature-settings.
+    pub variants: u32 = 0, pub settings_on: u32 = 0, pub settings_off: u32 = 0
+    pub collapse: Collapse = .Collapse, pub nowrap: bool = false, pub wrap: dom.TextWrap = .Wrap
+    /// currentColor is inherited as such: it means the color of the element that uses it.
+    pub fill_current: bool = false, pub stroke_current: bool = false, pub shadow_current: bool = false
+}
+
+@derive(Copy, Eq, Show) pub enum Collapse { Collapse, Preserve, PreserveBreaks, BreakSpaces }
+
+pub struct Extra {
+    pub under: Under = Under {}
+    /// `content` is something else than none or normal.
+    pub generated: bool = false, pub content: Vec<Part> = []
+    pub counter_reset: Vec<CounterStep> = [], pub counter_increment: Vec<CounterStep> = [], pub counter_set: Vec<CounterStep> = []
+    pub container_names: Vec<u64> = []
+    /// `dom.Style.stop_color` contains it.
+    pub stop_opacity: f32 = 1.0
+    /// Of the borders: top, right, bottom, left. The colours in `dom.Style` are already shaded.
+    pub relief: [Relief; 4] = [Relief.Flat, .Flat, .Flat, .Flat]
+    pub transitions: Transitions = Transitions {}, pub animations: Animations = Animations {}
+}
+
+/// Names are compared by this hash: class names, ids, animations, counters and so on.
+@inline pub fn hash(name: str) -> u64 { std.hash.wyhash(name, 0) }

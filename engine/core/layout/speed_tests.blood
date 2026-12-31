@@ -1,0 +1,130 @@
+namespace layout
+
+// Measures how long things take on real pages. Benchmarks can't read files, so these are tests that print:
+//     blood test layout -k speed --release --show-output
+// Budgets: 5 ms for the first layout of 2,600 elements, 100 µs after a small change, and no memory from the heap in a
+// frame in which nothing but sizes and texts change.
+
+/// Times of many rounds.
+struct Watch { rounds: Vec<u64> = [], began: u64 = 0 }
+
+fn Watch.begin(mut w: Watch) { w.began = std.perf.now_ns() }
+fn Watch.end(mut w: Watch) { w.rounds.push(std.perf.now_ns() - w.began) }
+
+fn microseconds(ns: u64) -> f64 { (ns.to_f64() / 10.0).round() / 100.0 }
+
+fn Watch.tell(mut w: Watch, what: str) needs { std.sys.Stdio } {
+    if w.rounds.len() == 0 { return }
+    w.rounds.sort_unstable()
+    let n = w.rounds.len()
+    std.sys.Stdio.eprintln("${what}: at best ${microseconds(w.rounds[0])} us, median ${microseconds(w.rounds[n / 2])} us, 95% below ${microseconds(w.rounds[n * 95 / 100])} us, longest ${microseconds(w.rounds[n - 1])} us, ${n} rounds")
+}
+
+fn elements_in(d: dom.Doc) -> u64 {
+    let count: u64 = 0
+    for n in d.nodes { if n.kind is .Element { count += 1 } }
+    count
+}
+
+fn load_page(name: str) -> dom.Doc needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let cases = read_fixture("layout/fixtures/${name}.json")?
+    let c = cases.pop() ?? Case { name: "", doc: dom.Doc.new(0.0, 0.0, 1.0), expected: [] }
+    c.doc
+}
+
+/// Appends a copy of what's in `page` to the root of `out`.
+fn append_page(page: dom.Doc, mut out: dom.Doc) {
+    let ids: Vec<u32> = [dom.NONE, dom.ROOT]
+    // Parents come first in fixtures.
+    for i in 2..page.nodes.len() {
+        let from = page.nodes[i]
+        if from.kind is .Pseudo { ids.push(dom.NONE); continue }
+        let id = out.add(dom.Node { kind: from.kind, role: from.role, tag: from.tag.clone(), text: from.text.clone(), attrs: from.attrs.clone(), natural_w: from.natural_w, natural_h: from.natural_h })
+        out.styles[id.to_u64()] = page.styles[i].clone()
+        out.insert(ids[from.parent.to_u64()], id, dom.NONE)
+        ids.push(id)
+    }
+}
+
+/// The pages below each other, until there are so many elements.
+fn many_elements(names: [str], least: u64) -> dom.Doc needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let out = dom.Doc.new(1200.0, 900.0, 1.0)
+    out.styles[1] = read_style("display:block")
+    let count: u64 = 0
+    while count < least {
+        let before = count
+        for name in names {
+            if count >= least { break }
+            append_page(load_page(name)?, mut out)
+            count = elements_in(out)
+        }
+        if count == before { break }
+    }
+    out
+}
+
+test "speed: first layout" {
+    provide { std.sys.Host, dom.Text.Ahem } {
+        for names in [["player", "player-songs", "monitor", "chat", "music"], ["stress", "stress", "stress", "stress", "stress"], ["player", "player", "player", "player", "player"]] {
+            let d = many_elements(names, 2600)?
+            let w = Watch {}
+            for _ in 0..40 {
+                for i in 0..d.boxes.len() { d.boxes[i] = dom.Box {}; d.lines[i] = dom.Lines {} }
+                let l = Layout.new()
+                w.begin()
+                l.run(mut d)
+                w.end()
+            }
+            w.tell("first layout of ${elements_in(d)} elements, ${d.nodes.len()} nodes from ${names[0]} and others")
+        }
+    }
+}
+
+const SPEED_PAGES: [str; 6] = ["player", "player-songs", "stress", "chat", "monitor", "kanban"]
+
+/// Changes every text and every width of a page, one at a time, and back.
+test "speed: one change" {
+    provide { std.sys.Host, dom.Text.Ahem } {
+        for name in SPEED_PAGES {
+            let d = load_page(name)?
+            let l = Layout.new()
+            l.run(mut d)
+            let (texts, widths, moves, none) = (Watch {}, Watch {}, Watch {}, Watch {})
+            for round in 0..6u64 {
+                for i in 2..d.nodes.len() {
+                    let n = i.to_u32()
+                    if d.nodes[i].kind is .Text && std.text.trim(d.nodes[i].text).len() > 0 {
+                        if round % 2 == 0 { d.nodes[i].text.push("1") } else { d.nodes[i].text = d.nodes[i].text[0..d.nodes[i].text.len() - 1].clone() }
+                        d.mark(n, dom.DIRTY_LAYOUT)
+                        texts.begin()
+                        l.run(mut d)
+                        texts.end()
+                    }
+                    if d.nodes[i].kind is .Element && d.styles[i].width is .Fixed(w) {
+                        d.styles[i].width = .Fixed(dom.Len { px: w.px + if round % 2 == 0 { 1.0 } else { -1.0 }, ..w })
+                        d.mark(n, dom.DIRTY_LAYOUT)
+                        widths.begin()
+                        l.run(mut d)
+                        widths.end()
+                    }
+                    if d.nodes[i].kind is .Element {
+                        d.styles[i].padding_top.px += if round % 2 == 0 { 1.0 } else { -1.0 }
+                        d.mark(n, dom.DIRTY_LAYOUT)
+                        moves.begin()
+                        l.run(mut d)
+                        moves.end()
+                    }
+                    if i % 20 == 0 {
+                        none.begin()
+                        l.run(mut d)
+                        none.end()
+                    }
+                }
+            }
+            texts.tell("${name}, another text")
+            widths.tell("${name}, another width")
+            moves.tell("${name}, another padding-top")
+            none.tell("${name}, no change")
+        }
+    }
+}

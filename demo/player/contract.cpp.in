@@ -1,0 +1,3 @@
+// Written by CMake from contract.json.
+extern const char kContract[];
+const char kContract[] = R"json(@CONTRACT@)json";

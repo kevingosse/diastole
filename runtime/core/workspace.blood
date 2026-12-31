@@ -1,0 +1,2 @@
+/// The runtime's portable core, see docs/architecture.md.
+Workspace { members: ["core", "api"], toolchain: "0.0.27" }

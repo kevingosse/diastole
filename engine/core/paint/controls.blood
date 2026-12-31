@@ -1,0 +1,248 @@
+/// Controls that no style sheet describes: checkboxes, radio buttons, sliders, buttons and fields. They look like Chromium's.
+/// And the parts of sliders that a style sheet does describe.
+namespace paint
+
+/// What a slider's attributes and value say. A step of 0 means any value.
+@derive(Copy, Eq, Show) pub struct Slider { pub low: f64 = 0.0, pub high: f64 = 100.0, pub step: f64 = 1.0, pub value: f64 = 50.0 }
+
+pub fn slider(n: dom.Node) -> Slider {
+    let low = number_attr(n, "min") ?? 0.0
+    let high = std.f64.max(number_attr(n, "max") ?? 100.0, low)
+    let step = if (n.attr("step") ?? "") == "any" { 0.0 } else { number_attr(n, "step") ?? 1.0 }
+    if step < 0.0 { step = 1.0 }
+    let value = std.num.parse_f64(std.text.trim(n.text)) ?? (low + high) * 0.5
+    Slider { low, high, step, value: std.f64.clamp(value, low, high) }
+}
+fn number_attr(n: dom.Node, name: str) -> Option<f64> {
+    let text = n.attr(name)?
+    let v = std.num.parse_f64(std.text.trim(text)) catch { _ => return .None }
+    .Some(v)
+}
+
+/// Where the parts of a slider are, in CSS px from the corner of its border box.
+pub fn slider_places(d: dom.Doc, n: u32) -> dom.Slider {
+    let b = box_of(d, n)
+    let v = slider(node_of(d, n))
+    let part = if v.high > v.low { ((v.value - v.low) / (v.high - v.low)).to_f32() } else { 0.0 }
+    let left = b.border.left + b.padding.left
+    let top = b.border.top + b.padding.top
+    let p = dom.slider_parts(d, n, most(b.w - left - b.border.right - b.padding.right, 0.0), most(b.h - top - b.border.bottom - b.padding.bottom, 0.0), part)
+    p.track_at.x += left
+    p.track_at.y += top
+    p.thumb_at.x += left
+    p.thumb_at.y += top
+    p.start += left
+    p
+}
+
+// ---------------------------------------------------------------- colours
+
+/// At rest, under the pointer, and pressed.
+const LIGHT_EDGE: [dom.Color; 3] = [gray(118.0), gray(79.0), gray(141.0)]
+const LIGHT_FACE: [dom.Color; 3] = [gray(239.0), gray(229.0), gray(245.0)]
+const LIGHT_ACCENT: [dom.Color; 3] = [rgb(0.0, 117.0, 255.0), rgb(0.0, 92.0, 200.0), rgb(55.0, 147.0, 255.0)]
+const DARK_EDGE: [dom.Color; 3] = [gray(133.0), gray(172.0), gray(110.0)]
+const DARK_FACE: [dom.Color; 3] = [gray(107.0), gray(123.0), gray(97.0)]
+const DARK_ACCENT: [dom.Color; 3] = [rgb(153.0, 200.0, 255.0), rgb(209.0, 230.0, 255.0), rgb(97.0, 169.0, 255.0)]
+const DARK_PAPER: dom.Color = gray(59.0)
+const PAPER: dom.Color = gray(255.0)
+
+fn rgb(r: f32, g: f32, b: f32) -> dom.Color { dom.Color { r: r / 255.0, g: g / 255.0, b: b / 255.0, a: 1.0 } }
+@inline fn see_through(c: dom.Color, a: f32) -> dom.Color { dom.Color { a: c.a * a, ..c } }
+
+@derive(Copy) struct Look {
+    edge: dom.Color
+    /// Behind text, ticks and dots; and the rest of a slider's track.
+    paper: dom.Color, groove: dom.Color
+    /// A button, and what's chosen or filled.
+    face: dom.Color, accent: dom.Color, tick: dom.Color
+}
+
+fn look_of(d: dom.Doc, n: u32, state: u32) -> Look {
+    let node = node_of(d, n)
+    let s = style_of(d, n)
+    let dark = s.text.dark
+    if node.state & dom.DISABLED != 0 {
+        if dark { return Look { edge: see_through(DARK_EDGE[0], 0.3), paper: see_through(DARK_PAPER, 0.3), groove: see_through(DARK_PAPER, 0.3), face: see_through(DARK_FACE[0], 0.3), accent: gray(117.0), tick: DARK_PAPER } }
+        return Look { edge: see_through(LIGHT_EDGE[0], 0.3), paper: see_through(gray(232.0), 0.3), groove: see_through(LIGHT_FACE[0], 0.3), face: gray(238.0), accent: gray(206.0), tick: see_through(PAPER, 0.6) }
+    }
+    let now: u64 = if state & dom.ACTIVE != 0 { 2 } else if state & dom.HOVER != 0 { 1 } else { 0 }
+    let accent = if dark { DARK_ACCENT[now] } else { LIGHT_ACCENT[now] }
+    if s.text.accent is .Some(own) {
+        // An accent that can hardly be seen on the paper changes the paper.
+        let light = brightness(own)
+        let on_white = contrast(light, 1.0)
+        let on_dark = contrast(light, brightness(DARK_PAPER))
+        dark = if dark { on_dark >= 3.0 || on_dark >= on_white } else { on_white < 3.0 && on_dark > on_white }
+        accent = if now == 0 { own } else { lighter(own, if dark == (now == 1) { 0.11 } else { -0.11 }) }
+    }
+    if dark { Look { edge: DARK_EDGE[now], paper: DARK_PAPER, groove: DARK_PAPER, face: DARK_FACE[now], accent, tick: DARK_PAPER } }
+    else { Look { edge: LIGHT_EDGE[now], paper: PAPER, groove: LIGHT_FACE[now], face: LIGHT_FACE[now], accent, tick: PAPER } }
+}
+
+/// With another lightness, in the sense of HSL.
+fn lighter(c: dom.Color, by: f32) -> dom.Color {
+    let high = most(c.r, most(c.g, c.b))
+    let low = least(c.r, least(c.g, c.b))
+    let old = (high + low) * 0.5
+    let new = std.f32.clamp(old + by, 0.0, 1.0)
+    let reach = 1.0 - (2.0 * old - 1.0).abs()
+    // How far the channels are from the middle, compared with before.
+    let f = if reach > 0.0 { (1.0 - (2.0 * new - 1.0).abs()) / reach } else { 0.0 }
+    dom.Color { r: new + (c.r - old) * f, g: new + (c.g - old) * f, b: new + (c.b - old) * f, a: c.a }
+}
+
+// ---------------------------------------------------------------- drawing
+
+@derive(Copy, Eq) enum Control { None, Check, Radio, Slider, Button, Field }
+
+fn control_of(d: dom.Doc, n: u32) -> Control {
+    let node = node_of(d, n)
+    if !(node.role is .Input | .Button | .TextArea) { return .None }
+    let kind: view str = if node.role is .Input { node.attr("type") ?? "" } else { "" }
+    // A slider's parts are there whatever the slider looks like.
+    if kind == "range" { return .Slider }
+    if !style_of(d, n).native_look { return .None }
+    if node.role is .Button { return if node.tag == "select" { .Field } else { .Button } }
+    match kind { "checkbox" => .Check, "radio" => .Radio, "button" | "submit" | "reset" => .Button, "color" => .None, _ => .Field }
+}
+
+/// Whether the browser draws the box of `n` instead of its style: background and border don't count then.
+fn is_native(d: dom.Doc, n: u32) -> bool { style_of(d, n).native_look && !(control_of(d, n) is .None) }
+
+fn draw_control(d: dom.Doc, n: u32, x: f32, y: f32, mut out: Drawing) needs { Atlas } {
+    let kind = control_of(d, n)
+    if kind is .None { return }
+    let box = box_of(d, n)
+    let k = d.scale
+    let b = Bounds { x0: snap(x), y0: snap(y), x1: snap(x + box.w * k), y1: snap(y + box.h * k) }
+    if b.empty() { return }
+    let look = look_of(d, n, node_of(d, n).state)
+    let line = border_px(1.0, k)
+    let half = node_of(d, n).state & dom.INDETERMINATE != 0
+    let on = half || node_of(d, n).state & dom.CHECKED != 0
+    // Checkboxes and radio buttons are the largest square that fits, in the middle.
+    let side = least(b.x1 - b.x0, b.y1 - b.y0)
+    let left = b.x0 + ((b.x1 - b.x0 - side) * 0.5).floor()
+    let top = b.y0 + ((b.y1 - b.y0 - side) * 0.5).floor()
+    let q = Bounds { x0: left, y0: top, x1: left + side, y1: top + side }
+    match kind {
+        .Check => {
+            if !on {
+                ring(q, Radii { x: all(2.5 * k), y: all(2.5 * k) }, look.paper, look.edge, line, mut out)
+                return
+            }
+            out.add(filled(q, Radii { x: all(2.0 * k), y: all(2.0 * k) }, look.accent), q)
+            if half {
+                let dash = Bounds { x0: q.x0 + side * 0.2, y0: q.y0 + side * 0.4, x1: q.x1 - side * 0.2, y1: q.y1 - side * 0.4 }
+                out.add(filled(dash, Radii { x: all(2.0 * k), y: all(2.0 * k) }, look.tick), dash)
+                return
+            }
+            // The tick runs through these three points of the box.
+            let tick = vector.Path.new()
+            tick.move_to(q.x0 + side * 0.2, q.y0 + side * 0.5)
+            tick.line_to(q.x0 + side * 0.4, q.y0 + side * 0.7)
+            tick.line_to(q.x1 - side * 0.2, q.y0 + side * 0.2)
+            let mask = vector.Mask.new()
+            vector.stroke(tick, vector.Stroke { width: side * 0.16 }, dom.Affine {}, pixels(q), mut mask)
+            add_mask(mut mask, look.tick, 0, true, mut out)
+        }
+        .Radio => {
+            let r = side * 0.5
+            ring(q, Radii { x: all(r), y: all(r) }, look.paper, if on { look.accent } else { look.edge }, line, mut out)
+            if !on { return }
+            let inset = r * 0.4
+            let dot = Bounds { x0: q.x0 + inset, y0: q.y0 + inset, x1: q.x1 - inset, y1: q.y1 - inset }
+            out.add(filled(dot, Radii { x: all(r - inset), y: all(r - inset) }, look.accent), dot)
+        }
+        .Button | .Field => {
+            let round = Radii { x: all(2.5 * k), y: all(2.5 * k) }
+            if kind is .Field { ring(b, round, look.paper, look.edge, line, mut out) }
+            else { ring(b, round, look.face, if style_of(d, n).text.dark { look.face } else { look.edge }, line, mut out) }
+        }
+        _ => draw_slider(d, n, look, b, line, x, y, mut out)
+    }
+}
+
+fn has_arrow(d: dom.Doc, n: u32) -> bool { node_of(d, n).tag == "select" && !style_of(d, n).bare }
+
+/// The arrow of a `select`. It's there with any border and background, unless `appearance` is `none`.
+fn draw_select_arrow(d: dom.Doc, n: u32, x: f32, y: f32, mut out: Drawing) needs { Atlas } {
+    let box = box_of(d, n)
+    let k = d.scale
+    let b = Bounds { x0: snap(x), y0: snap(y), x1: snap(x + box.w * k), y1: snap(y + box.h * k) }
+    let room = (15.0 * k).floor()
+    let w = room * 8.0 / 15.0
+    let h = (w * 0.5).floor()
+    let left = b.x1 - border_px(box.border.right, k) - (room + w) * 0.5
+    let top = b.y0 + ((b.y1 - b.y0) * 0.5).floor() - (h * 0.5).floor()
+    let arrow = vector.Path.new()
+    arrow.move_to(left, top)
+    arrow.line_to(left + w * 0.5, top + h)
+    arrow.line_to(left + w, top)
+    let mask = vector.Mask.new()
+    vector.stroke(arrow, vector.Stroke { width: k }, dom.Affine {}, pixels(b), mut mask)
+    add_mask(mut mask, style_of(d, n).text.color, 0, true, mut out)
+}
+
+fn draw_slider(d: dom.Doc, n: u32, look: Look, b: Bounds, line: f32, x: f32, y: f32, mut out: Drawing) needs { Atlas } {
+    let p = slider_places(d, n)
+    let k = d.scale
+    let thumb = rect_px(p.thumb_at, x, y, k)
+    if p.native_track {
+        let middle = (b.y0 + b.y1) * 0.5
+        let track = Bounds { x0: b.x0 + (k * 0.5).round(), y0: snap(middle - 4.0 * k), x1: b.x1 - (k * 0.5).round(), y1: snap(middle + 4.0 * k) }
+        let round = Radii { x: all(4.0 * k), y: all(4.0 * k) }
+        out.add(filled(track, round, look.groove), track)
+        let done = Bounds { x1: (thumb.x0 + thumb.x1) * 0.5, ..track }
+        out.add(filled(done, round, look.accent), done)
+        ring(track, round, dom.Color {}, if style_of(d, n).text.dark || node_of(d, n).state & dom.DISABLED != 0 { look.edge } else { see_through(look.edge, 0.5) }, line, mut out)
+    }
+    if p.track != dom.NONE { draw_slider_part(d, p.track, p.track_at, x, y, mut out) }
+    if !p.native_thumb { draw_slider_part(d, p.thumb, p.thumb_at, x, y, mut out); return }
+    let r = (thumb.x1 - thumb.x0) * 0.5 - 0.25 * k
+    let knob = Bounds { x0: thumb.x0 + 0.25 * k, y0: thumb.y0 + 0.25 * k, x1: thumb.x1 - 0.25 * k, y1: thumb.y1 - 0.25 * k }
+    // Pressing beside the thumb moves it under the pointer, but doesn't press it.
+    let state = node_of(d, n).state
+    let color = if state & dom.ACTIVE != 0 && state & dom.GRABBED == 0 { look_of(d, n, dom.HOVER).accent } else { look.accent }
+    out.add(filled(knob, Radii { x: all(r), y: all(r) }, color), knob)
+}
+
+/// Unlike the parts of a scrollbar, those of a slider can be turned, cut, faded and filtered.
+fn draw_slider_part(d: dom.Doc, part: u32, at: dom.Rect, x: f32, y: f32, mut out: Drawing) needs { Atlas } {
+    let s = style_of(d, part)
+    if s.display is .None { return }
+    let k = d.scale
+    let grouped = s.opacity < 1.0 || s.filters.len() != 0 || !(s.blend is .Normal)
+    let from = if grouped { out.open_group() } else { 0 }
+    let seen = out.seen
+    out.seen = NOTHING
+    let left = x + at.x * k
+    let top = y + at.y * k
+    let m = dom.Affine {}
+    if has_transform(s) {
+        m = dom.Affine.translate(left, top).mul(own_transform(s, at.w, at.h, k)).mul(dom.Affine.translate(-left, -top))
+        out.xforms.push(m)
+    }
+    let cut = if s.clip_path is .None { 0 } else { out.cut_box(s, dom.Rect { x: left, y: top, w: at.w, h: at.h }, k, m) }
+    if s.clip_path is .None || cut != 0 {
+        let before = out.mark()
+        draw_part(d, part, at, x, y, if has_transform(s) { out.xforms.len().to_u32() } else { 0 }, mut out)
+        if cut != 0 && !grouped { out.cut_since(before, cut) }
+    }
+    out.seen = seen.around(out.seen.through(m))
+    if grouped {
+        let first = out.filters.len()
+        let reach = add_filters(s.filters, m.mul(dom.Affine.scale(k, k)), mut out.filters)
+        out.finish_group(from, Finish { opacity: s.opacity, blend: blend_number(s.blend), clip: cut, first, count: (out.filters.len() - first).to_u32(), reach })
+    }
+}
+
+/// A shape with an edge inside of it, which lies on the filling.
+fn ring(b: Bounds, radii: Radii, fill: dom.Color, edge: dom.Color, line: f32, mut out: Drawing) {
+    let inst = filled(b, radii, fill)
+    inst.a = all(line)
+    inst.color2 = half_color(edge)
+    if fill.a <= 0.0 { inst.kind |= NO_FILL }
+    out.add(inst, b)
+}

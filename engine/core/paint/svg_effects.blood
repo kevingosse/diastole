@@ -1,0 +1,304 @@
+/// What a shape is cut to, masked with and filled with, when that is other shapes.
+namespace paint
+
+/// The element that an attribute like mask="url(#name)" points to, or NONE.
+fn linked_by(d: dom.Doc, n: u32, name: str) -> u32 {
+    let text = node_of(d, n).attr(name) ?? return dom.NONE
+    let start = text.find("#") ?? return dom.NONE
+    let end = text.find(")") ?? return dom.NONE
+    if end < start { return dom.NONE }
+    let link = text[start..end].clone().replace("\"", "").replace("'", "")
+    let found = d.linked(link)
+    if node_of(d, found).tag == (if name == "clip-path" { "clipPath" } else { name }) { found } else { dom.NONE }
+}
+
+/// Whether `n` has a clip-path, as a property or as an attribute.
+fn is_cut(d: dom.Doc, n: u32) -> bool { !(style_of(d, n).clip_path is .None) || linked_by(d, n, "clip-path") != dom.NONE }
+
+/// One of the areas that stay visible, in the units that `m` starts from.
+struct Opening { path: vector.Path, m: dom.Affine, rule: dom.FillRule }
+
+/// The areas of a <clipPath>: whatever its shapes would fill.
+fn add_openings(d: dom.Doc, n: u32, v: View, mut out: Vec<Opening>) needs { dom.Text } {
+    if v.depth > 40 { return }
+    let c = node_of(d, n).first
+    while c != dom.NONE {
+        let node = node_of(d, c)
+        let s = style_of(d, c)
+        if node.kind is .Element && !(s.display is .None) {
+            let inner = View { depth: v.depth + 1, m: v.m.mul(shape_transform(d, c, v)), ..v }
+            match node.tag {
+                "g" | "a" | "svg" | "use" | "symbol" => add_openings(d, c, inside_of(d, c, inner), mut out)
+                "path" | "rect" | "circle" | "ellipse" | "polyline" | "polygon" => { if s.text.visible { out.push(Opening { path: outline_path(d, c, inner), m: inner.m, rule: s.text.clip_rule }) } }
+                _ => {}
+            }
+        }
+        c = node.next
+    }
+}
+
+/// The units inside of a <clipPath>, <mask> or <pattern>: those of the element, or fractions of its box.
+fn content_view(d: dom.Doc, n: u32, by_box: bool, v: View) -> View needs { dom.Text } {
+    if !by_box { return v }
+    let r = outline_box(d, n, v, false)
+    View { m: v.m.mul(dom.Affine { a: r.w, d: r.h, e: r.x, f: r.y }), w: 1.0, h: 1.0, ..v }
+}
+
+/// The areas that the clip-path of `n` leaves visible.
+fn openings_of(d: dom.Doc, n: u32, v: View) -> Vec<Opening> needs { dom.Text } {
+    let out: Vec<Opening> = []
+    let s = style_of(d, n)
+    if s.clip_path is .None {
+        let from = linked_by(d, n, "clip-path")
+        if from != dom.NONE { add_openings(d, from, content_view(d, n, node_of(d, from).says("clipPathUnits", "objectBoundingBox"), v), mut out) }
+        return out
+    }
+    // Percentages refer to the box around everything that's painted.
+    let r = outline_box(d, n, v, true)
+    let points: Vec<dom.Point> = []
+    let path = vector.Path.new()
+    let rule: dom.FillRule = .NonZero
+    match cut_of(s, r.x, r.y, r.w, r.h, 1.0, mut points) {
+        .None => {}
+        .Rounded(b, c) => {
+            if !b.empty() { path.round_rect(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0, [dom.Point { x: c.x.lane(0), y: c.y.lane(0) }, dom.Point { x: c.x.lane(1), y: c.y.lane(1) }, dom.Point { x: c.x.lane(2), y: c.y.lane(2) }, dom.Point { x: c.x.lane(3), y: c.y.lane(3) }]) }
+        }
+        .Polygon(_, count, _) => {
+            if count & EVEN_ODD != 0 { rule = .EvenOdd }
+            for i in 0..points.len() { if i == 0 { path.move_to(points[0].x, points[0].y) } else { path.line_to(points[i].x, points[i].y) } }
+            path.close()
+        }
+        .Path => { if s.clip_path is .Path { rule: r2, d: data } { rule = r2; path.append(vector.Path.parse(data), dom.Affine.translate(r.x, r.y)) } }
+    }
+    out.push(Opening { path: move path, m: v.m, rule })
+    out
+}
+
+/// Adds the clip for `n` to the drawing and returns its number, or 0 if nothing stays visible.
+fn Shapes.cut(mut shapes: Shapes, d: dom.Doc, n: u32, v: View, mut out: Drawing) -> u32 needs { Atlas, dom.Text } {
+    let s = style_of(d, n)
+    if !(s.clip_path is .None | .Path { rule: _, d: _ }) {
+        // The renderer knows these shapes.
+        return out.cut_box(s, outline_box(d, n, v, true), 1.0, v.m)
+    }
+    let all = openings_of(d, n, v)
+    let look: u64 = 5
+    for o in all {
+        look = mix_affine(mix_in(look, if o.rule is .EvenOdd { 2 } else { 1 }), o.m)
+        look = mix_in(look, o.path.fingerprint())
+    }
+    let key = mix_in(look, Atlas.generation().to_u64())
+    let at = shapes.shape(n)
+    if shapes.all[at].cut.key != key {
+        let mask = vector.Mask.new()
+        let one = vector.Mask.new()
+        for i in 0..all.len() {
+            if i == 0 { vector.fill(all[0].path, all[0].m, all[0].rule, FAR, mut mask); continue }
+            vector.fill(all[i].path, all[i].m, all[i].rule, FAR, mut one)
+            if one.w == 0 || one.h == 0 { continue }
+            if mask.w == 0 || mask.h == 0 { std.mem.swap(mut mask, mut one) } else { mask = either(mask, one) }
+        }
+        shapes.all[at].cut = keep_whole(mask, key, v.hot, mut out)
+    }
+    add_mask_clip(shapes.all[at].cut, mut out)
+}
+
+/// Adds the clip-path of a box to a drawing and returns its number, or 0 if nothing stays visible. The box begins at (r.x, r.y),
+/// in the units that `m` starts from, and there are `k` of them in a CSS px.
+fn Drawing.cut_box(mut g: Drawing, s: dom.Style, r: dom.Rect, k: f32, m: dom.Affine) -> u32 needs { Atlas } {
+    let inverse = m.inverse() ?? return 0
+    let first = g.points.len()
+    match cut_of(s, r.x, r.y, r.w, r.h, k, mut g.points) {
+        .None => return 0
+        .Rounded(b, c) => {
+            if b.empty() { return 0 }
+            g.clips.push(ClipShape { inverse, x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0, rx: c.halves_x(), ry: c.halves_y() })
+        }
+        .Polygon(from, count, b) => {
+            if b.empty() { g.points.truncate(first); return 0 }
+            g.clips.push(ClipShape { inverse, kind: CLIP_POLYGON, x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0, first: from, count })
+        }
+        .Path => {
+            let mask = vector.Mask.new()
+            if s.clip_path is .Path { rule, d } { vector.fill(vector.Path.parse(d), m.mul(dom.Affine { a: k, d: k, e: r.x, f: r.y }), rule, FAR, mut mask) }
+            let slot = Atlas.mask(mask.w, mask.h, mask.coverage, true)
+            if !g.takes(slot) { return 0 }
+            g.clips.push(ClipShape { kind: CLIP_MASK, x: mask.x.to_f32(), y: mask.y.to_f32(), w: slot.w.to_f32(), h: slot.h.to_f32(), u: slot.x.to_f32(), v: slot.y.to_f32() })
+        }
+    }
+    g.clips.len().to_u32()
+}
+
+fn add_mask_clip(k: KeptMask, mut out: Drawing) -> u32 {
+    if !out.takes(k.slot) { return 0 }
+    out.clips.push(ClipShape { kind: CLIP_MASK, x: k.x, y: k.y, w: k.slot.w.to_f32(), h: k.slot.h.to_f32(), u: k.slot.x.to_f32(), v: k.slot.y.to_f32() })
+    out.clips.len().to_u32()
+}
+
+/// Covers what one of them covers.
+fn either(a: vector.Mask, b: vector.Mask) -> vector.Mask {
+    let x = std.num.min(a.x, b.x)
+    let y = std.num.min(a.y, b.y)
+    let w = (std.num.max(a.x + a.w.to_i32(), b.x + b.w.to_i32()) - x).to_u32()
+    let h = (std.num.max(a.y + a.h.to_i32(), b.y + b.h.to_i32()) - y).to_u32()
+    let coverage: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64(), 0)
+    lay_over(a, a.x - x, a.y - y, w, mut coverage)
+    lay_over(b, b.x - x, b.y - y, w, mut coverage)
+    let out = vector.Mask.new()
+    out.x = x
+    out.y = y
+    out.w = w
+    out.h = h
+    out.coverage = move coverage
+    out
+}
+
+/// Puts `m` at (x, y) of a picture that is `w` wide. The higher coverage stays.
+fn lay_over(m: vector.Mask, x: i32, y: i32, w: u32, mut out: Vec<u8>) {
+    for row in 0..m.h.to_u64() {
+        let from = row * m.w.to_u64()
+        let to = (y.to_u64() + row) * w.to_u64() + x.to_u64()
+        for i in 0..m.w.to_u64() { out[to + i] = std.num.max(out[to + i], m.coverage[from + i]) }
+    }
+}
+
+/// Whether a point is inside of what the clip-path of `n` leaves visible.
+fn is_open(d: dom.Doc, n: u32, v: View, pixel: vector.Clip) -> bool needs { dom.Text } {
+    if !is_cut(d, n) { return true }
+    let mask = vector.Mask.new()
+    for o in openings_of(d, n, v) {
+        vector.fill(o.path, o.m, o.rule, pixel, mut mask)
+        if covers(mask) { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------- <mask>
+
+/// Turns light into opacity, for a layer without holes.
+fn luminance() -> FilterStep {
+    let step = matrix_of(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    step.m[15] = 0.2126
+    step.m[16] = 0.7152
+    step.m[17] = 0.0722
+    step
+}
+
+/// Multiplies what was drawn since then with how light the content of `mask` is.
+fn draw_mask(mut shapes: Shapes, d: dom.Doc, n: u32, mask: u32, v: View, then: Mark, mut out: Drawing) needs { Atlas, dom.Text } {
+    let node = node_of(d, mask)
+    let seen = out.seen_since(then.insts, then.cmds)
+    if seen.x1 <= seen.x0 { return }
+    let r = outline_box(d, n, v, false)
+    // By default the mask reaches a tenth of the box beyond it.
+    let user = node.says("maskUnits", "userSpaceOnUse")
+    let w = if user { v.w } else { 1.0 }
+    let h = if user { v.h } else { 1.0 }
+    let area = dom.Rect { x: length_attr(node, "x", w, -0.1 * w), y: length_attr(node, "y", h, -0.1 * h), w: length_attr(node, "width", w, 1.2 * w), h: length_attr(node, "height", h, 1.2 * h) }
+    if !user { area = dom.Rect { x: r.x + area.x * r.w, y: r.y + area.y * r.h, w: area.w * r.w, h: area.h * r.h } }
+    out.clips.push(ClipShape { inverse: v.m.inverse() ?? dom.Affine {}, x: area.x, y: area.y, w: area.w, h: area.h })
+    let clip = out.clips.len().to_u32()
+
+    let from = out.open_group()
+    let ground = Bounds { x0: seen.x0.floor(), y0: seen.y0.floor(), x1: seen.x1.ceil(), y1: seen.y1.ceil() }
+    out.add(filled(ground, Radii {}, dom.Color { a: 1.0 }), ground)
+    draw_inside(mut shapes, d, mask, View { opacity: 1.0, ..content_view(d, n, node.says("maskContentUnits", "objectBoundingBox"), v) }, mut out)
+    out.filters.push(luminance())
+    out.finish_group(from, Finish { blend: BLEND_DEST_IN, clip, first: out.filters.len() - 1, count: 1 })
+}
+
+// ---------------------------------------------------------------- <pattern>
+
+/// More tiles than this aren't drawn, because nobody could see them.
+const MOST_TILES: f32 = 20000.0
+
+/// The <pattern> that `n` is filled with, or NONE.
+fn pattern_of(d: dom.Doc, n: u32) -> u32 {
+    if style_of(d, n).text.fill is .Url(link) {
+        let p = d.linked(link)
+        if node_of(d, p).tag == "pattern" { return p }
+    }
+    dom.NONE
+}
+
+fn draw_pattern(mut shapes: Shapes, d: dom.Doc, n: u32, pattern: u32, v: View, mut out: Drawing) needs { Atlas, dom.Text } {
+    let node = node_of(d, pattern)
+    let s = style_of(d, n)
+    let r = outline_box(d, n, v, false)
+    let user = node.says("patternUnits", "userSpaceOnUse")
+    let tile = if user {
+        dom.Rect { x: length_attr(node, "x", v.w, 0.0), y: length_attr(node, "y", v.h, 0.0), w: length_attr(node, "width", v.w, 0.0), h: length_attr(node, "height", v.h, 0.0) }
+    } else {
+        dom.Rect { x: r.x + length_attr(node, "x", 1.0, 0.0) * r.w, y: r.y + length_attr(node, "y", 1.0, 0.0) * r.h, w: length_attr(node, "width", 1.0, 0.0) * r.w, h: length_attr(node, "height", 1.0, 0.0) * r.h }
+    }
+    let turn = if node.attr("patternTransform") is .Some(text) { read_transform(text) } else { dom.Affine {} }
+    let back = turn.inverse() ?? return
+    if tile.w <= 0.0 || tile.h <= 0.0 || v.depth > 40 { return }
+
+    // The shape is the clip of everything in it.
+    let outline = outline_path(d, n, v)
+    let key = mask_key(v.m, mix_in(outline.fingerprint(), if s.text.fill_rule is .EvenOdd { 2 } else { 1 }), Atlas.generation())
+    let at = shapes.shape(n)
+    if shapes.all[at].fill.key != key {
+        let mask = vector.Mask.new()
+        vector.fill(outline, v.m, s.text.fill_rule, FAR, mut mask)
+        shapes.all[at].fill = keep_whole(mask, key, v.hot, mut out)
+    }
+    let shape = add_mask_clip(shapes.all[at].fill, mut out)
+    if shape == 0 { return }
+    let start = out.mark()
+    let alpha = v.opacity * s.text.fill_opacity
+    // The soft edges of two tiles that meet have to add up to something solid. Where each tile is a single instance, as
+    // for stripes, adding does that.
+    let single = false
+    let count: u32 = 0
+    let c = node.first
+    while c != dom.NONE {
+        if node_of(d, c).kind is .Element {
+            count += 1
+            let look = style_of(d, c).text
+            single = count == 1 && (look.stroke is .None) != (look.fill is .None) && node_of(d, c).tag is "rect" | "circle" | "ellipse" | "path" | "polygon" | "polyline" | "line"
+        }
+        c = node_of(d, c).next
+    }
+    let whole = is_straight(v.m.mul(turn)) && is_whole(tile.w * v.m.a) && is_whole(tile.h * v.m.d)
+    let joined = single && !whole
+    let grouped = joined || alpha < 1.0
+    let from = if grouped { out.open_group() } else { 0 }
+
+    let b = Bounds { x0: r.x, y0: r.y, x1: r.x + r.w, y1: r.y + r.h }.through(back)
+    let left = ((b.x0 - tile.x) / tile.w).floor()
+    let top = ((b.y0 - tile.y) / tile.h).floor()
+    let across = ((b.x1 - tile.x) / tile.w).ceil() - left
+    let down = ((b.y1 - tile.y) / tile.h).ceil() - top
+    if across * down <= MOST_TILES {
+        let space = View { depth: v.depth + 1, opacity: 1.0, m: v.m.mul(turn), ..v }
+        // What sticks out of a tile is cut off.
+        let by_box = node.says("patternContentUnits", "objectBoundingBox")
+        let content = outline_box(d, pattern, View { m: dom.Affine {}, ..space }, true)
+        let fits = !by_box && node.attr("viewBox").is_none() && content.x >= -0.001 && content.y >= -0.001 && content.x + content.w <= tile.w + 0.001 && content.y + content.h <= tile.h + 0.001
+        for j in 0..down.to_u32() {
+            for i in 0..across.to_u32() {
+                let corner = View { m: space.m.mul(dom.Affine.translate(tile.x + (left + i.to_f32()) * tile.w, tile.y + (top + j.to_f32()) * tile.h)), ..space }
+                let clip: u32 = 0
+                if !fits {
+                    out.clips.push(ClipShape { inverse: corner.m.inverse() ?? dom.Affine {}, w: tile.w, h: tile.h })
+                    clip = out.clips.len().to_u32()
+                }
+                let before = out.mark()
+                let one = if by_box { View { m: corner.m.mul(dom.Affine.scale(r.w, r.h)), ..corner } } else { fit(node, 0.0, 0.0, tile.w, tile.h, corner) }
+                draw_inside(mut shapes, d, pattern, one, mut out)
+                if clip != 0 { out.cut_since(before, clip) }
+            }
+        }
+    }
+    out.cut_since(start, shape)
+    if joined {
+        let added = out.insts.len().to_u32() - out.cmds[from].first
+        if added != 0 { out.cmds.push(Cmd { op: DRAW, first: out.cmds[from].first, count: added, blend: BLEND_PLUS_LIGHTER }) }
+        out.settled = out.insts.len().to_u32()
+    }
+    if grouped { out.close_group(from, alpha, BLEND_NORMAL) }
+}
+
+fn is_whole(x: f32) -> bool { (x - x.round()).abs() < 0.001 }

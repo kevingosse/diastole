@@ -1,0 +1,72 @@
+namespace paint
+
+/// Builds a document from indented lines like "  a flex z=2 abs". Every box is shown.
+fn sketch(text: str) -> dom.Doc {
+    let d = dom.Doc.new(800.0, 600.0, 1.0)
+    d.styles[1] = dom.Style { display: .Block }
+    d.boxes[1] = dom.Box { shown: true, w: 800.0, h: 600.0 }
+    let parents: Vec<u32> = [dom.ROOT]
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let depth = (line.len() - line.trim().len()) / 4
+        let words = line.trim().split(" ")
+        let style = dom.Style { display: .Block, background: dom.Color { a: 1.0 } }
+        for w in words {
+            if w == "flex" { style.display = .Flex }
+            if w == "inline" { style.display = .Inline }
+            if w == "abs" { style.position = .Absolute }
+            if w == "rel" { style.position = .Relative }
+            if w == "fade" { style.opacity = 0.5 }
+            if w == "multiply" { style.blend = .Multiply }
+            if w == "scroll" { style.overflow_y = .Auto }
+            if w.starts_with("z=") { style.z_index = .Some((std.num.parse_i64(w[2..]) ?? 0).to_i32()) }
+            if w.starts_with("order=") { style.order = (std.num.parse_i64(w[6..]) ?? 0).to_i32() }
+        }
+        let n = d.add(dom.Node { kind: .Element, tag: words[0].clone() })
+        while parents.len() > depth + 1 { let _ = parents.pop() ?? 0 }
+        let parent = parents[parents.len() - 1]
+        d.insert(parent, n, dom.NONE)
+        d.boxes[n.to_u64()] = dom.Box { shown: true, w: 100.0, h: 100.0, holder: parent }
+        if words.contains("text") { d.lines[n.to_u64()].pieces.push(dom.Piece { node: n }) }
+        d.styles[n.to_u64()] = move style
+        parents.push(n)
+    }
+    d
+}
+
+fn painted(d: dom.Doc) -> str {
+    let o = Order {}
+    o.build(d)
+    let out = ""
+    for s in o.steps {
+        let name = d.nodes[s.node.to_u64()].tag.clone()
+        let mark = match s.kind { .Box => "", .Lines => "'", .Open => "(", .Close => ")", .Scrollbars => "|", _ => "?" }
+        if !out.is_empty() { out.push(" ") }
+        out.push("$name$mark")
+    }
+    out
+}
+
+test "blocks paint their backgrounds first, then text" {
+    assert painted(sketch("a text\n    b text\nc text")) == "a b c a' b' c'"
+}
+
+test "positioned boxes come after everything in flow, by z-index" {
+    assert painted(sketch("a abs text\nb text\nc abs z=-1\nd rel z=3\ne rel z=2\n    f abs z=9")) == "c b b' a a' e f d"
+}
+
+test "flex items paint as units, in the order given by order" {
+    assert painted(sketch("a flex\n    b text order=2\n    c text\n        d text")) == "a c d c' d' b b'"
+}
+
+test "groups wrap their content, positioned children included" {
+    assert painted(sketch("a fade\n    b abs\n    c text\nd")) == "d a( a c c' b a)"
+}
+
+test "a context with blending children is isolated" {
+    assert painted(sketch("a rel z=1\n    b multiply")) == "a( a b( b b) a)"
+}
+
+test "scrollbars lie above the content of their box" {
+    assert painted(sketch("a scroll\n    b text\nc")) == "a b c b' a|"
+}

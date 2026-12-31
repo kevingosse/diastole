@@ -1,0 +1,63 @@
+namespace dom
+
+test "insert, move and drop keep the links consistent" {
+    let d = Doc.new(800.0, 600.0, 1.0)
+    let a = d.add(Node { kind: .Element, tag: "a" })
+    let b = d.add(Node { kind: .Element, tag: "b" })
+    let c = d.add(Node { kind: .Element, tag: "c" })
+    d.insert(ROOT, a, NONE)
+    d.insert(ROOT, c, NONE)
+    d.insert(ROOT, b, c)
+    assert d.nodes[a.to_u64()].next == b
+    assert d.nodes[c.to_u64()].prev == b
+    d.insert(ROOT, c, a)
+    assert d.nodes[ROOT.to_u64()].first == c
+    assert d.nodes[ROOT.to_u64()].last == b
+    d.detach(a)
+    assert d.nodes[c.to_u64()].next == b
+    d.drop_tree(a)
+    assert d.add(Node { kind: .Text }) == a
+}
+
+test "matrices compose like CSS" {
+    let m = Affine.translate(10.0, 0.0).mul(Affine.scale(2.0, 2.0))
+    assert m.at(Point { x: 3.0, y: 1.0 }) == Point { x: 16.0, y: 2.0 }
+    let back = m.inverse() ?? Affine {}
+    assert back.at(Point { x: 16.0, y: 2.0 }) == Point { x: 3.0, y: 1.0 }
+}
+
+test "Ahem gives one square per character" {
+    provide { Text.Ahem } {
+        let out: Vec<Glyph> = []
+        Text.shape(1, 20.0, 0, "né", mut out)
+        assert out.len() == 2
+        assert out[1].at == 1
+        assert out[1].advance == 20.0
+    }
+}
+
+test "lengths with min() resolve against the basis" {
+    let s = Style { exprs: [.Leaf(Len { pct: 1.0 }), .Leaf(Len { px: 480.0 }), .Min(1, 2)] }
+    assert s.resolve(Len { expr: 3 }, 300.0) == 300.0
+    assert s.resolve(Len { expr: 3 }, 900.0) == 480.0
+    assert s.resolve(Len { px: 4.0, pct: 0.5 }, 100.0) == 54.0
+}
+
+test "parts belong to a node without being children" {
+    let d = Doc.new(100.0, 100.0, 1.0)
+    let a = d.add(Node { kind: .Element, tag: "div" })
+    d.insert(ROOT, a, NONE)
+    let track = d.add_part(a, "scrollbar-track")
+    let thumb = d.add_part(a, "scrollbar-thumb")
+    assert d.part(a, "scrollbar-track") == track
+    assert d.part(a, "scrollbar-thumb") == thumb
+    assert d.part(a, "scrollbar") == NONE
+    assert d.nodes[a.to_u64()].first == NONE
+    d.drop_parts(a)
+    assert d.part(a, "scrollbar-thumb") == NONE
+    let again = d.add_part(a, "slider-thumb")
+    assert again == thumb || again == track
+    d.detach(a)
+    d.drop_tree(a)
+    assert d.nodes[again.to_u64()].kind is .Free
+}

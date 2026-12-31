@@ -1,0 +1,65 @@
+/// Lengths, boxes and points on paths, compared with Chromium and with a sum over very many tiny steps.
+namespace vector
+
+priv fn floats(c: std.json.Cursor, name: str) -> Vec<f32> fails { std.json.Bad } {
+    let .Some(list) = c.opt_field(name)? else { return [] }
+    [v.to_f32() for v in numbers(list)?]
+}
+
+/// The length as the sum of tiny steps.
+priv fn true_length(p: Path) -> f64 {
+    let sum: f64 = 0.0
+    for t in true_trails(p, 2000.0) {
+        for k in 1..t.marks.len() {
+            let dx = t.marks[k].x - t.marks[k - 1].x
+            let dy = t.marks[k].y - t.marks[k - 1].y
+            sum += (dx * dx + dy * dy).sqrt()
+        }
+    }
+    sum
+}
+
+test "lengths, boxes and points are the ones of Chromium" {
+    provide { std.sys.Host } {
+        let wrong: u64 = 0
+        let farthest: f64 = 0.0
+        for line in unpack("vector/fixtures/lengths.bin")?.0 {
+            let c = std.json.Cursor.new(line)
+            let p = Path.parse(c.str_or("d", "")?)
+            let length = p.length()
+            let truth = true_length(p)
+            let theirs = c.f64_or("length", 0.0)?.to_f32()
+            let box = p.bounds()
+            let their_box = floats(c, "box")?
+            // Chromium turns arcs into cubics, which is off by up to 0.03 %.
+            let size = box.w + box.h
+            let bad = (box.x - their_box[0]).abs() + (box.y - their_box[1]).abs() + (box.w - their_box[2]).abs() + (box.h - their_box[3]).abs() > 0.001 * size + 0.0002
+            // Chromium adds up a few chords per curve, so it often comes out a bit short.
+            let short = length - theirs
+            if short < -0.001 * length - 0.0002 || short > 0.03 * length { bad = true }
+            let off = (length.to_f64() - truth).abs() / std.f64.max(truth, 0.001)
+            farthest = std.f64.max(farthest, off)
+            if off > 0.0003 { bad = true }
+            let points = floats(c, "at")?
+            let shares: [f32; 6] = [0.0, 0.13, 0.35, 0.5, 0.77, 1.0]
+            let far: f32 = 0.0
+            for k in 1..6u64 {
+                if length == 0.0 { break }
+                // Where one subpath ends and the next one starts, either place is right.
+                let near = std.f32.INFINITY
+                for nudge in [0.99999f32, 1.00001] {
+                    let .Some(at) = p.point_at(shares[k] * length * nudge) else { continue }
+                    near = std.f32.min(near, (at.x - points[2 * k]).abs() + (at.y - points[2 * k + 1]).abs())
+                }
+                far = std.f32.max(far, near)
+            }
+            if far > 0.02 * length + 0.01 { bad = true }
+            if bad {
+                wrong += 1
+                if wrong < 20 { std.sys.Stdio.eprintln("${line}\n  length ${length} truth ${truth} box ${box} farthest point ${far}") }
+            }
+        }
+        std.sys.Stdio.eprintln("largest relative error of a length: ${farthest}")
+        assert wrong == 0
+    }
+}

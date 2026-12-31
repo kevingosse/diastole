@@ -1,0 +1,183 @@
+/// Declarations: `name: value` pairs of rules, keyframes, style attributes and SVG attributes.
+namespace css
+
+@derive(Copy, Eq, Show) pub enum DeclKind {
+    /// Tokens `from..to` are the value.
+    Value
+    /// They are the value of a shorthand with var() in it, which can only be split once the variables are known.
+    Part(Short)
+    Initial, Inherit, Unset, Revert, RevertLayer
+}
+
+@derive(Copy) pub struct Decl {
+    pub prop: Prop = .Color
+    /// A custom property's name, or 0. With one, `prop` means nothing.
+    pub custom: u32 = 0
+    pub kind: DeclKind = .Value, pub from: u32 = 0, pub to: u32 = 0
+    pub important: bool = false
+    /// Contains var() or env().
+    pub varies: bool = false
+    /// Which custom properties, as `name % 256`.
+    pub uses: Set = Set {}
+    /// What else the value depends on: `USED_*` bits.
+    pub used: u32 = 0
+}
+
+/// Space to try values in.
+pub struct Scratch { pub style: dom.Style = dom.Style {}, pub extra: Extra = Extra {}, pub pieces: Vec<Piece> = [] }
+
+@derive(Copy, Eq, Show) pub enum Answer {
+    Fine
+    /// Understood, but `dom.Style` can't express all of it.
+    Rounded
+    /// Nothing comes of it, and nobody will miss anything: a hint, or what the engine does anyway.
+    Harmless
+    /// A property that exists but means nothing here.
+    Ignored
+    UnknownProperty, BadValue
+}
+
+/// What tokens `from..to` say about a value as a whole, if they are one of the words that every property has.
+fn Tokens.whole_keyword(t: Tokens, from: u64, to: u64) -> Option<DeclKind> {
+    if to != from + 1 || !(t.list[from].kind is .Word) { return .None }
+    match t.word(t.list[from]) { "inherit" => .Some(.Inherit), "initial" => .Some(.Initial), "unset" => .Some(.Unset), "revert" => .Some(.Revert), "revert-layer" => .Some(.RevertLayer), _ => .None }
+}
+
+/// Finds the var() and env() functions among tokens. The result tells whether there are any.
+pub fn used_names(t: Tokens, from: u64, to: u64, mut uses: Set) -> bool {
+    let any = false
+    for i in from..to {
+        let k = t.list[i]
+        if !k.is_var() { continue }
+        any = true
+        if !k.is_env() && i + 1 < to && t.list[i + 1].kind is .Word && t.list[i + 1].bits != 0 { uses.put(t.list[i + 1].bits & 255) }
+    }
+    any
+}
+
+/// Reads the declaration whose value is tokens `from..to`, and appends what it sets to `out`.
+pub fn Parse.declare(mut p: Parse, name: Token, from: u64, to: u64, important: bool, mut x: Scratch, mut out: Vec<Decl>) -> Answer {
+    for i in from..to { if p.tokens.list[i].kind is .Bad { return .BadValue } }
+    let whole = p.tokens.whole_keyword(from, to)
+    let uses = Set {}
+    let varies = used_names(p.tokens, from, to, mut uses)
+    let d = Decl { from: from.to_u32(), to: to.to_u32(), important, varies, uses }
+    if name.bits != 0 {
+        d.custom = name.bits.to_u32()
+        if whole is .Some(k) { d.kind = k }
+        out.push(d)
+        return .Fine
+    }
+    let word = p.tokens.word(name).to_owned()
+    p.lost = false
+    if prop_named(word) is .Some(prop) {
+        d.prop = prop
+        if whole is .Some(k) { d.kind = k } else if !varies {
+            p.old_boxes = word.starts_with("-webkit-")
+            p.over(from, to)
+            p.exprs.clear()
+            let ok = from < to && p.read(prop, mut x.style, mut x.extra)
+            p.old_boxes = true
+            if !ok { return .BadValue }
+            d.used = p.used
+        }
+        out.push(d)
+        return if p.lost { .Rounded } else { .Fine }
+    }
+    let .Some(short) = short_named(word) else {
+        p.over(from, to)
+        return if harmless(word, p.word()) { .Harmless } else if ignored(word) { .Ignored } else { .UnknownProperty }
+    }
+    if whole.is_some() || varies {
+        let props = short.props()
+        d.kind = whole ?? DeclKind.Part(short)
+        while props.pull() is .Some(prop) {
+            d.prop = prop
+            out.push(d)
+        }
+        return .Fine
+    }
+    let first = out.len()
+    p.old_boxes = word.starts_with("-webkit-")
+    p.over(from, to)
+    let pieces = std.mem.take(mut x.pieces)
+    pieces.clear()
+    let ok = p.expand(short, mut pieces)
+    for q in pieces {
+        if !ok { break }
+        let one = Decl { prop: q.prop, from: q.from, to: q.to, important }
+        if q.from == q.to { one.kind = .Initial } else {
+            p.over(q.from.to_u64(), q.to.to_u64())
+            p.exprs.clear()
+            if !p.read(q.prop, mut x.style, mut x.extra) { ok = false }
+            one.used = p.used
+        }
+        out.push(one)
+    }
+    x.pieces = move pieces
+    p.old_boxes = true
+    if !ok {
+        out.truncate(first)
+        return .BadValue
+    }
+    if p.lost { .Rounded } else { .Fine }
+}
+
+/// Splits off `!important` and says where the value ends.
+pub fn value_end(t: Tokens, from: u64, to: u64) -> (u64, bool) {
+    if to >= from + 2 && t.list[to - 1].kind is .Word && t.word(t.list[to - 1]) == "important" && t.list[to - 2].is_delim('!') { (to - 2, true) } else { (to, false) }
+}
+
+/// Reads the declarations of a style attribute or of an animation's keyframe: tokens `from..to`, without nested rules.
+pub fn Parse.declare_all(mut p: Parse, from: u64, to: u64, mut x: Scratch, mut out: Vec<Decl>) {
+    let at = from
+    while at < to {
+        // One declaration goes up to the next semicolon that isn't inside brackets.
+        let end = at
+        let open: u32 = 0
+        while end < to {
+            match p.tokens.list[end].kind {
+                .Function | .OpenParen | .OpenSquare | .OpenCurly => { open += 1 }
+                .CloseParen | .CloseSquare | .CloseCurly => { if open > 0 { open -= 1 } }
+                .Semicolon => { if open == 0 { break } }
+                _ => {}
+            }
+            end += 1
+        }
+        if end >= at + 2 && p.tokens.list[at].kind is .Word && p.tokens.list[at + 1].kind is .Colon {
+            let (stop, important) = value_end(p.tokens, at + 2, end)
+            p.declare(p.tokens.list[at], at + 2, stop, important, mut x, mut out)
+        }
+        at = end + 1
+    }
+}
+
+/// Whether nobody will miss a property that means nothing here. `value` is its first word.
+priv fn harmless(name: str, value: str) -> bool {
+    match name {
+        // Hints about drawing text. Windows doesn't know the one about smoothing in Chromium either.
+        "text-rendering" | "-webkit-font-smoothing" | "-moz-osx-font-smoothing" | "font-optical-sizing" => true
+        // Belongs to line-clamp, which works without it.
+        "-webkit-box-orient" => true
+        "list-style" | "list-style-type" | "resize" => value is "none" | "inherit" | "initial" | "unset" | "revert" | "revert-layer"
+        "hyphens" => value is "none" | "manual" | "inherit" | "initial" | "unset" | "revert" | "revert-layer"
+        _ => false
+    }
+}
+
+/// Properties of CSS that change nothing the engine draws.
+priv fn ignored(name: str) -> bool {
+    match name {
+        "-webkit-tap-highlight-color" | "-webkit-text-size-adjust" | "text-size-adjust" => true
+        "font-synthesis" | "font-display" | "font-variation-settings" | "font-variant-east-asian" | "font-variant-alternates" | "font-variant-position" => true
+        "overscroll-behavior-x" | "overscroll-behavior-inline" | "scroll-margin" | "scroll-padding" | "scroll-snap-type" | "scroll-snap-align" | "scroll-snap-stop" => true
+        "scroll-margin-top" | "scroll-margin-bottom" | "scroll-margin-left" | "scroll-margin-right" | "scroll-padding-top" | "scroll-padding-bottom" | "scroll-margin-block" | "scroll-margin-inline" => true
+        "contain" | "content-visibility" | "contain-intrinsic-size" | "contain-intrinsic-width" | "contain-intrinsic-height" | "color-adjust" | "print-color-adjust" | "-webkit-print-color-adjust" | "forced-color-adjust" => true
+        "list-style" | "list-style-type" | "list-style-position" | "list-style-image" | "border-collapse" | "border-spacing" | "table-layout" | "caption-side" | "empty-cells" | "quotes" => true
+        "resize" | "orphans" | "widows" | "hyphens" | "line-break" | "hanging-punctuation" | "text-underline-position" | "text-decoration-skip-ink" | "text-emphasis" | "unicode-bidi" => true
+        "background-attachment" | "mask-mode" | "mask-type" | "-webkit-mask-source-type" | "image-rendering" | "shape-rendering" | "color-interpolation" | "color-interpolation-filters" => true
+        "page-break-inside" | "page-break-before" | "page-break-after" | "break-inside" | "break-before" | "break-after" | "speak" | "zoom" | "clear" | "overflow-anchor" | "interpolate-size" => true
+        "view-transition-name" | "view-transition-class" | "overlay" | "interactivity" | "-webkit-user-drag" | "-webkit-touch-callout" | "-ms-overflow-style" | "text-spacing-trim" | "text-autospace" => true
+        _ => false
+    }
+}

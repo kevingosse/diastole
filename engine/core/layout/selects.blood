@@ -1,0 +1,43 @@
+namespace layout
+
+// A closed <select>: a button whose content comes from a script, as two blocks. "dia-widths" has the labels of all options,
+// one per line, and is only there for the width. "dia-label" is the chosen one.
+
+fn is_select(d: dom.Doc, n: u32) -> bool { d.nodes[n.to_u64()].role is .Button && d.nodes[n.to_u64()].tag == "select" }
+
+fn has_all_labels(d: dom.Doc, n: u32) -> bool { d.nodes[n.to_u64()].tag == "dia-widths" }
+
+/// Room that Chromium keeps between the padding of a select and its content, for the arrow. It's part of the content box,
+/// which can become smaller than that.
+fn select_room(d: dom.Doc, n: u32) -> dom.Edges {
+    if !is_select(d, n) || d.styles[n.to_u64()].bare { return dom.Edges {} }
+    let k = d.scale
+    dom.Edges { top: floor_device(1.0, k), right: floor_device(16.0, k), bottom: floor_device(1.0, k), left: floor_device(4.0, k) }
+}
+
+/// The content is as wide as the widest label, or with `field-sizing: content` as the chosen one.
+fn select_wants(mut l: Layout, d: dom.Doc, n: u32) -> Wants needs { dom.Text } {
+    let only_chosen = d.styles[n.to_u64()].field_content
+    let w: f32 = 0.0
+    let c = first_child(l, d, n)
+    while c != dom.NONE {
+        if traits(l, c) & (TEXT | OUT) == 0 && !(only_chosen && has_all_labels(d, c)) { w = max(w, contribution(mut l, d, c, Space {}).max) }
+        c = next_child(l, d, n, c)
+    }
+    same(if only_chosen { w } else { ceil_device(w, d.scale) })
+}
+
+/// What a block in a select says about lines: the select stands on the baseline of the chosen label.
+fn answer_in_select(d: dom.Doc, n: u32, a: Answer) -> Answer {
+    let line = if has_all_labels(d, n) { UNKNOWN } else { a.first }
+    Answer { first: line, last: line, is: a.is & ~(EDGE_BASELINE | LINE_ONLY), ..a }
+}
+
+/// Without a label there's still room for a line.
+fn add_line(mut l: Layout, d: dom.Doc, f: Frame, mut out: Content) needs { dom.Text } {
+    if known(out.first) || d.styles[f.node.to_u64()].field_content { return }
+    let m = text_metrics(mut l, d, f.node)
+    out.first = f.edge.top + m.up
+    out.last = out.first
+    out.h = max(out.h, m.up + m.down + sum_y(f.edge))
+}
