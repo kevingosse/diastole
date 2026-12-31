@@ -1,0 +1,157 @@
+/// From edges to bytes: puts together the pixels of one row, 8 at a time, from left to right.
+namespace vector
+
+/// A piece of the outline inside one row. To the right of it there is `d` more coverage: its height, or minus its
+/// height where the inside is to its left.
+///
+/// Take a vertical border that is u pixels right of `lo`. Left of it, the edge brings d * G(u) of coverage, where G(u)
+/// is the mean of max(u - x, 0) along the edge. So a pixel gets the difference between its two sides.
+@derive(Copy) priv struct Edge {
+    priv lo: f32 = 0.0, priv hi: f32 = 0.0
+    /// 0.5 / (hi - lo)
+    priv half: f32 = 0.0
+    priv d: f32 = 0.0
+}
+
+/// Vertical edges count as this wide in divisions.
+priv const THIN: f32 = 0.000001
+
+@inline(always)
+priv fn edge(x0: f32, x1: f32, d: f32) -> Edge {
+    let lo = least(x0, x1)
+    let hi = most(x0, x1)
+    Edge { lo, hi, half: 0.5 / most(hi - lo, THIN), d }
+}
+
+/// 8 neighbouring pixels. All edges that touch them must be added before going on to the next ones.
+@derive(Copy) priv struct Window {
+    priv at: u64
+    /// The x where they end.
+    priv right: f32
+    /// d * G of all edges together, at the right side of every pixel and at the left side of the first one.
+    priv sums: simd<f32, 8>
+    priv sum: f32
+    /// The coverage to the left of these 8 pixels, and to the left of the next 8.
+    priv before: f32
+    priv after: f32
+}
+
+priv const BACK: [f32; 8] = [7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0, 0.0]
+
+/// Starts a row in which nothing happens to the left of `x`.
+@inline(always)
+priv fn open_window(mut out: [u8], x: f32) -> Window {
+    let w = window_at(x, 0.0)
+    fill_bytes(mut out, 0, w.at, 0.0)
+    w
+}
+
+/// The window that starts with the pixel of `x`.
+@inline(always)
+priv fn window_at(x: f32, before: f32) -> Window {
+    let left = most(x, 0.0).floor()
+    Window { at: ((left + ROUND).to_bits() & 0x7fffff).to_u64(), right: left + 8.0, sums: std.simd.f32x8.splat(0.0), sum: 0.0, before, after: before }
+}
+
+/// What is beyond the 8 pixels is kept in `reaching` for the next ones.
+@inline(always)
+priv fn add_edge(mut w: Window, mut reaching: Vec<Edge>, e: Edge) {
+    w.sums = w.sums + sums_of(w.right, e)
+    if e.hi <= w.right { w.after += e.d } else { reaching.push(e) }
+}
+
+@inline(always)
+priv fn sums_of(right: f32, e: Edge) -> simd<f32, 8> {
+    let none = std.simd.f32x8.splat(0.0)
+    let wide = std.simd.f32x8.splat(e.hi - e.lo)
+    let u = std.simd.f32x8.splat(right - e.lo) - std.simd.f32x8.from_array(BACK)
+    let along = std.simd.f32x8.min(std.simd.f32x8.max(u, none), wide)
+    (along * along * std.simd.f32x8.splat(e.half) + std.simd.f32x8.max(u - wide, none)) * std.simd.f32x8.splat(e.d)
+}
+
+/// Goes on to the pixels around `x`. Nothing may be added to the left of it any more.
+@inline(always) @overflow(wrap)
+priv fn go_to(mut w: Window, mut reaching: Vec<Edge>, mut out: [u8], x: f32) {
+    while x >= w.right {
+        write_pixels(w, mut out)
+        if reaching.len() == 0 {
+            // Nothing happens before `x`.
+            let next = window_at(x, w.after)
+            fill_bytes(mut out, w.at + 8, next.at, w.after)
+            w = next
+            return
+        }
+        w = next_window(w.at, w.right, w.after, mut reaching)
+    }
+}
+
+/// Completes a row of `wide` pixels.
+@inline(always) @overflow(wrap)
+priv fn close_window(mut w: Window, mut reaching: Vec<Edge>, mut out: [u8], wide: u64) {
+    write_pixels(w, mut out)
+    while reaching.len() > 0 {
+        w = next_window(w.at, w.right, w.after, mut reaching)
+        write_pixels(w, mut out)
+    }
+    fill_bytes(mut out, w.at + 8, wide, w.after)
+}
+
+@inline(always)
+priv fn write_pixels(w: Window, mut out: [u8]) {
+    let s = w.sums.to_array()
+    let left = std.simd.f32x8.from_array([w.sum, s[0], s[1], s[2], s[3], s[4], s[5], s[6]])
+    store_bytes(w.sums - left + std.simd.f32x8.splat(w.before), mut out, w.at)
+}
+
+/// The 8 pixels after those at `at`, which end at `left`, with all edges that reach into them from there.
+@inline(never) @overflow(wrap)
+priv fn next_window(at: u64, left: f32, before: f32, mut reaching: Vec<Edge>) -> Window {
+    let w = Window { at: at + 8, right: left + 8.0, sums: std.simd.f32x8.splat(0.0), sum: 0.0, before, after: before }
+    let kept: u64 = 0
+    for k in 0..reaching.len() {
+        let e = reaching[k]
+        w.sums = w.sums + sums_of(w.right, e)
+        let u = left - e.lo
+        let along = least(most(u, 0.0), e.hi - e.lo)
+        w.sum += (along * along * e.half + most(u - (e.hi - e.lo), 0.0)) * e.d
+        if e.hi <= w.right {
+            w.after += e.d
+        } else {
+            reaching[kept] = e
+            kept += 1
+        }
+    }
+    reaching.truncate(kept)
+    w
+}
+
+/// Every step may write this many bytes too many. Whatever comes there is written later.
+priv const SPARE: u64 = 64
+
+/// Writes the bytes `from..to`.
+@inline(always) @overflow(wrap)
+priv fn fill_bytes(mut out: [u8], from: u64, to: u64, coverage: f32) {
+    let v = std.simd.u8x64.splat((coverage * 255.0 + ROUND).to_bits().to_u8())
+    let k = from
+    while k < to {
+        std.simd.u8x64.store(v, mut out, k)
+        k += 64
+    }
+}
+
+/// 2^23. In a float this large the last bit counts 1, so adding it rounds and leaves an integer in the low bits.
+priv const ROUND: f32 = 8388608.0
+
+priv const LOW_BYTES: [u8; 32] = [0, 4, 8, 12, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 0, 4, 8, 12, 16, 16, 16, 16, 16, 16, 16, 16]
+
+@inline(always)
+priv fn store_bytes(coverage: simd<f32, 8>, mut out: [u8], at: u64) {
+    // Edges that nearly coincide may count in the wrong order. Without limits, a little less than 0 would become 255.
+    let v = std.simd.f32x8.min(std.simd.f32x8.max(coverage, std.simd.f32x8.splat(0.0)), std.simd.f32x8.splat(1.0))
+    let lanes = [0u8; 32]
+    std.simd.f32x8.store(v * std.simd.f32x8.splat(255.0) + std.simd.f32x8.splat(ROUND), mut lanes, 0)
+    // The low byte of each lane, 4 of them in each half.
+    let low = [0u8; 32]
+    std.simd.u8x32.store(std.simd.u8x32.load(lanes, 0).swizzle(std.simd.u8x32.from_array(LOW_BYTES)), mut low, 0)
+    std.simd.u8x16.store(std.simd.u8x16.load(low, 0) | std.simd.u8x16.load(low, 16), mut out, at)
+}

@@ -1,0 +1,262 @@
+/// Transitions, animations and `animate`.
+namespace css
+
+fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.0015 }
+
+/// The bits that say what has to be done again for an element. Clears them, like layout and paint do.
+fn Page.dirt(mut p: Page, id: str) -> u32 {
+    let n = p.node(id).to_u64()
+    let bits = p.d.nodes[n].dirty & (dom.DIRTY_LAYOUT | dom.DIRTY_PAINT | dom.DIRTY_MOVE)
+    for x in mut p.d.nodes { x.dirty = 0 }
+    bits
+}
+
+/// What started, repeated and ended in the last update.
+fn Page.events(p: Page) -> str {
+    let out = ""
+    for m in p.e.motions {
+        if out != "" { out.push(", ") }
+        out.push(match m.kind { .Start => "start", .Iteration => "again", .End => "end" })
+        out.push(" ${m.name} ${m.elapsed}")
+    }
+    out
+}
+
+test "a transition goes from the old value to the new one" {
+    provide { dom.Text.Ahem } {
+        let p = page("#x { opacity: 1; transition: opacity 1s linear } #x.off { opacity: 0 }", "<div id=\"x\"></div>")
+        let _ = p.dirt("x")
+        p.set_class("x", "off")
+        assert p.pass(1.0)
+        assert p.style("x").opacity == 1.0
+        assert p.pass(0.25)
+        assert near(p.style("x").opacity, 0.75)
+        assert p.dirt("x") == dom.DIRTY_MOVE
+        assert p.pass(0.5)
+        assert near(p.style("x").opacity, 0.25)
+        assert p.events() == ""
+        assert !p.pass(0.25)
+        assert p.style("x").opacity == 0.0
+        assert !p.style("x").isolate
+        assert p.events() == "end opacity 1.0"
+        assert !p.pass(0.25)
+        assert p.dirt("x") == dom.DIRTY_MOVE
+        assert !p.pass(0.25)
+        assert p.dirt("x") == 0
+    }
+}
+
+test "a transition that turns around takes as long as it came" {
+    provide { dom.Text.Ahem } {
+        let p = page("#x { width: 0px; transition: width 1s linear } #x.on { width: 100px }", "<div id=\"x\"></div>")
+        p.set_class("x", "on")
+        let _ = p.pass(1.0)
+        let _ = p.pass(0.3)
+        assert p.style("x").width is .Fixed(l) && near(l.px, 30.0)
+        p.set_class("x", "")
+        let _ = p.pass(0.0)
+        assert p.style("x").width is .Fixed(l) && near(l.px, 30.0)
+        let _ = p.pass(0.15)
+        assert p.style("x").width is .Fixed(l) && near(l.px, 15.0)
+        assert !p.pass(0.16)
+        assert p.style("x").width is .Fixed(l) && l.px == 0.0
+    }
+}
+
+test "nothing transitions when an element appears, except from @starting-style" {
+    provide { dom.Text.Ahem } {
+        let css = "#x { opacity: 1; transition: opacity 1s linear } #y { opacity: 1; transition: opacity 1s linear; @starting-style { opacity: 0 } }"
+        let p = page(css, "<div id=\"x\"></div><div id=\"y\"></div>")
+        let _ = p.pass(0.5)
+        assert p.style("x").opacity == 1.0
+        assert near(p.style("y").opacity, 0.5)
+        assert !p.pass(0.5)
+        assert p.style("y").opacity == 1.0
+    }
+}
+
+test "display: none waits for the end of its transition" {
+    provide { dom.Text.Ahem } {
+        let css = "#x { opacity: 1; transition: opacity 1s linear, display 1s allow-discrete } #x.off { opacity: 0; display: none }"
+        let p = page(css, "<div id=\"x\"><i id=\"y\"></i></div>")
+        assert p.style("x").display is .Block
+        p.set_class("x", "off")
+        assert p.pass(1.0)
+        assert p.pass(0.5)
+        assert p.style("x").display is .Block
+        assert near(p.style("x").opacity, 0.5)
+        assert !p.pass(0.5)
+        assert p.style("x").display is .None
+        p.set_class("x", "")
+        assert !p.pass(1.0)
+        assert p.style("x").display is .Block
+        assert p.style("x").opacity == 1.0
+    }
+}
+
+test "an animation with delay, repetition and direction" {
+    provide { dom.Text.Ahem } {
+        let css = "@keyframes go { from { left: 0px } to { left: 100px } } #x { left: 7px; animation: go 1s linear 0.5s 2 alternate both }"
+        let p = page(css, "<div id=\"x\"></div>")
+        assert p.style("x").left is .Fixed(l) && l.px == 0.0
+        assert p.events() == ""
+        assert p.pass(0.75)
+        assert p.events() == "start go 0.0"
+        assert p.style("x").left is .Fixed(l) && near(l.px, 25.0)
+        assert p.pass(1.0)
+        assert p.events() == "again go 1.0"
+        assert p.style("x").left is .Fixed(l) && near(l.px, 75.0)
+        assert !p.pass(1.0)
+        assert p.events() == "end go 2.0"
+        assert p.style("x").left is .Fixed(l) && near(l.px, 0.0)
+        p.set_style("x", "animation: none")
+        assert !p.pass(0.0)
+        assert p.style("x").left is .Fixed(l) && l.px == 7.0
+    }
+}
+
+test "a paused animation stands still and costs no frames" {
+    provide { dom.Text.Ahem } {
+        let css = "@keyframes go { to { opacity: 0 } } #x { animation: go 1s linear infinite } #x.stop { animation-play-state: paused }"
+        let p = page(css, "<div id=\"x\"></div>")
+        assert p.pass(0.25)
+        p.set_class("x", "stop")
+        assert !p.pass(0.0)
+        assert !p.pass(5.0)
+        assert near(p.style("x").opacity, 0.75)
+        p.set_class("x", "")
+        assert p.pass(1.0)
+        assert p.pass(0.25)
+        assert near(p.style("x").opacity, 0.5)
+    }
+}
+
+test "animate goes through its keyframes, keeps the last one and says when it's done" {
+    provide { dom.Text.Ahem } {
+        let p = page("#x { opacity: 0.8 }", "<div id=\"x\"></div>")
+        let _ = p.dirt("x")
+        let id = p.e.animate(p.node("x"), Keyframes { start: 1.0, duration: 1.0, frames: ["opacity: 0; transform: translate(0px, 10px)", "opacity: 0.4", "opacity: 1; transform: none"] })
+        assert p.pass(0.5)
+        assert near(p.style("x").opacity, 0.8)
+        assert p.pass(0.75)
+        assert near(p.style("x").opacity, 0.2)
+        assert p.style("x").transforms.len() == 1
+        assert p.dirt("x") == dom.DIRTY_MOVE
+        assert p.e.finished.len() == 0
+        assert !p.pass(0.75)
+        assert p.e.finished == [id]
+        assert p.style("x").opacity == 1.0
+        assert !p.pass(1.0)
+        assert p.style("x").opacity == 1.0
+        assert p.e.finished.len() == 0
+        p.e.cancel(id)
+        assert !p.pass(0.0)
+        assert near(p.style("x").opacity, 0.8)
+        assert p.style("x").transforms.len() == 0
+    }
+}
+
+test "finish_all jumps to the end of everything that has one" {
+    provide { dom.Text.Ahem } {
+        let css = "@keyframes in { from { opacity: 0 } } @keyframes spin { to { rotate: 360deg } } #x { animation: in 1s both } #y { animation: spin 1s linear infinite } #z { opacity: 1; transition: opacity 1s; @starting-style { opacity: 0 } }"
+        let p = page(css, "")
+        add_html(mut p.d, "<div id=\"x\"></div><div id=\"y\"></div><div id=\"z\"></div>", dom.ROOT, dom.NONE)
+        let id = p.e.animate(p.node("x"), Keyframes { start: 0.0, duration: 9.0, frames: ["left: 0px", "left: 50px"] })
+        p.e.finish_all()
+        assert p.pass(0.0)
+        assert p.e.finished == [id]
+        assert p.style("x").opacity == 1.0
+        assert p.style("x").left is .Fixed(l) && l.px == 50.0
+        assert p.style("z").opacity == 1.0
+        assert p.pass(0.25)
+        assert p.style("y").rotate is .Some(a) && near(a, 90.0)
+        assert p.style("x").opacity == 1.0
+    }
+}
+
+test "a registered custom property transitions, and what uses it follows" {
+    provide { dom.Text.Ahem } {
+        let css = "@property --w { syntax: '<length>'; inherits: true; initial-value: 0px } #x { --w: 10px; transition: --w 1s linear } #x.on { --w: 110px } #y { width: var(--w); margin-left: calc(var(--w) * 2) }"
+        let p = page(css, "<div id=\"x\"><div id=\"y\"></div></div>")
+        assert p.style("y").width is .Fixed(l) && l.px == 10.0
+        p.set_class("x", "on")
+        assert p.pass(1.0)
+        assert p.pass(0.5)
+        assert p.style("y").width is .Fixed(l) && near(l.px, 60.0)
+        assert p.style("y").margin_left is .Fixed(l) && near(l.px, 120.0)
+        assert p.e.computed(p.d, p.node("y"), "--w") == "60px"
+        assert !p.pass(0.5)
+        assert p.style("y").width is .Fixed(l) && l.px == 110.0
+        assert p.events() == "end --w 1.0"
+    }
+}
+
+test "an animated custom property turns a gradient" {
+    provide { dom.Text.Ahem } {
+        let css = "@property --a { syntax: '<angle>'; inherits: false; initial-value: 0deg } @keyframes turn { to { --a: 360deg } } #x { background: conic-gradient(from var(--a), red, blue); animation: turn 1s linear infinite }"
+        let p = page(css, "<div id=\"x\"></div>")
+        let _ = p.pass(0.25)
+        assert p.style("x").backgrounds[0].image is .Gradient(g) && g.shape is .Conic(a) && near(a, 90.0)
+        let _ = p.pass(1.5)
+        assert p.style("x").backgrounds[0].image is .Gradient(g) && g.shape is .Conic(a) && near(a, 270.0)
+    }
+}
+
+test "text for scripts" {
+    provide { dom.Text.Ahem } {
+        let css = "#x { --accent: #ff8800; --mix: rgb(from var(--accent) r g b / 50%); opacity: 0.333333333; transform: rotate(30deg); overflow: hidden auto; color: rgb(255 128 0 / 33%); filter: blur(4px) brightness(120%); padding: 5px 7.5px; text-align: right; text-transform: uppercase; appearance: none }"
+        let p = page(css, "<div id=\"x\"></div>")
+        let n = p.node("x")
+        assert p.e.computed(p.d, n, "--accent") == "#ff8800"
+        assert p.e.computed(p.d, n, "--mix") == "rgb(from #ff8800 r g b / 50%)"
+        assert p.e.computed(p.d, n, "--nothing") == ""
+        assert p.e.computed(p.d, n, "nothing") == ""
+        assert p.e.computed(p.d, n, "opacity") == "0.333333"
+        assert p.e.computed(p.d, n, "transform") == "matrix(0.866025, 0.5, -0.5, 0.866025, 0, 0)"
+        assert p.e.computed(p.d, n, "overflow") == "hidden auto"
+        assert p.e.computed(p.d, n, "color") == "rgba(255, 128, 0, 0.33)"
+        assert p.e.computed(p.d, n, "filter") == "blur(4px) brightness(1.2)"
+        assert p.e.computed(p.d, n, "paddingLeft") == "7.5px"
+        assert p.e.computed(p.d, n, "textAlign") == "right" && p.e.computed(p.d, n, "text-transform") == "uppercase" && p.e.computed(p.d, n, "appearance") == "none"
+    }
+}
+
+test "a transition with nothing but a delay waits and jumps" {
+    provide { dom.Text.Ahem } {
+        let p = page("#x { width: 10px; transition: width 0s .5s } #x.on { width: 20px }", "<div id=\"x\"></div>")
+        p.set_class("x", "on")
+        assert p.pass(0.0)
+        assert p.pass(0.4)
+        assert p.style("x").width is .Fixed(l) && l.px == 10.0
+        assert !p.pass(0.1)
+        assert p.style("x").width is .Fixed(l) && l.px == 20.0
+    }
+}
+
+test "timing can be inherited" {
+    provide { dom.Text.Ahem } {
+        let css = "@keyframes go { from { opacity: 0 } to { opacity: 1 } } b { animation: go 1s linear infinite; animation-delay: inherit } i { animation: inherit }"
+        let p = page(css, "<div id=\"x\" style=\"animation-delay: -250ms\"><b id=\"b\"><i id=\"i\"></i></b></div><div id=\"y\" style=\"animation-delay: -500ms\"><b id=\"c\"></b></div>")
+        assert near(p.style("b").opacity, 0.25)
+        assert near(p.style("i").opacity, 0.25)
+        assert near(p.style("c").opacity, 0.5)
+        p.set_style("x", "animation-delay: -750ms")
+        assert p.pass(0.0)
+        assert near(p.style("b").opacity, 0.75)
+        assert near(p.style("i").opacity, 0.75)
+        assert near(p.style("c").opacity, 0.5)
+    }
+}
+
+test "a colour that started as currentcolor follows the element's" {
+    provide { dom.Text.Ahem } {
+        let css = "#x { color: rgb(0 0 0); border: 1px solid; transition: border-color 1s linear } #x.on { color: rgb(200 0 0); border-color: rgb(0 0 200) }"
+        let p = page(css, "<div id=\"x\"></div>")
+        p.set_class("x", "on")
+        assert p.pass(0.0)
+        assert near(p.style("x").border_top.color.r, 200.0 / 255.0)
+        assert p.pass(0.5)
+        assert near(p.style("x").border_top.color.r, 100.0 / 255.0)
+        assert near(p.style("x").border_top.color.b, 100.0 / 255.0)
+    }
+}

@@ -1,0 +1,51 @@
+namespace layout
+
+/// Compares with Chromium: paragraphs of random words in a font whose characters are all equally wide. Each line of the file
+/// has the value of `text-wrap`, the font size, the characters that fit on a line, how long each word is, and how many words Chromium put on each line.
+/// Paragraphs with two equally good ways aren't among them: which one Chromium takes depends on how it rounds.
+test "balanced and pretty lines end where Chromium ends them" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read_regular_bounded("layout/fixtures/rewrapped.txt", 1 << 20)?.into_str()?
+        let report = ""
+        let total: u64 = 0
+        for row in std.text.split(data, "\n") {
+            let parts: Vec<str> = []
+            for part in std.text.split(row, "|") { parts.push(part.clone()) }
+            if parts.len() < 5 { continue }
+            total += 1
+            let char = (std.num.parse_f64(parts[1]) ?? 0.0).to_f32() * 0.5498046875
+            let avail = (std.num.parse_f64(parts[2]) ?? 0.0).to_f32() * char + 0.5
+            let flow = Flow { items: [Item {}] }
+            let at: f32 = 0.0
+            for word in std.text.split(parts[3], " ") {
+                let w = (std.num.parse_f64(word) ?? 0.0).to_f32() * char
+                flow.words.push(Word { at, w, space: char, is: CAN_END | CHECK | SOLID })
+                at += w + char
+            }
+            let _ = break_lines(mut flow, avail, 0.0)
+            if parts[0] == "balance" { balance(mut flow, avail, 0.0) } else { make_pretty(mut flow, avail, 0.0) }
+            let found = ""
+            let from: u32 = 0
+            for end in flow.ends { found.push("${if from > 0 { " " } else { "" }}${end.word - from}"); from = end.word }
+            if found != parts[4] { report.push("${row}: ${found}\n") }
+        }
+        assert total > 200
+        assert report == ""
+    }
+}
+
+/// Words of 50 px with spaces of 10.
+fn first_balanced_line(words: u64, avail: f32) -> u32 {
+    let flow = Flow { items: [Item {}] }
+    for k in 0..words { flow.words.push(Word { at: k.to_f32() * 60.0, w: 50.0, space: 10.0, is: CAN_END | CHECK | SOLID }) }
+    let _ = break_lines(mut flow, avail, 0.0)
+    balance(mut flow, avail, 0.0)
+    flow.ends[0].word
+}
+
+test "a lone last word" {
+    // Three words of the same length: two and one, or one and two? Chromium takes the first.
+    assert first_balanced_line(3, 115.0) == 2
+    // Four: not three and one.
+    assert first_balanced_line(4, 175.0) == 2
+}

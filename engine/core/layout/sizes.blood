@@ -1,0 +1,277 @@
+namespace layout
+
+// How wide and high a box becomes, before and after its content is known. Follows CSS Sizing the way Chromium does it.
+// All lengths are border box lengths unless said otherwise; `pad` is border plus padding.
+
+/// Shift by `position: relative`. A percentage of an unknown height counts as auto.
+fn relative_shift(s: dom.Style, base_w: f32, base_h: f32) -> dom.Point {
+    let x = if s.left is .Fixed(l) { px(s, l, base_w) } else if s.right is .Fixed(l) { -px(s, l, base_w) } else { 0.0 }
+    let y: f32 = 0.0
+    let done = false
+    if s.top is .Fixed(l) { let v = px_known(s, l, base_h); if known(v) { y = v; done = true } }
+    if !done && s.bottom is .Fixed(l) { let v = px_known(s, l, base_h); if known(v) { y = -v } }
+    dom.Point { x, y }
+}
+
+/// The ratio of `s.ratio` counts for the content box when it was written with `auto`.
+fn ratio_on_border(s: dom.Style) -> bool { s.border_box && !s.ratio_auto }
+
+/// The result of a division, cut to 1/64 px, but without falling one step short because the ratio isn't exact.
+fn shared(x: f32) -> f32 { snap(x + x * 0.0000004) }
+
+fn height_by_ratio(ratio: f32, on_border: bool, w: f32, pad: dom.Edges) -> f32 {
+    if on_border { max(shared(min(w / ratio, LIMIT)), sum_y(pad)) } else { shared(min(max(w - sum_x(pad), 0.0) / ratio, LIMIT)) + sum_y(pad) }
+}
+fn width_by_ratio(ratio: f32, on_border: bool, h: f32, pad: dom.Edges) -> f32 {
+    if on_border { max(shared(min(h * ratio, LIMIT)), sum_x(pad)) } else { shared(min(max(h - sum_y(pad), 0.0) * ratio, LIMIT)) + sum_x(pad) }
+}
+
+fn style_ratio(s: dom.Style) -> f32 { if s.ratio is .Some(r) { if r > 0.0 && r < LIMIT { return r } }; 0.0 }
+
+/// Width of a box that isn't replaced. `bar`: vertical scrollbar.
+fn used_width(mut l: Layout, d: dom.Doc, n: u32, space: Space, pad: dom.Edges, bar: f32) -> f32 needs { dom.Text } {
+    let edges = sum_x(pad)
+    if space.how & EXACT_W != 0 { return max(space.w, edges) }
+    let s = d.styles[n.to_u64()]
+    let t = traits(l, n)
+    let fill = if known(space.w) { max(space.w - margin(s, s.margin_left, space.base_w) - margin(s, s.margin_right, space.base_w), edges) } else { UNKNOWN }
+
+    // A height that is known already gives the width through the aspect ratio.
+    let by_ratio = t & RATIO != 0 && !(s.width is .Stretch && known(fill)) && known(used_height(l, d, n, space, pad, UNKNOWN, UNKNOWN))
+    let w = border_box(s, s.width, space.base_w, edges)
+    let from_content = false
+    if !known(w) {
+        let want = s.width
+        if want is .Fixed(_) | .Auto | .None {
+            want = if !known(fill) { .MaxContent } else if space.how & FILL_W != 0 { .Stretch } else if by_ratio || space.how & FIT_W != 0 { .FitContent } else { .Stretch }
+        }
+        if want is .Stretch && !known(fill) { want = .MaxContent }
+        if want is .Stretch { w = fill }
+        else {
+            from_content = true
+            let c = wants(mut l, d, n, space, pad, bar, true)
+            w = match want {
+                .MinContent => c.min
+                .FitContent => if known(fill) { max(c.min, min(c.max, fill)) } else { c.max }
+                _ => c.max
+            }
+        }
+    }
+    // What the limits of the height mean for the width.
+    let through = if t & RATIO != 0 { limits_by_ratio(s, space, pad) } else { Wants { min: 0.0, max: LIMIT } }
+    let low = match s.min_width {
+        // A grid item that only gets its height because nothing else is asked for doesn't have one.
+        .Auto | .None => if by_ratio && from_content && keeps_content(t) && (space.how & FILL_H_SOFT == 0 || !(s.height is .Auto)) { wants(mut l, d, n, space, pad, bar, false).min } else { edges }
+        .Fixed(_) => least_box(s, s.min_width, space.base_w, edges)
+        .Stretch => if known(fill) { fill } else { edges }
+        .MinContent | .MaxContent | .FitContent => clamp(content_size(s.min_width, wants(mut l, d, n, space, pad, bar, true), fill), through.min, through.max)
+    }
+    let high = match s.max_width {
+        .Auto | .None => LIMIT
+        .Fixed(_) => { let v = border_box(s, s.max_width, space.base_w, edges); if known(v) { v } else { LIMIT } }
+        .Stretch => if known(fill) { fill } else { LIMIT }
+        .MinContent | .MaxContent | .FitContent => clamp(content_size(s.max_width, wants(mut l, d, n, space, pad, bar, true), fill), through.min, through.max)
+    }
+    // Only an author's minimum is stronger than the maximum.
+    if s.min_width is .Auto { low = min(low, max(high, edges)) }
+    let stretched = known(fill) && (s.width is .Stretch || space.how & FILL_W != 0 && t & OUT == 0)
+    if t & RATIO != 0 && !(s.width is .Fixed(_)) && !stretched {
+        // Only a minimum in numbers is stronger than what `max-height` means for the width.
+        if !(s.min_width is .Fixed(_)) { low = min(low, through.max) }
+        low = max(low, min(through.min, high))
+        high = min(high, through.max)
+    }
+    clamp(w, low, high)
+}
+
+/// Whether a box with an aspect ratio is at least as wide as its content.
+fn keeps_content(t: u32) -> bool { t & (if t & OUT != 0 { CLIPS_X } else { SCROLLS_X }) == 0 }
+
+/// What `min-height` and `max-height` mean for the width of a box with an aspect ratio and an automatic height.
+fn limits_by_ratio(s: dom.Style, space: Space, pad: dom.Edges) -> Wants {
+    let out = Wants { min: 0.0, max: LIMIT }
+    let edges = sum_y(pad)
+    if space.how & IGNORE_H == 0 && (known(border_box(s, s.height, space.base_h, edges)) || space.how & FILL_H != 0 && s.height is .Auto && known(space.h)) { return out }
+    // Without a minimum, border and padding still are one.
+    let low = least_box(s, s.min_height, space.base_h, edges)
+    let high = border_box(s, s.max_height, space.base_h, edges)
+    out.min = width_by_ratio(style_ratio(s), ratio_on_border(s), low, pad)
+    if known(high) { out.max = width_by_ratio(style_ratio(s), ratio_on_border(s), max(high, low), pad) }
+    out
+}
+
+fn same(x: f32) -> Wants { Wants { min: x, max: x } }
+
+fn fit(w: Wants, room: f32) -> f32 { if known(room) { max(w.min, min(w.max, room)) } else { w.max } }
+
+/// What `min-content`, `max-content` and `fit-content` mean for a box with the content widths `w`.
+fn content_size(size: dom.Size, w: Wants, room: f32) -> f32 { match size { .MinContent => w.min, .FitContent => fit(w, room), _ => w.max } }
+
+/// Height of a box that isn't replaced. `asked`: what the content asks for, UNKNOWN before that is known; then the
+/// result is UNKNOWN too, unless it doesn't depend on it. `w`: the width, if known.
+fn used_height(l: Layout, d: dom.Doc, n: u32, space: Space, pad: dom.Edges, asked: f32, w: f32) -> f32 {
+    let edges = sum_y(pad)
+    if space.how & EXACT_H != 0 { return max(space.h, edges) }
+    let s = d.styles[n.to_u64()]
+    let t = traits(l, n)
+    // `container-type: size` means that the content has no say. The tracks of a grid still have.
+    let content = if s.container == 2 && known(asked) && t & GRID == 0 { edges + resting_bars(s, t, d.scale).y } else { asked }
+    let fill = if known(space.h) { max(space.h - margin(s, s.margin_top, space.base_w) - margin(s, s.margin_bottom, space.base_w), edges) } else { UNKNOWN }
+    let height = if space.how & IGNORE_H != 0 { dom.Size.Auto } else { s.height }
+    let by_ratio = t & RATIO != 0 && known(w) && !(height is .Stretch && known(fill))
+    let natural = if by_ratio { height_by_ratio(style_ratio(s), ratio_on_border(s), w, pad) } else { content }
+    let h = border_box(s, height, space.base_h, edges)
+    let from_content = false
+    if !known(h) {
+        let fills = height is .Stretch || height is .Auto | .Fixed(_) && (space.how & FILL_H != 0 || space.how & FILL_H_SOFT != 0 && !known(w))
+        if known(fill) && fills { h = fill }
+        else { h = natural; from_content = true }
+    }
+    if !known(h) { return UNKNOWN }
+    let inner = if known(content) { content } else { edges }
+    let low = match s.min_height {
+        // Not for a percentage, even if it counts as `auto`.
+        .Auto | .None => if by_ratio && from_content && t & SCROLLS_Y == 0 && !(height is .Fixed(_)) { inner } else { edges }
+        .Fixed(_) => least_box(s, s.min_height, space.base_h, edges)
+        .Stretch => if known(fill) { fill } else { edges }
+        .MinContent | .MaxContent | .FitContent => if by_ratio { natural } else { inner }
+    }
+    let high = match s.max_height {
+        .Auto | .None => LIMIT
+        .Fixed(_) => { let v = border_box(s, s.max_height, space.base_h, edges); if known(v) { v } else { LIMIT } }
+        .Stretch => if known(fill) { fill } else { LIMIT }
+        .MinContent | .MaxContent | .FitContent => if known(natural) { natural } else { LIMIT }
+    }
+    if s.min_height is .Auto { low = min(low, max(high, edges)) }
+    clamp(h, low, high)
+}
+
+/// Whether `height` leaves the size to the content.
+fn height_is_automatic(s: dom.Style, space: Space) -> bool {
+    if space.how & EXACT_H != 0 { return false }
+    if space.how & IGNORE_H != 0 { return true }
+    match s.height {
+        .Fixed(l) => relative(s, l) && !known(space.base_h)
+        .Stretch => !known(space.h)
+        .Auto | .None | .MinContent | .MaxContent | .FitContent => true
+    }
+}
+
+/// Smallest width without overflow and width without wrapping, from the content alone: `width` and its limits play no part.
+/// `ratio`: a known height decides through the aspect ratio.
+fn wants(mut l: Layout, d: dom.Doc, n: u32, space: Space, pad: dom.Edges, bar: f32, ratio: bool) -> Wants needs { dom.Text } {
+    let t = traits(l, n)
+    let s = d.styles[n.to_u64()]
+    let h = used_height(l, d, n, space, pad, UNKNOWN, UNKNOWN)
+    let given = height_is_given(s, t, space)
+    if ratio && t & RATIO != 0 && known(h) {
+        let w = width_by_ratio(style_ratio(s), ratio_on_border(s), h, pad)
+        return Wants { min: w, max: w, by_height: given }
+    }
+    let loose = space.how & EXACT_H != 0 && space.how & LOOSE_H != 0
+    let w = inner_wants(mut l, d, n, if known(h) && !loose { max(h - sum_y(pad) - resting_bars(s, t, d.scale).y, 0.0) } else { UNKNOWN })
+    let edges = sum_x(pad) + bar + if t & BUTTON != 0 { sum_x(select_room(d, n)) } else { 0.0 }
+    let least = if t & (FIELD | BUTTON) != 0 && can_shrink(d, n) { max(border_box(s, s.width, 0.0, sum_x(pad)), sum_x(pad)) } else { w.min + edges }
+    Wants { min: least, max: w.max + edges, by_height: given && (w.by_height || t & RATIO != 0) }
+}
+
+/// The same as others see it: with the scrollbar that appears if the box can't be as high as its content.
+fn wants_with_bar(mut l: Layout, d: dom.Doc, n: u32, space: Space, pad: dom.Edges, ratio: bool) -> Wants needs { dom.Text } {
+    let t = traits(l, n)
+    let s = d.styles[n.to_u64()]
+    let bar = widening(d, n, resting_bars(s, t, d.scale).x)
+    let out = wants(mut l, d, n, space, pad, bar, ratio)
+    let size = bar_sizes(s, d.scale).x
+    if t & SCROLLER == 0 || bar > 0.0 || !(overflow_y(s) is .Auto) || size == 0.0 || t & FIELD != 0 && !follows_text(d, n) { return out }
+    if ratio && t & RATIO != 0 && known(used_height(l, d, n, space, pad, UNKNOWN, UNKNOWN)) { return out }
+    let least = out.min
+    if gets_bar(mut l, d, n, space, out.max) { out.max += size }
+    if gets_bar(mut l, d, n, space, least) { out.min += size }
+    out.max = max(out.max, out.min)
+    out
+}
+
+fn gets_bar(mut l: Layout, d: dom.Doc, n: u32, space: Space, w: f32) -> bool needs { dom.Text } {
+    // Scrollers in scrollers in scrollers would take three times as long with every level.
+    if l.bars_in_bars >= 2 { return false }
+    l.bars_in_bars += 1
+    let a = lay(mut l, d, n, Space { w, h: space.h, base_h: space.base_h, how: EXACT_W | space.how & FILL_H }, .Measure)
+    l.bars_in_bars -= 1
+    a.is & BAR != 0
+}
+
+/// Whether the height depends on the room around the box.
+fn height_is_given(s: dom.Style, t: u32, space: Space) -> bool { t & USES_BASE_H != 0 || space.how & (FILL_H | FILL_H_SOFT) != 0 && s.height is .Auto }
+
+/// The same for the content box, when its height is `inner_h` or UNKNOWN.
+fn inner_wants(mut l: Layout, d: dom.Doc, n: u32, inner_h: f32) -> Wants needs { dom.Text } {
+    let i = n.to_u64()
+    if l.cells[i].wants_valid && l.cells[i].wants_h == inner_h { l.cells[i].wants_used = l.now; return l.cells[i].wants }
+    let t = l.cells[i].traits
+    let w = if d.styles[i].container != 0 { Wants {} }
+        else if t & FIELD != 0 { field_wants(mut l, d, n) }
+        else if t & FLEX != 0 { flex_wants(mut l, d, n, inner_h) }
+        else if t & GRID != 0 { grid_wants(mut l, d, n, inner_h) }
+        else if t & BUTTON != 0 && is_select(d, n) { select_wants(mut l, d, n) }
+        else { block_wants(mut l, d, n, inner_h) }
+    let legend = legend_of(l, d, n)
+    if legend != dom.NONE && d.styles[i].container == 0 { w.cover(contribution(mut l, d, legend, Space {}), sum_x(margins(d.styles[legend.to_u64()], UNKNOWN))) }
+    // Someone may count on the answer for the other height.
+    if l.cells[i].wants_valid && l.cells[i].wants_used >= needs_since(mut l, d, asker_of(l, d, n)) { l.cells[i].lost = std.num.max(l.cells[i].lost, l.cells[i].wants_used) }
+    l.cells[i].wants = Wants { min: max(w.min, 0.0), max: max(w.max, max(w.min, 0.0)), by_height: w.by_height }
+    l.cells[i].wants_h = inner_h
+    l.cells[i].wants_valid = true
+    l.cells[i].wants_used = l.now
+    l.cells[i].wants_made = l.now
+    l.cells[i].wants
+}
+
+/// How wide the parent should expect the box to be at least and at most: its `wants`, corrected by its width and limits.
+/// Percentages have nothing to refer to here.
+fn contribution(mut l: Layout, d: dom.Doc, n: u32, space: Space) -> Wants needs { dom.Text } {
+    let s = d.styles[n.to_u64()]
+    let t = traits(l, n)
+    let pad = plus(borders(s), paddings(s, UNKNOWN))
+    let edges = sum_x(pad)
+    if t & REPLACED != 0 {
+        let size = replaced_size(l, d, n, Space { w: UNKNOWN, base_w: UNKNOWN, ..space }, pad)
+        let low = if relative_size(s, s.width) || relative_size(s, s.max_width) { least_box(s, s.min_width, UNKNOWN, edges) } else { size.w }
+        return Wants { min: low, max: size.w, by_height: height_is_given(s, t, space) && !known(border_box(s, s.width, UNKNOWN, edges)) }
+    }
+    let out = Wants {}
+    let fixed = border_box(s, s.width, UNKNOWN, edges)
+    if known(fixed) { out = Wants { min: fixed, max: fixed } }
+    else {
+        out = wants_with_bar(mut l, d, n, space, pad, true)
+        if s.width is .MinContent { out.max = out.min }
+        if s.width is .MaxContent { out.min = out.max }
+    }
+    // Limits for the smallest and for the largest size, which differ for `fit-content`.
+    let high = match s.max_width {
+        .Fixed(_) => { let v = border_box(s, s.max_width, UNKNOWN, edges); if known(v) { same(v) } else { same(LIMIT) } }
+        .MinContent => same(wants_with_bar(mut l, d, n, space, pad, true).min)
+        .MaxContent => same(wants_with_bar(mut l, d, n, space, pad, true).max)
+        .FitContent => wants_with_bar(mut l, d, n, space, pad, true)
+        .Auto | .None | .Stretch => same(LIMIT)
+    }
+    let low = match s.min_width {
+        .Fixed(_) => same(least_box(s, s.min_width, UNKNOWN, edges))
+        .MinContent => same(wants_with_bar(mut l, d, n, space, pad, true).min)
+        .MaxContent => same(wants_with_bar(mut l, d, n, space, pad, true).max)
+        .FitContent => wants_with_bar(mut l, d, n, space, pad, true)
+        .Auto => if t & RATIO != 0 && !known(fixed) && keeps_content(t) { same(min(wants_with_bar(mut l, d, n, space, pad, false).min, high.min)) } else { same(edges) }
+        .None | .Stretch => same(edges)
+    }
+    // In a grid, a box that would be stretched ignores what limits its height until that is known.
+    if t & RATIO != 0 && !known(fixed) && !(space.how & FILL_H_SOFT != 0 && s.height is .Auto) {
+        let through = limits_by_ratio(s, space, pad)
+        if !(s.min_width is .Fixed(_)) { low = Wants { min: min(low.min, through.max), max: min(low.max, through.max) } }
+        low.min = max(low.min, min(through.min, high.min))
+        low.max = max(low.max, min(through.min, high.max))
+        high.min = min(high.min, through.max)
+        high.max = min(high.max, through.max)
+    }
+    out.min = clamp(out.min, low.min, high.min)
+    out.max = clamp(out.max, low.max, high.max)
+    out
+}

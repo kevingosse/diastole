@@ -1,0 +1,204 @@
+/// Where a line may end. Like Chromium: a break is always allowed behind spaces, two ASCII characters in a row are looked
+/// up in a table of its own, and everything else follows UAX #14.
+namespace layout.breaks
+
+/// A character that stands for itself in the rules. Combining marks and joiners behind it are left out.
+@derive(Copy) struct Char {
+    at: u32, code: std.text.Char, class: u32
+    /// East Asian fonts draw it wide.
+    wide: bool = false
+    /// More characters belong to it; the last one is a zero width joiner.
+    longer: bool = false, joins: bool = false
+}
+const END: u32 = 63
+
+/// Bits of the result: a break in front of this byte is allowed with `word-break: normal`, `break-all` and `keep-all`.
+const NORMAL: u8 = 1
+const BREAK_ALL: u8 = 2
+const KEEP_ALL: u8 = 4
+const ALWAYS: u8 = 7
+
+fn is_space(c: u32) -> bool { c == 32 || c == 9 || c == 10 }
+
+/// Fills `out` with one byte per byte of `text`: whether a break is allowed in front of that byte.
+/// `chars` is only a place to work in.
+fn find(text: str, mut out: Vec<u8>, mut chars: Vec<Char>) {
+    let size = text.len()
+    out.clear()
+    let last: u32 = 0
+    let before: u32 = 0
+    for i in 0..size {
+        let c = std.text.byte(text, i).to_u32()
+        if c >= 128 { find_mixed(text, mut out, mut chars); return }
+        out.push(if i == 0 { 0 } else { ascii_breaks(before, last, c) })
+        before = last
+        last = c
+    }
+}
+
+/// Between `last` and `c`; `before` is the character in front of `last` or 0.
+fn ascii_breaks(before: u32, last: u32, c: u32) -> u8 {
+    if is_space(c) { return 0 }
+    if is_space(last) || allowed_ascii(before, last, c) { return ALWAYS }
+    if breaks_all_ascii(last, c) { BREAK_ALL } else { 0 }
+}
+
+/// What `break-all` allows in addition.
+fn breaks_all_ascii(last: u32, c: u32) -> bool {
+    // Not behind " $ ' ( [ { and backslash
+    if last == 34 || last == 36 || last == 39 || last == 40 || last == 91 || last == 123 || last == 92 { return c == 37 && (last == 36 || last == 92) }
+    // % only behind ! ? %
+    if c == 37 { return last == 33 || last == 63 || last == 37 }
+    // $ and backslash not behind , . : ;
+    if (c == 36 || c == 92) && (last == 44 || last == 46 || last == 58 || last == 59) || c == 36 && last == 45 { return false }
+    // Not in front of ! " ' ) , . / : ; ? ] }
+    !(c == 33 || c == 34 || c == 39 || c == 41 || c == 44 || c == 46 || c == 47 || c == 58 || c == 59 || c == 63 || c == 93 || c == 125)
+}
+
+fn allowed_ascii(before: u32, last: u32, c: u32) -> bool {
+    if last == 45 {
+        // A hyphen in front of a digit may be a minus sign.
+        if c >= 48 && c <= 57 { return is_alphanumeric(before) }
+        // $ ! ) , . / : ; ? ] }
+        return !(c == 36 || c == 33 || c == 41 || c == 44 || c == 46 || c == 47 || c == 58 || c == 59 || c == 63 || c == 93 || c == 125)
+    }
+    if last == 63 {
+        // " ' ! ) , . / : ; ? ] }
+        return !(c == 34 || c == 39 || c == 33 || c == 41 || c == 44 || c == 46 || c == 47 || c == 58 || c == 59 || c == 63 || c == 93 || c == 125)
+    }
+    // ( < [ { behind punctuation
+    if c == 40 || c == 60 || c == 91 || c == 123 {
+        // Not behind letters, digits, $ ' ( / < @ [ ^ _ ` {
+        return !(is_alphanumeric(last) || last < 33 || last == 36 || last == 39 || last == 40 || last == 47 || last == 60 || last == 64
+            || last == 91 || last == 94 || last == 95 || last == 96 || last == 123 || last == 127)
+    }
+    false
+}
+
+fn is_alphanumeric(c: u32) -> bool { c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 }
+
+fn find_mixed(text: str, mut out: Vec<u8>, mut chars: Vec<Char>) {
+    out.clear()
+    chars.clear()
+    let at: u64 = 0
+    let size = text.len()
+    while at < size {
+        let c = std.text.decode_char(text, at)
+        for _ in 0..c.len { out.push(0) }
+        let code = c.c
+        let found = break_class(code)
+        let class = found % WIDE
+        let absorbed = false
+        if class == CM || class == ZWJ {
+            let n = chars.len()
+            if n > 0 {
+                let base = chars[n - 1].class
+                if base != BK && base != SP && base != ZW && base != CB {
+                    chars[n - 1].longer = true
+                    chars[n - 1].joins = class == ZWJ
+                    absorbed = true
+                }
+            }
+            if !absorbed { chars.push(Char { at: at.to_u32(), code, class: AL, joins: class == ZWJ }) }
+        } else { chars.push(Char { at: at.to_u32(), code, class, wide: found >= WIDE }) }
+        at += c.len
+    }
+    let n = chars.len()
+    for j in 1..n {
+        let last = chars[j - 1]
+        let c = chars[j]
+        out[c.at.to_u64()] = if is_space(c.code) { 0 }
+            else if is_space(last.code) { ALWAYS }
+            // Next to a box in the line, only spaces stay with what's in front of them.
+            else if last.class == CB || c.class == CB { if c.class == ZW || c.code == 0x3000 { 0 } else { ALWAYS } }
+            else if c.code < 128 && last.code < 128 && !last.longer { ascii_breaks(if j >= 2 { chars[j - 2].code } else { 0 }, last.code, c.code) }
+            else {
+                let normal = allowed(chars, j)
+                let all = normal || breaks_all(last, c)
+                let kept = normal && !(std.text.is_alphanumeric(last.code) && std.text.is_alphanumeric(c.code))
+                (if normal { NORMAL } else { 0 }) | (if all { BREAK_ALL } else { 0 }) | if kept { KEEP_ALL } else { 0 }
+            }
+    }
+}
+
+/// What `break-all` allows in addition.
+fn breaks_all(last: Char, c: Char) -> bool {
+    if last.joins { return false }
+    let a = last.class
+    let b = c.class
+    let in_word = is_letter(a) || a == NU
+    if c.code == 0x3000 { return false }
+    let closes = a == CL || a == CP || a == CP_WIDE
+    let plus = last.code == 43
+    if is_letter(b) || b == NU { return in_word || closes || plus || a == PO || a == EX || a == IS || a == SY || a == HY }
+    if b == BA || b == HY { return in_word || closes || plus || a == PO || a == EX || a == IS || a == SY }
+    (b == OP || b == OP_WIDE || b == PR) && (in_word || closes)
+}
+
+fn is_quote(class: u32) -> bool { class == QU || class == QU_OPEN || class == QU_CLOSE }
+fn is_letter(class: u32) -> bool { class == AL || class == HL }
+fn is_picture(class: u32) -> bool { class == ID || class == EB || class == EM || class == EB_LATER }
+fn is_hangul(class: u32) -> bool { class == JL || class == JV || class == JT || class == H2 || class == H3 }
+
+/// Whether a line may break in front of `chars[j]`. The numbers are those of the rules in UAX #14.
+fn allowed(chars: [Char], j: u64) -> bool {
+    let last = chars[j - 1]
+    let a = last.class
+    let b = chars[j].class
+    let before = if j >= 2 { chars[j - 2].class } else { END }
+    let next = if j + 1 < chars.len { chars[j + 1].class } else { END }
+    if a == BK { return true } // 4
+    if b == BK || b == SP || b == ZW { return false } // 6, 7
+    if a == ZW { return true } // 8
+    if last.joins { return false } // 8a
+    if a == WJ || b == WJ || a == GL { return false } // 11, 12
+    if b == GL { return a == SP || a == BA || a == HY || a == HH } // 12a
+    if b == CL || b == CP || b == CP_WIDE || b == EX || b == SY { return false } // 13
+    if a == OP || a == OP_WIDE { return false } // 14
+    if a == QU_OPEN && (before == END || before == BK || before == OP || before == OP_WIDE || is_quote(before) || before == GL || before == SP || before == ZW) { return false } // 15a
+    if b == QU_CLOSE && (next == END || next == SP || next == GL || next == WJ || next == CL || is_quote(next) || next == CP || next == CP_WIDE
+        || next == EX || next == IS || next == SY || next == BK || next == ZW) { return false } // 15b
+    if b == IS { return false } // 15d
+    if (a == CL || a == CP || a == CP_WIDE) && b == NS { return false } // 16
+    if a == B2 && b == B2 { return false } // 17
+    if b == QU || b == QU_CLOSE || a == QU || a == QU_OPEN { return false } // 19
+    if b == QU_OPEN && (!last.wide || next == END || !chars[j + 1].wide) { return false } // 19a
+    if a == QU_CLOSE && (!chars[j].wide || before == END || !chars[j - 2].wide) { return false }
+    if (a == HY || a == HH) && is_letter(b) && (before == END || before == BK || before == SP || before == ZW || before == CB || before == GL) { return false } // 20a
+    if b == NS || b == BA || b == HH || b == HY || a == BB { return false } // 21
+    if (a == HY || a == HH) && before == HL && b != HL { return false } // 21a
+    if a == SY && b == HL { return false } // 21b
+    if b == IN { return false } // 22
+    if is_letter(a) && b == NU || a == NU && is_letter(b) { return false } // 23
+    if a == PR && is_picture(b) || is_picture(a) && b == PO { return false } // 23a
+    if (a == PR || a == PO) && is_letter(b) || is_letter(a) && (b == PR || b == PO) { return false } // 24
+    if in_number(chars, j, a, b, next) { return false } // 25
+    if a == JL && (b == JL || b == JV || b == H2 || b == H3) { return false } // 26
+    if (a == JV || a == H2) && (b == JV || b == JT) || (a == JT || a == H3) && b == JT { return false }
+    if is_hangul(a) && b == PO || a == PR && is_hangul(b) { return false } // 27
+    if is_letter(a) && is_letter(b) { return false } // 28
+    if a == IS && is_letter(b) { return false } // 29
+    if (is_letter(a) || a == NU) && b == OP || a == CP && (is_letter(b) || b == NU) { return false } // 30
+    if a == RI && b == RI {
+        // Flags are pairs. // 30a
+        let count: u64 = 0
+        while count < j && chars[j - 1 - count].class == RI { count += 1 }
+        return count % 2 == 0
+    }
+    if (a == EB || a == EB_LATER) && b == EM { return false } // 30b
+    true
+}
+
+fn in_number(chars: [Char], j: u64, a: u32, b: u32, next: u32) -> bool {
+    if b == NU && (a == PO || a == PR || a == HY || a == IS) { return true }
+    if (a == PO || a == PR) && (b == OP || b == OP_WIDE) {
+        if next == NU { return true }
+        return next == IS && j + 2 < chars.len && chars[j + 2].class == NU
+    }
+    if b != NU && b != PO && b != PR { return false }
+    // Is there a number in front, with separators, and maybe a closing bracket?
+    let k = j - 1
+    if b != NU && (a == CL || a == CP || a == CP_WIDE) { if k == 0 { return false }; k -= 1 }
+    while chars[k].class == SY || chars[k].class == IS { if k == 0 { return false }; k -= 1 }
+    chars[k].class == NU
+}

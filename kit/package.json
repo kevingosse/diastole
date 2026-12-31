@@ -1,0 +1,23 @@
+{
+  "name": "diastole-kit",
+  "version": "0.1.0",
+  "description": "Write, check, preview and push UIs for running Diastole apps",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "diastole": "src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "dependencies": {
+    "@jridgewell/trace-mapping": "^0.3.31",
+    "acorn": "8.19.2",
+    "css-tree": "3.2.1",
+    "esbuild": "0.28.2",
+    "magic-string": "^0.30.21",
+    "svelte": "5.63.1",
+    "svelte2tsx": "0.7.68",
+    "typescript": "7.1.2"
+  }
+}

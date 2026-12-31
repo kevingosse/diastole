@@ -1,0 +1,116 @@
+/// Properties of strokes that need no reference picture.
+namespace vector
+
+/// Places as people draw them: whole, half and quarter pixels, often the same ones again.
+priv fn neat_place(mut d: Dice, mut used: Vec<f32>, size: f32) -> f32 {
+    let v = match d.below(11) {
+        0 | 1 | 2 if used.len() > 0 => used[d.below(used.len())]
+        3 | 4 | 5 | 6 => d.between(0.0, size).round()
+        7 => (d.between(0.0, size) * 4.0).round() * 0.25
+        _ => d.between(-2.0, size + 2.0)
+    }
+    used.push(v)
+    v
+}
+
+priv fn neat_lines(mut d: Dice, size: f32) -> Path {
+    let p = Path {}
+    let used: Vec<f32> = []
+    for _ in 0..2 + d.below(5) { p.line_to(neat_place(mut d, mut used, size), neat_place(mut d, mut used, size)) }
+    if d.below(3) == 0 { p.close() }
+    p
+}
+
+priv fn random_pen(mut d: Dice) -> Stroke {
+    let widths: [f32] = [0.5, 1.0, 1.0, 1.5, 2.0, 2.0, 3.0, 4.0, 6.0]
+    Stroke {
+        width: widths[d.below(widths.len)], miter_limit: if d.below(4) == 0 { 10.0 } else { 4.0 }
+        cap: match d.below(3) { 0 => .Butt, 1 => .Round, _ => .Square }
+        join: match d.below(3) { 0 => .Miter, 1 => .Round, _ => .Bevel }
+        dashes: if d.below(4) == 0 { [1.0 + d.below(5).to_f32(), 1.0 + d.below(4).to_f32()] } else { [] }
+        dash_offset: if d.below(2) == 0 { 0.0 } else { d.between(-9.0, 9.0) }
+    }
+}
+
+/// The largest difference between a mask and what should be there, and where it is.
+priv fn worst_pixel(m: Mask, truth: [f32], c: Clip) -> (f32, i32, i32) {
+    let worst = (0.0f32, 0i32, 0i32)
+    let wide = (c.x1 - c.x0).to_u64()
+    for y in c.y0..c.y1 {
+        for x in c.x0..c.x1 {
+            let off = (coverage_at(m, x, y).to_f32() - truth[(y - c.y0).to_u64() * wide + (x - c.x0).to_u64()]).abs()
+            if off > worst.0 { worst = (off, x, y) }
+        }
+    }
+    worst
+}
+
+@timeout(ms: 120000) test "random lines are stroked exactly" {
+    let dice = Dice { state: 11 }
+    let mask = Mask.new()
+    let wrong: u64 = 0
+    for k in 0..4000u64 {
+        let p = neat_lines(mut dice, 14.0)
+        let pen = random_pen(mut dice)
+        let m = match dice.below(5) {
+            0 => dom.Affine { a: -1.0, e: 14.0 }
+            1 => dom.Affine { a: 0.0, b: 1.0, c: -1.0, d: 0.0, e: 14.0 }
+            2 => dom.Affine { d: 0.5 }
+            _ => dom.Affine {}
+        }
+        let window = Clip { x1: 14, y1: 14 }
+        stroke(p, pen, m, window, mut mask)
+        let (off, x, y) = worst_pixel(mask, true_stroke(p, pen, m, 14, 14), window)
+        if off > 8.0 {
+            wrong += 1
+            if wrong <= 5 { provide { std.sys.Host } { std.sys.Stdio.eprintln("${k}: off by ${off} at ${x} ${y}: ${pen}, ${m}\n  ${p.ops}\n  ${p.xs}\n  ${p.ys}") } }
+        }
+    }
+    assert wrong == 0
+}
+
+@timeout(ms: 120000) test "cropping a stroke doesn't change what is visible" {
+    let dice = Dice { state: 5 }
+    let part = Mask.new()
+    let whole = Mask.new()
+    let outline = Path {}
+    let wrong: u64 = 0
+    for k in 0..3000u64 {
+        let p = random_path(mut dice, 24.0)
+        let zoom = [1.0f32, 3.0, 10.0, 40.0, 200.0][dice.below(5)]
+        let pen = random_pen(mut dice)
+        pen.width /= zoom
+        for i in 0..pen.dashes.len() { pen.dashes[i] = pen.dashes[i] * 3.0 / zoom }
+        // Somewhere on the path, so that there is something to see.
+        let spot = p.point_at(p.length() * dice.between(0.0, 1.0)) ?? PathPoint { x: 0.0, y: 0.0, angle: 0.0 }
+        let m = dom.Affine { a: zoom, d: zoom, e: 10.0 - spot.x * zoom, f: 10.0 - spot.y * zoom }
+        let window = Clip { x1: 20, y1: 20 }
+        stroke(p, pen, m, window, mut part)
+        p.stroke_into(pen, zoom, mut outline)
+        fill(outline, m, .NonZero, window, mut whole)
+        let expected = Vec.filled<f32>(400, 0.0)
+        for i in 0..400u64 { expected[i] = coverage_at(whole, (i % 20).to_i32(), (i / 20).to_i32()).to_f32() }
+        let (off, x, y) = worst_pixel(part, expected, window)
+        // Curves may be cut into other steps.
+        if off > 12.0 {
+            wrong += 1
+            if wrong <= 5 { provide { std.sys.Host } { std.sys.Stdio.eprintln("${k}: off by ${off} at ${x} ${y}, zoom ${zoom}: ${pen}, ${m}\n  ${p.ops}\n  ${p.xs}\n  ${p.ys}") } }
+        }
+    }
+    assert wrong == 0
+}
+
+@timeout(ms: 120000) test "a stroke costs only what is visible" {
+    let mask = Mask.new()
+    let circle = Path {}
+    circle.arc(0.0, 0.0, 50.0, 0.0, std.f32.TAU, false)
+    let curve = Path.parse("M0 -50C40 30 60 -130 100 50S-60 -90 50 0")
+    for p in [circle, curve] {
+        for zoom in [30.0f32, 1000.0, 100000.0] {
+            // The point (50, 0) is in the middle.
+            stroke(p, Stroke { width: 3.0 / zoom, cap: .Round }, dom.Affine { a: zoom, d: zoom, e: 100.0 - 50.0 * zoom, f: 100.0 }, Clip { x1: 200, y1: 200 }, mut mask)
+            assert mask.w > 0
+            assert mask.outline.xs.len() < 300
+        }
+    }
+}

@@ -1,0 +1,684 @@
+/// Keeps the styles of a document up to date, touching only what a change can affect.
+namespace css
+
+// Bits of `Entry.todo`
+/// Style it from nothing.
+const TODO_NEW: u32 = 1
+/// Its rules have to be matched again. For a pseudo-element: it got other ones.
+const TODO_RULES: u32 = 2
+/// Its own declarations have other values, or it sets other properties.
+const TODO_OWN: u32 = 4
+/// Something its values refer to changed: inherited values, the window, or a container.
+const TODO_VALUES: u32 = 8
+/// It became an item of a flex or grid container, or stopped being one.
+const TODO_ITEM: u32 = 16
+/// A custom property changed that it or something below it uses: see `Entry.renamed`.
+const TODO_NAMES: u32 = 32
+/// Something moves on it, or a call of `animate` came or went.
+const TODO_TICK: u32 = 64
+/// The state of one of its parts changed.
+const TODO_PARTS: u32 = 128
+
+/// More rule sets than this are thrown away and built again: they are never freed one by one.
+const MOST_SETS: u64 = 4000
+
+/// Whether the rules under a condition count.
+@derive(Copy, Eq) priv enum GateState {
+    Shut, Open
+    /// Depends on the containers around an element.
+    Ask
+    /// Only for the style a transition starts from when an element appears.
+    Starting
+}
+
+/// The rules that match one element, as places in the cascade, weakest first.
+priv struct Matched {
+    own: Vec<u32> = [], before: Vec<u32> = [], after: Vec<u32> = [], placeholder: Vec<u32> = []
+    /// Those in @starting-style.
+    starting: Vec<u32> = []
+    parts: PartRules = PartRules {}
+    asks: bool = false
+}
+
+@derive(Copy, Eq) priv struct Window { w: f32 = -1.0, h: f32 = -1.0, scale: f32 = -1.0 }
+@derive(Copy) priv struct Container { node: u32, w: f32 = -1.0, h: f32 = -1.0 }
+
+/// An element whose features changed: a range of `Engine.features`.
+@derive(Copy) priv struct Change { node: u32, from: u32, to: u32 }
+
+pub struct Engine {
+    pub sheet: Sheet, pub media: Media = Media {}
+    /// The ids of `animate` calls that ended in the last update.
+    pub finished: Vec<u32> = []
+    /// What started, repeated or ended in the last update.
+    pub motions: Vec<Motion> = []
+    priv index: RuleIndex, priv matcher: Matcher = Matcher {}, priv work: Work = Work {}
+    /// What the root inherits.
+    priv initial: dom.Style = dom.Style {}
+    /// By node.
+    priv entries: Vec<Entry> = []
+    /// Number 0 of each of these is never used.
+    priv sets: Vec<RuleSet> = [RuleSet {}], priv set_ids: Map<u64, u32> = Map.new()
+    priv sources: Sources = Sources {}, priv free_vars: Vec<u32> = [], priv free_owns: Vec<u32> = []
+    priv gates: Vec<GateState> = []
+    /// Nodes with work to do, by depth.
+    priv levels: Vec<Vec<u32>> = []
+    priv changes: Vec<Change> = [], priv features: Vec<u64> = []
+    /// Elements with other children than before.
+    priv parents: Vec<u32> = []
+    /// What <use> shows. Can hold a node twice, or one that is gone.
+    priv copies: Vec<u32> = []
+    priv containers: Vec<Container> = []
+    priv matched: Matched = Matched {}
+    priv now: f64 = 0.0
+    /// The last number given to a set of inherited values. The root inherits number 1.
+    priv stamps: u32 = 1
+    priv vars_round: u32 = 1, priv window_round: u32 = 0
+    /// What the window was like in the last update.
+    priv window: Window = Window {}
+    /// Space for comparing with.
+    priv spare_hashes: Vec<u64> = [], priv spare_marks: Vec<(u32, u64)> = [], priv spare_own: Own = Own {}, priv spare_text: str = ""
+    /// How many elements up the question for `RuleSet.asks_parent` has come.
+    priv asked_above: u32 = 0
+    /// Any rule set counts, and whether that has to be done again.
+    counts: bool = false, recount: bool = false, priv counters: Vec<Counter> = []
+    /// Subjects to look for around one element, by where they can be.
+    priv below: Vec<u32> = [], priv after: Vec<u32> = [], priv after_below: Vec<u32> = [], priv around: Vec<u32> = []
+
+    /// Everything that moves, by `Entry.motion`, those that have to be moved in each frame, and those that are free.
+    priv movers: Vec<Mover> = [Mover {}], priv active: Vec<u32> = [], priv free_movers: Vec<u32> = []
+    /// Styles that movers keep.
+    priv stock: Vec<dom.Style> = [dom.Style {}], priv free_stock: Vec<u32> = []
+    /// Keyframes: first those of the sheet, then those of calls.
+    priv frames: Vec<Frames> = [Frames {}], priv free_frames: Vec<u32> = []
+    /// The first one is linear.
+    priv eases: Vec<Ease> = [.Linear]
+    /// Calls of `animate`, the id of the last one, and the nodes where one came or went since the last update.
+    priv calls: Vec<Call> = [], priv last_call: u32 = 0, priv asked: Vec<u32> = []
+    priv finishing: bool = false
+    /// The first update of the ones that belong together, because each gave containers another size.
+    priv chain: u32 = 0
+    /// `Doc.edits` in the last update.
+    priv edits: u32 = 0
+    /// Names of custom properties that changed for everything below the element at hand, because they are in motion.
+    priv renamed_below: Set = Set {}
+    /// A property's value while it's being worked out, and the two values it's between.
+    priv mixed: dom.Style = dom.Style {}, priv low: dom.Style = dom.Style {}, priv high: dom.Style = dom.Style {}
+    priv start_style: dom.Style = dom.Style {}
+    /// For the keyframes of the element at hand, once `facing` says so.
+    priv face: Context = Context {}, priv facing: bool = false
+    priv spare_style: dom.Style = dom.Style {}, priv spare_motions: Vec<Motion> = [], priv spare_names: Vec<Named> = []
+    priv spare_runs: Vec<Run> = [], priv spare_plays: Vec<Play> = []
+}
+
+pub fn Engine.new(move sheet: Sheet, media: Media) -> Engine {
+    let index = RuleIndex.new(sheet)
+    let e = Engine { sheet: move sheet, media, index: move index }
+    // What Chromium uses when nobody names a font.
+    e.initial.text.family = "\"Times New Roman\""
+    e.work.initial = e.initial.clone()
+    e.load_frames()
+    e
+}
+
+/// Brings `d.styles` up to date for the time `now`, in seconds. True as long as something is still moving.
+pub fn Engine.update(mut e: Engine, mut d: dom.Doc, now: f64) -> bool needs { dom.Text } {
+    e.now = now
+    e.finished.clear()
+    e.recycle_motions()
+    if d.nodes.len() <= dom.ROOT.to_u64() { return false }
+    while e.entries.len() < d.nodes.len() { e.entries.push(Entry {}) }
+    let goes_on = e.containers_changed(d)
+    e.matcher.start(d.nodes.len())
+    if !goes_on { e.chain = e.matcher.round }
+    if e.sets.len() > MOST_SETS { e.drop_sets() }
+    e.look_at_window(d)
+    e.collect(mut d)
+    e.spread(d)
+    let _ = e.look_at_containers(d)
+    e.queue_moving(d)
+    let depth: u64 = 0
+    while depth < e.levels.len() {
+        let i: u64 = 0
+        while i < e.levels[depth].len() {
+            let n = e.levels[depth][i]
+            e.restyle(mut d, n)
+            i += 1
+        }
+        e.levels[depth].clear()
+        depth += 1
+    }
+    if e.recount || e.counts && e.parents.len() > 0 { e.count(mut d) }
+    e.recount = false
+    e.finishing = false
+    e.look_ahead()
+}
+
+fn Engine.queue(mut e: Engine, n: u32, bits: u32) {
+    let at = n.to_u64()
+    if e.entries[at].todo == 0 {
+        let depth = e.entries[at].depth.to_u64()
+        while e.levels.len() <= depth { e.levels.push([]) }
+        e.levels[depth].push(n)
+    }
+    e.entries[at].todo |= bits
+}
+
+// The window
+
+
+fn Engine.look_at_window(mut e: Engine, d: dom.Doc) {
+    let now = Window { w: d.width, h: d.height, scale: d.scale }
+    if now == e.window { return }
+    let first = e.window_round == 0
+    let pixel = e.work.p.env.pixel
+    e.window = now
+    e.window_round += 1
+    e.work.p.env.vw = d.width.to_f64() / 100.0
+    e.work.p.env.vh = d.height.to_f64() / 100.0
+    e.work.p.env.pixel = 1.0 / std.f64.max(d.scale.to_f64(), 0.01)
+    e.work.p.env.prefers_dark = e.media.dark
+    // Borders without a width are `medium`.
+    let medium = cut_to_pixels(3.0, e.work.p.env.pixel)
+    e.work.initial.border_top.width = medium
+    e.work.initial.border_right.width = medium
+    e.work.initial.border_bottom.width = medium
+    e.work.initial.border_left.width = medium
+    e.work.initial.outline.width = medium
+    // Widths of borders are in whole device pixels, also those that a rule set keeps.
+    if !first && e.work.p.env.pixel != pixel { e.drop_sets() }
+    let changed = e.set_gates(d)
+    if first { return }
+    for n in 1..e.entries.len() {
+        if !e.entries[n].styled { continue }
+        if changed && d.nodes[n].kind is .Element { e.queue(n.to_u32(), TODO_RULES) }
+        // The same rules can mean something else now. Without a container its units count the window.
+        if e.used_by(n) & (USED_WINDOW | USED_CONTAINER) != 0 { e.queue(n.to_u32(), TODO_VALUES) }
+    }
+}
+
+/// What the values of a node depend on: `USED_*` bits.
+fn Engine.used_by(e: Engine, at: u64) -> u32 { e.sets[e.entries[at].set.to_u64()].used | e.movers[e.entries[at].motion.to_u64()].used }
+
+/// Finds out which conditions hold. True when that changed.
+fn Engine.set_gates(mut e: Engine, d: dom.Doc) -> bool {
+    let frame = Surroundings { width: d.width.to_f64(), height: d.height.to_f64(), scale: d.scale.to_f64(), media: e.media }
+    let changed = false
+    for i in 0..e.sheet.conditions.len() {
+        let c = e.sheet.conditions[i]
+        let state: GateState = match c.gate {
+            .Always => .Open
+            .Media(q) => if holds(e.sheet.queries, q, frame) { .Open } else { .Shut }
+            .Container { .. } => .Ask
+            .Starting => .Starting
+        }
+        // The condition around it comes earlier in the list.
+        if i > 0 {
+            let outer = e.gates[c.outer.to_u64()]
+            state = match (outer, state) { (.Shut, _) => .Shut, (_, .Shut) => .Shut, (.Starting, _) => .Starting, (_, .Starting) => .Starting, (.Ask, _) => .Ask, (_, s) => s }
+        }
+        if i == e.gates.len() { e.gates.push(state); changed = true } else if e.gates[i] != state { e.gates[i] = state; changed = true }
+    }
+    changed
+}
+
+/// For when the user changes a setting of the system.
+pub fn Engine.set_media(mut e: Engine, media: Media) {
+    if media == e.media { return }
+    e.media = media
+    // The next update finds a new window.
+    e.window = Window {}
+}
+
+// Containers
+
+priv fn content_size(b: dom.Box) -> (f32, f32) {
+    (std.f32.max(b.w - b.border.left - b.border.right - b.padding.left - b.padding.right - b.bar_w, 0.0), std.f32.max(b.h - b.border.top - b.border.bottom - b.padding.top - b.padding.bottom - b.bar_h, 0.0))
+}
+
+/// Queues what depends on containers that have another size than last time.
+fn Engine.look_at_containers(mut e: Engine, d: dom.Doc) -> bool {
+    let changed = false
+    let i: u64 = 0
+    while i < e.containers.len() {
+        let c = e.containers[i]
+        let at = c.node.to_u64()
+        if !e.entries[at].styled || d.nodes[at].kind is .Free || d.styles[at].container == 0 {
+            let _ = e.containers.swap_remove(i) ?? Container { node: 0 }
+            continue
+        }
+        let (w, h) = content_size(d.boxes[at])
+        if w != c.w || h != c.h {
+            e.containers[i].w = w
+            e.containers[i].h = h
+            let x = e.next_styled(d, c.node, c.node, true)
+            while x != dom.NONE {
+                let y = x.to_u64()
+                if e.entries[y].styled {
+                    if e.entries[y].asks { e.queue(x, TODO_RULES); changed = true }
+                    if e.used_by(y) & USED_CONTAINER != 0 { e.queue(x, TODO_VALUES); changed = true }
+                }
+                x = e.next_styled(d, c.node, x, !e.entries[y].gone)
+            }
+        }
+        i += 1
+    }
+    changed
+}
+
+/// Whether layout gave a container another size, so that `update` has to run once more in this frame.
+pub fn Engine.containers_changed(e: Engine, d: dom.Doc) -> bool {
+    for c in e.containers {
+        if c.node.to_u64() < d.boxes.len() && content_size(d.boxes[c.node.to_u64()]) != (c.w, c.h) { return true }
+    }
+    false
+}
+
+/// Whether a condition with containers in it holds for an element.
+fn Engine.gate_opens(e: Engine, d: dom.Doc, n: u32, condition: u32) -> bool {
+    let i = condition
+    while i != 0 {
+        let c = e.sheet.conditions[i.to_u64()]
+        if c.gate is .Container { name, query } {
+            let axes = axes_of(e.sheet.queries, query)
+            let holder = d.nodes[n.to_u64()].parent
+            while holder != dom.NONE {
+                let kind = d.styles[holder.to_u64()].container
+                if kind == 2 || kind == 1 && axes & 2 == 0 {
+                    if name == 0 || e.sets[e.entries[holder.to_u64()].set.to_u64()].extra.container_names.contains(name) { break }
+                }
+                holder = d.nodes[holder.to_u64()].parent
+            }
+            if holder == dom.NONE { return false }
+            let (w, h) = content_size(d.boxes[holder.to_u64()])
+            if !holds(e.sheet.queries, query, Surroundings { width: w.to_f64(), height: h.to_f64(), scale: d.scale.to_f64(), media: e.media, has_height: d.styles[holder.to_u64()].container == 2 }) { return false }
+        }
+        i = c.outer
+    }
+    true
+}
+
+// What changed in the document
+
+/// Goes through everything marked in the document, and records what is new and what changed.
+fn Engine.collect(mut e: Engine, mut d: dom.Doc) {
+    e.changes.clear()
+    e.features.clear()
+    e.parents.clear()
+    let fills = e.index.reaching(FILLED)
+    let n = dom.ROOT
+    while n != dom.NONE {
+        let at = n.to_u64()
+        let bits = d.nodes[at].dirty
+        let inside = bits & dom.DIRTY_BELOW != 0
+        if bits & (dom.DIRTY_STYLE | dom.DIRTY_TREE) != 0 {
+            d.nodes[at].dirty = bits & ~(dom.DIRTY_STYLE | dom.DIRTY_TREE)
+            if d.nodes[at].kind is .Element {
+                if e.is_new(d, n, bits) {
+                    e.adopt(mut d, n)
+                    inside = false
+                } else { e.examine(mut d, n, bits) }
+            } else if d.nodes[at].kind is .Text { e.clear_slot(d, n) }
+        }
+        if bits & dom.DIRTY_BELOW != 0 && d.nodes[at].parts != dom.NONE { e.look_at_parts(mut d, n) }
+        // Text that appears or goes away can matter for :empty.
+        if fills.to > fills.from && bits & dom.DIRTY_LAYOUT != 0 && d.nodes[at].kind is .Text { e.touch_children(d.nodes[at].parent) }
+        n = next_in(d, dom.ROOT, n, inside)
+    }
+}
+
+/// Whether nothing is known about this element, or it was put somewhere else.
+fn Engine.is_new(e: Engine, d: dom.Doc, n: u32, bits: u32) -> bool {
+    let at = n.to_u64()
+    if e.entries[at].tag == 0 || d.styles[at].text.family == "" { return true }
+    let node = d.nodes[at]
+    bits & dom.DIRTY_STYLE != 0 && bits & dom.DIRTY_TREE != 0 && (e.entries[at].parent != node.parent || e.entries[at].prev != node.prev || e.entries[at].next != node.next)
+}
+
+fn Engine.touch_children(mut e: Engine, p: u32) {
+    if p == dom.NONE || e.entries[p.to_u64()].touched == e.matcher.round { return }
+    e.entries[p.to_u64()].touched = e.matcher.round
+    e.parents.push(p)
+}
+
+/// Gives back what a node and its parts hold. Their next style starts from nothing.
+fn Engine.release(mut e: Engine, d: dom.Doc, n: u32) {
+    let at = n.to_u64()
+    let v = e.entries[at].vars
+    if v != 0 && e.sources.vars[v.to_u64()].owner == n {
+        e.sources.vars[v.to_u64()].owner = 0
+        e.free_vars.push(v)
+    }
+    e.entries[at].vars = 0
+    e.entries[at].styled = false
+    e.entries[at].gone = false
+    e.free_mover(n)
+    let p = d.nodes[at].parts
+    while p != dom.NONE {
+        e.release(d, p)
+        p = d.nodes[p.to_u64()].next
+    }
+}
+
+/// Records a new element and everything below it.
+fn Engine.adopt(mut e: Engine, mut d: dom.Doc, top: u32) {
+    let n = top
+    while n != dom.NONE {
+        let at = n.to_u64()
+        d.nodes[at].dirty &= ~(dom.DIRTY_STYLE | dom.DIRTY_TREE)
+        let p = d.nodes[at].parent
+        let depth = if p == dom.NONE { 0 } else { e.entries[p.to_u64()].depth + 1 }
+        match d.nodes[at].kind {
+            .Element => {
+                e.release(d, n)
+                // A slot that belonged to another node before.
+                if d.styles[at].text.family == "" {
+                    e.free_own(n)
+                    // Its copy can come first in the document.
+                    e.entries[at] = Entry { copied: e.entries[at].copied }
+                    // Tells known nodes from new ones: `Doc.add` clears it.
+                    d.styles[at].text.family = "-"
+                    if e.calls.len() > 0 { e.sort_calls(n) }
+                }
+                e.entries[at].depth = depth
+                e.record(d, n, false)
+                let from = d.nodes[at].copy_of
+                if from != dom.NONE && from.to_u64() < e.entries.len() {
+                    e.entries[from.to_u64()].copied = true
+                    e.copies.push(n)
+                }
+            }
+            .Pseudo => { e.entries[at].depth = depth; e.entries[at].styled = false; e.entries[at].parent = p }
+            _ => e.clear_slot(d, n)
+        }
+        n = e.next_styled(d, top, n, true)
+    }
+    let p = d.nodes[top.to_u64()].parent
+    e.touch_children(p)
+    if p == dom.NONE || e.entries[p.to_u64()].styled && !e.entries[p.to_u64()].gone { e.queue(top, TODO_NEW) }
+}
+
+/// Text needs no entry. Its slot can have belonged to an element before.
+fn Engine.clear_slot(mut e: Engine, d: dom.Doc, n: u32) {
+    if e.entries[n.to_u64()].tag == 0 { return }
+    e.release(d, n)
+    e.free_own(n)
+    e.entries[n.to_u64()] = Entry {}
+}
+
+fn Engine.free_own(mut e: Engine, n: u32) {
+    for i in [e.entries[n.to_u64()].inline, e.entries[n.to_u64()].hints] { if i != 0 { e.free_owns.push(i) } }
+    e.entries[n.to_u64()].inline = 0
+    e.entries[n.to_u64()].hints = 0
+}
+
+/// An element whose class, state, attributes, style attribute or children may have changed.
+fn Engine.examine(mut e: Engine, mut d: dom.Doc, n: u32, bits: u32) {
+    let from = e.features.len().to_u32()
+    let state = e.entries[n.to_u64()].state
+    e.record(d, n, true)
+    e.look_at_texts(mut d, n)
+    if e.entries[n.to_u64()].tag == OPTGROUP_TAG && (state ^ e.entries[n.to_u64()].state) & dom.DISABLED != 0 {
+        let c = d.nodes[n.to_u64()].first
+        while c != dom.NONE { if e.entries[c.to_u64()].styled { e.queue(c, TODO_RULES) }; c = d.nodes[c.to_u64()].next }
+    }
+    if e.features.len().to_u32() > from { e.changes.push(Change { node: n, from, to: e.features.len().to_u32() }) }
+    if bits & dom.DIRTY_TREE != 0 { e.touch_children(n) }
+}
+
+/// More classes than this on one element are ignored.
+const MOST_CLASSES: u64 = 200
+
+/// Remembers what selectors can ask about an element. With `compare` the differences go to `e.features`.
+fn Engine.record(mut e: Engine, d: dom.Doc, n: u32, compare: bool) {
+    let at = n.to_u64()
+    let node = d.nodes[at]
+    e.entries[at].parent = node.parent
+    e.entries[at].prev = node.prev
+    e.entries[at].next = node.next
+    e.entries[at].tag = hash(node.tag)
+    e.entries[at].ours = is_ours(node)
+    let id = if node.id == "" { 0 } else { hash(node.id) }
+    if id != e.entries[at].id {
+        if compare { for h in [id, e.entries[at].id] { if h != 0 { e.features.push(IDS ^ h) } } }
+        e.entries[at].id = id
+    }
+    if e.entries[at].classes.len() > 0 || node.classes.len() > 0 {
+        e.spare_hashes.clear()
+        for c in node.classes { if e.spare_hashes.len() < MOST_CLASSES { e.spare_hashes.push(hash(c)) } }
+        if e.spare_hashes != e.entries[at].classes {
+            if compare {
+                for h in e.spare_hashes { if !e.entries[at].has_class(h) { e.features.push(CLASSES ^ h) } }
+                for h in e.entries[at].classes { if !e.spare_hashes.contains(h) { e.features.push(CLASSES ^ h) } }
+                e.features.push(ATTRIBUTES ^ hash("class"))
+            }
+            e.entries[at].classes.clear()
+            e.entries[at].classes.append_copy(e.spare_hashes)
+        }
+    }
+    let flipped = e.entries[at].state ^ node.state
+    if compare && flipped != 0 { for b in 0..32u32 { if (flipped >> b) & 1 != 0 { e.features.push(STATES + b.to_u64()) } } }
+    e.entries[at].state = node.state
+    if e.entries[at].marks.len() > 0 || node.attrs.len() > 0 {
+        e.spare_marks.clear()
+        for a in node.attrs {
+            let h = hash(a.name)
+            for i in 0..e.index.attributes.len() { if e.index.attributes[i] == h { e.spare_marks.push((i.to_u32(), hash(a.value))); break } }
+        }
+        if e.spare_marks != e.entries[at].marks {
+            if compare {
+                for m in e.spare_marks { if !e.entries[at].marks.contains(m) { e.features.push(ATTRIBUTES ^ e.index.attributes[m.0.to_u64()]) } }
+                for m in e.entries[at].marks { if !e.spare_marks.contains(m) { e.features.push(ATTRIBUTES ^ e.index.attributes[m.0.to_u64()]) } }
+            }
+            std.mem.swap(mut e.entries[at].marks, mut e.spare_marks)
+        }
+    }
+
+    e.spare_text.clear()
+    e.spare_text.push(node.inline)
+    if e.record_own(n, false) && compare { e.features.push(ATTRIBUTES ^ hash("style")) }
+    if node.attrs.len() > 0 || e.entries[at].hints != 0 {
+        read_hints(node, mut e.spare_text)
+        let _ = e.record_own(n, true)
+    }
+}
+
+/// What pseudo-elements say can be an attribute, and a placeholder is only there as long as nothing was typed.
+fn Engine.look_at_texts(mut e: Engine, mut d: dom.Doc, n: u32) {
+    let at = n.to_u64()
+    e.refresh_text(mut d, e.entries[at].before)
+    e.refresh_text(mut d, e.entries[at].after)
+    if !(d.nodes[at].role is .Input | .TextArea) { return }
+    let old = e.entries[at].placeholder
+    if shows_placeholder(d.nodes[at]) != (old != 0) { if e.entries[at].styled { e.queue(n, TODO_RULES) } } else if old != 0 { e.write_text(mut d, old) }
+}
+
+fn shows_placeholder(n: dom.Node) -> bool { n.role is .Input | .TextArea && n.state & dom.EMPTY_VALUE != 0 && n.attr("placeholder").is_some() }
+
+/// Reads `spare_text` as the style attribute, or as the attributes that count as declarations. False when it's the same
+/// as before.
+fn Engine.record_own(mut e: Engine, n: u32, hints: bool) -> bool {
+    let at = n.to_u64()
+    let i = if hints { e.entries[at].hints } else { e.entries[at].inline }
+    if i == 0 && e.spare_text == "" { return false }
+    if e.sources.owns[i.to_u64()].reads(e.spare_text) && i != 0 { return false }
+    if i == 0 {
+        i = e.take_own()
+        e.sources.owns[i.to_u64()].read("", mut e.work.p, mut e.sheet.names, mut e.work.trial)
+        e.sources.owns[i.to_u64()].unitless = hints
+        if hints { e.entries[at].hints = i } else { e.entries[at].inline = i }
+    }
+    std.mem.swap(mut e.spare_own, mut e.sources.owns[i.to_u64()])
+    e.sources.owns[i.to_u64()].unitless = hints
+    e.sources.owns[i.to_u64()].read(e.spare_text, mut e.work.p, mut e.sheet.names, mut e.work.trial)
+    if !e.entries[at].styled { return true }
+    let names = Set {}
+    if differ(e.spare_own, e.sources.owns[i.to_u64()], mut names) { e.queue(n, TODO_OWN) }
+    if !names.is_empty() {
+        e.entries[at].own_names = e.entries[at].own_names.or(names)
+        e.queue(n, TODO_NAMES)
+    }
+    true
+}
+
+// Which rules that can affect
+
+/// Queues every element that a change could make match other rules.
+fn Engine.spread(mut e: Engine, d: dom.Doc) {
+    for i in 0..e.changes.len() {
+        let c = e.changes[i]
+        for k in c.from..c.to {
+            let feature = e.features[k.to_u64()]
+            let list = e.index.reaching(feature)
+            for j in list.from..list.to { e.reach_from(d, c.node, e.index.reach(j), c) }
+        }
+        e.visit_around(d, c.node)
+    }
+    for i in 0..e.parents.len() {
+        let p = e.parents[i]
+        if d.nodes[p.to_u64()].kind is .Free { continue }
+        let none = Change { node: p, from: 0, to: 0 }
+        let filled = e.index.reaching(FILLED)
+        for j in filled.from..filled.to { e.reach_from(d, p, e.index.reach(j), none) }
+        e.visit_around(d, p)
+        let inside = e.index.reaching(INSIDE)
+        for j in inside.from..inside.to {
+            let r = e.index.reach(j)
+            if r.beside {
+                let c = d.nodes[p.to_u64()].first
+                while c != dom.NONE {
+                    if d.nodes[c.to_u64()].kind is .Element && could_be(e.sheet.selectors, e.entries, c, r.holder, []) { e.note_around(c, r, none); e.visit_around(d, c) }
+                    c = d.nodes[c.to_u64()].next
+                }
+            }
+            if could_be(e.sheet.selectors, e.entries, p, r.holder, []) { e.note_around(p, r, none); e.visit_around(d, p) }
+            e.reach_holders(d, p, r)
+        }
+        if e.sheet.names.counting { e.queue_counting(d, p) }
+        let places = e.index.reaching(PLACE)
+        if places.to > places.from {
+            let c = d.nodes[p.to_u64()].first
+            while c != dom.NONE {
+                if d.nodes[c.to_u64()].kind is .Element && e.needs_rules(c) {
+                    for j in places.from..places.to { e.reach_from(d, c, e.index.reach(j), Change { node: c, from: 0, to: 0 }) }
+                    e.visit_around(d, c)
+                }
+                c = d.nodes[c.to_u64()].next
+            }
+        }
+    }
+    if e.copies.len() > 0 && e.changes.len() + e.parents.len() > 0 { e.follow_originals(d) }
+}
+
+/// Queues the children of `p` whose values depend on where they stand.
+fn Engine.queue_counting(mut e: Engine, d: dom.Doc, p: u32) {
+    let c = d.nodes[p.to_u64()].first
+    while c != dom.NONE {
+        let at = c.to_u64()
+        // Custom properties don't tell what they depend on.
+        if e.entries[at].styled && (e.used_by(at) & USED_SIBLINGS != 0 || e.entries[at].vars != 0 && e.sheet.registered.len() > 0) { e.queue(c, TODO_VALUES) }
+        for q in [d.nodes[at].first, d.nodes[at].last] {
+            if q != dom.NONE && d.nodes[q.to_u64()].kind is .Pseudo && e.entries[q.to_u64()].styled && e.used_by(q.to_u64()) & USED_SIBLINGS != 0 { e.queue(q, TODO_VALUES) }
+        }
+        c = d.nodes[at].next
+    }
+}
+
+/// A copy has the rules of its original, so it needs new ones together with that.
+fn Engine.follow_originals(mut e: Engine, d: dom.Doc) {
+    let kept: u64 = 0
+    for i in 0..e.copies.len() {
+        let n = e.copies[i]
+        let at = n.to_u64()
+        let from = d.nodes[at].copy_of.to_u64()
+        if from == dom.NONE.to_u64() || !(d.nodes[at].kind is .Element) || e.entries[at].followed == e.matcher.round { continue }
+        e.entries[at].followed = e.matcher.round
+        e.copies[kept] = n
+        kept += 1
+        if e.entries[at].styled && from < e.entries.len() && e.entries[from].todo & TODO_RULES != 0 { e.queue(n, TODO_RULES) }
+    }
+    e.copies.truncate(kept)
+}
+
+/// Applies one `Reach` to the element that changed.
+fn Engine.reach_from(mut e: Engine, d: dom.Doc, n: u32, r: Reach, c: Change) {
+    if r.guard != ANY && !could_be(e.sheet.selectors, e.entries, n, r.guard, e.features.view_of()[c.from.to_u64()..c.to.to_u64()]) { return }
+    if r.holder == ANY { e.note_around(n, r, c); return }
+    // What was noted until now is about this element, not about the holders.
+    e.visit_around(d, n)
+    e.reach_holders(d, n, r)
+}
+
+/// Applies a `Reach` to every element above `n`, or beside one of those, that could have the :has() in question.
+fn Engine.reach_holders(mut e: Engine, d: dom.Doc, n: u32, r: Reach) {
+    let none = Change { node: n, from: 0, to: 0 }
+    let h = n
+    while h != dom.NONE {
+        if h != n && could_be(e.sheet.selectors, e.entries, h, r.holder, []) { e.note_around(h, r, none); e.visit_around(d, h) }
+        if r.beside {
+            let q = prev_element(d, h)
+            while q != dom.NONE {
+                if could_be(e.sheet.selectors, e.entries, q, r.holder, []) { e.note_around(q, r, none); e.visit_around(d, q) }
+                q = prev_element(d, q)
+            }
+        }
+        h = d.nodes[h.to_u64()].parent
+    }
+}
+
+priv fn add_once(mut list: Vec<u32>, x: u32) { if !list.contains(x) { list.push(x) } }
+
+/// Queues the element itself if it's concerned, and notes what to look for around it.
+fn Engine.note_around(mut e: Engine, n: u32, r: Reach, c: Change) {
+    if r.at & AT_SELF != 0 && e.needs_rules(n) && could_be(e.sheet.selectors, e.entries, n, r.subject, e.features.view_of()[c.from.to_u64()..c.to.to_u64()]) { e.queue(n, TODO_RULES) }
+    if r.at & AT_BELOW != 0 { add_once(mut e.below, r.subject) }
+    if r.at & AT_AFTER != 0 { add_once(mut e.after, r.subject) }
+    if r.at & AT_AFTER_BELOW != 0 { add_once(mut e.after_below, r.subject) }
+    if r.at & AT_AROUND != 0 { add_once(mut e.around, r.subject) }
+}
+
+/// Queues the elements around `n` that `note_around` asked for.
+fn Engine.visit_around(mut e: Engine, d: dom.Doc, n: u32) {
+    if e.below.len() + e.after.len() + e.after_below.len() + e.around.len() == 0 { return }
+    let below = std.mem.take(mut e.below)
+    let after = std.mem.take(mut e.after)
+    let after_below = std.mem.take(mut e.after_below)
+    let around = std.mem.take(mut e.around)
+    if below.len() > 0 { e.visit_below(d, n, below) }
+    if after.len() + after_below.len() > 0 {
+        let q = next_element(d, n)
+        while q != dom.NONE {
+            e.visit(q, after)
+            if after_below.len() > 0 { e.visit_below(d, q, after_below) }
+            q = next_element(d, q)
+        }
+    }
+    if around.len() > 0 && d.nodes[n.to_u64()].parent != dom.NONE { e.visit_below(d, d.nodes[n.to_u64()].parent, around) }
+    below.clear()
+    after.clear()
+    after_below.clear()
+    around.clear()
+    e.below = move below
+    e.after = move after
+    e.after_below = move after_below
+    e.around = move around
+}
+
+/// Whether anybody wants to know when an element matches other rules: itself, or a copy of it that can be visible while
+/// it is hidden, as icons usually are.
+fn Engine.needs_rules(e: Engine, n: u32) -> bool { e.entries[n.to_u64()].styled || e.entries[n.to_u64()].copied }
+
+fn Engine.visit(mut e: Engine, n: u32, subjects: Vec<u32>) {
+    if !e.needs_rules(n) || e.entries[n.to_u64()].todo & TODO_RULES != 0 { return }
+    for s in subjects { if could_be(e.sheet.selectors, e.entries, n, s, []) { e.queue(n, TODO_RULES); return } }
+}
+
+fn Engine.visit_below(mut e: Engine, d: dom.Doc, top: u32, subjects: Vec<u32>) {
+    let x = d.nodes[top.to_u64()].first
+    while x != dom.NONE {
+        let element = d.nodes[x.to_u64()].kind is .Element
+        if element { e.visit(x, subjects) }
+        // Nothing below an element that isn't displayed has a style.
+        x = next_in(d, top, x, element && (e.entries[x.to_u64()].styled || e.copies.len() > 0))
+    }
+}

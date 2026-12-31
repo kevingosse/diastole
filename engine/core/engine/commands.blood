@@ -1,0 +1,484 @@
+/// Carries out what a script wrote. The numbers are those of engine/include/dia_script.h.
+namespace engine
+
+const C_ELEMENT: u32 = 1
+const C_TEXT: u32 = 2
+const C_MOVE: u32 = 3
+const C_REMOVE: u32 = 4
+const C_SET: u32 = 5
+const C_UNSET: u32 = 6
+const C_DATA: u32 = 7
+const C_WANTS: u32 = 8
+const C_OBSERVE: u32 = 9
+const C_ANIMATE: u32 = 10
+const C_CANCEL: u32 = 11
+const C_FINISH_ALL: u32 = 12
+const C_SCROLL: u32 = 13
+const C_REVEAL: u32 = 14
+const C_FOCUS: u32 = 15
+const C_BLUR: u32 = 16
+const C_SELECT: u32 = 17
+const C_CAPTURE: u32 = 18
+const C_CANVAS: u32 = 19
+const C_ANSWER: u32 = 20
+
+/// More nodes than this are a mistake in the script.
+const MOST_NODES: u32 = 1000000
+
+@inline fn next(words: [u32], mut at: u64) -> u32 {
+    let v = if at < words.len { words[at] } else { 0 }
+    at += 1
+    v
+}
+@inline fn next_f32(words: [u32], mut at: u64) -> f32 { std.f32.from_bits(next(words, mut at)) }
+fn next_text(words: [u32], text: str, mut at: u64) -> str {
+    let from = next(words, mut at).to_u64()
+    let to = from + next(words, mut at).to_u64()
+    if to > text.len() || !text.is_char_boundary(from) || !text.is_char_boundary(to) { return "" }
+    text[from..to].clone()
+}
+
+pub fn Engine.apply(mut e: Engine, words: [u32], text: str) needs { dom.Text, paint.Atlas } {
+    e.carry_out(words, text)
+    e.catch_up()
+}
+
+fn Engine.carry_out(mut e: Engine, words: [u32], text: str) needs { dom.Text, paint.Atlas } {
+    let at: u64 = 0
+    while at < words.len {
+        let op = next(words, mut at)
+        let name = next(words, mut at)
+        match op {
+            C_ELEMENT => {
+                let parent = next(words, mut at)
+                let before = next(words, mut at)
+                let tag = next_text(words, text, mut at)
+                e.create(name, parent, before, dom.Node { kind: .Element, tag: move tag })
+            }
+            C_TEXT => {
+                let parent = next(words, mut at)
+                let before = next(words, mut at)
+                let said = next_text(words, text, mut at)
+                e.create(name, parent, before, dom.Node { kind: .Text, text: move said })
+            }
+            C_MOVE => {
+                let parent = next(words, mut at)
+                let before = next(words, mut at)
+                e.place(e.node(name), e.node(parent), e.node(before))
+            }
+            C_REMOVE => e.remove(e.node(name))
+            C_SET => {
+                let key = next_text(words, text, mut at)
+                let value = next_text(words, text, mut at)
+                let n = e.node(name)
+                if n != dom.NONE { e.set(n, key, value) }
+            }
+            C_UNSET => {
+                let key = next_text(words, text, mut at)
+                let n = e.node(name)
+                if n != dom.NONE { e.unset(n, key) }
+            }
+            C_DATA => {
+                let said = next_text(words, text, mut at)
+                let n = e.node(name)
+                if n != dom.NONE {
+                    e.doc.nodes[n.to_u64()].text = move said
+                    e.mark(n, dom.DIRTY_LAYOUT)
+                    e.note_copies(e.doc.nodes[n.to_u64()].parent)
+                }
+            }
+            C_WANTS => e.wants = name
+            C_OBSERVE => {
+                let n = e.node(name)
+                let known = n == dom.NONE
+                for o in e.observed { if o.node == n { known = true } }
+                if !known {
+                    e.observed.push(Observed { node: n })
+                    e.unpainted = true
+                }
+            }
+            C_ANIMATE => {
+                let number = next(words, mut at)
+                let low = next(words, mut at).to_u64()
+                let start = std.f64.from_bits(low | (next(words, mut at).to_u64() << 32))
+                let duration = next_f32(words, mut at).to_f64()
+                let frames: Vec<str> = []
+                for _ in 0..next(words, mut at) { if at < words.len { frames.push(next_text(words, text, mut at)) } }
+                let n = e.node(name)
+                if n != dom.NONE {
+                    let id = e.styles.animate(n, css.Keyframes { start: start / 1000.0, duration: duration / 1000.0, frames: move frames })
+                    let _ = e.animations.insert(number, id)
+                    e.unsettled = true
+                }
+            }
+            C_CANCEL => {
+                let number = next(words, mut at)
+                if e.animations.remove(number) is .Some(id) {
+                    e.styles.cancel(id)
+                    e.unsettled = true
+                }
+            }
+            C_FINISH_ALL => {
+                // This one has no node.
+                at -= 1
+                e.styles.finish_all()
+                e.unsettled = true
+            }
+            C_SCROLL => {
+                let x = next_f32(words, mut at)
+                let y = next_f32(words, mut at)
+                let smooth = next(words, mut at)
+                let n = e.node(name)
+                if n != dom.NONE {
+                    // The size of a list that was just filled is only known after layout.
+                    e.settle()
+                    e.scroll_to(n, x, y, e.is_smooth(n, smooth))
+                }
+            }
+            C_REVEAL => {
+                let how = next(words, mut at)
+                let smooth = next(words, mut at)
+                let n = e.node(name)
+                if n != dom.NONE {
+                    e.settle()
+                    e.reveal(n, how, smooth)
+                }
+            }
+            C_FOCUS => {
+                let still = next(words, mut at) != 0
+                let n = e.node(name)
+                // It may have been created just now.
+                if n != dom.NONE { e.settle() }
+                if n != dom.NONE && can_focus(e.doc, n, false) {
+                    e.set_focus(n, e.by_keyboard || e.doc.nodes[n.to_u64()].is_text_field())
+                    if !still {
+                        e.settle()
+                        e.reveal(n, NEAREST, 0)
+                    }
+                }
+            }
+            C_BLUR => { if e.focus.node != dom.NONE && e.focus.node == e.node(name) { e.set_focus(dom.NONE, false) } }
+            C_SELECT => {
+                let start = next(words, mut at).cast_signed()
+                let end = next(words, mut at).cast_signed()
+                e.select(e.node(name), start, end)
+            }
+            C_CAPTURE => e.pointer.captured = e.node(name)
+            C_CANVAS => {
+                let count = next(words, mut at).to_u64()
+                let from = next(words, mut at)
+                let length = next(words, mut at).to_u64()
+                let end = std.num.min(at + count, words.len)
+                let n = e.node(name)
+                let to = from.to_u64() + length
+                if n != dom.NONE && to <= text.len() && text.is_char_boundary(from.to_u64()) && text.is_char_boundary(to) {
+                    if e.painter.set_canvas(mut e.doc, n, words[at..end], text[from.to_u64()..to].clone()) { e.unpainted = true }
+                }
+                at = end
+            }
+            C_ANSWER => e.answered(name, next(words, mut at) != 0)
+            // Whatever follows can't be read any more.
+            _ => return
+        }
+    }
+}
+
+fn role_of(tag: str, parent: dom.Role) -> dom.Role {
+    if parent is .Svg | .SvgChild { return .SvgChild }
+    match tag { "br" => .Break, "button" | "select" => .Button, "input" => .Input, "textarea" => .TextArea, "img" => .Image, "canvas" => .Canvas, "svg" => .Svg, _ => .Plain }
+}
+
+fn Engine.create(mut e: Engine, name: u32, parent: u32, before: u32, move node: dom.Node) {
+    let p = e.node(parent)
+    if p == dom.NONE || name > MOST_NODES || e.node(name) != dom.NONE { return }
+    if node.kind is .Element {
+        node.role = role_of(node.tag, e.doc.nodes[p.to_u64()].role)
+        if node.role is .Input | .TextArea { node.state = dom.EMPTY_VALUE }
+    }
+    let n = e.doc.add(move node)
+    while e.nodes.len() <= name.to_u64() { e.nodes.push(0) }
+    while e.names.len() < e.doc.nodes.len() { e.names.push(0) }
+    e.nodes[name.to_u64()] = n
+    e.names[n.to_u64()] = name
+    if e.doc.nodes[n.to_u64()].role is .SvgChild && e.doc.nodes[n.to_u64()].tag == "use" { e.uses.push(Use { node: n }) }
+    e.place(n, p, e.node(before))
+}
+
+fn Engine.place(mut e: Engine, n: u32, parent: u32, before: u32) {
+    if n == dom.NONE || parent == dom.NONE || n == dom.ROOT { return }
+    // Not into itself.
+    let up = parent
+    while up != dom.NONE {
+        if up == n { return }
+        up = e.doc.nodes[up.to_u64()].parent
+    }
+    let next = if before != dom.NONE && e.doc.nodes[before.to_u64()].parent == parent { before } else { dom.NONE }
+    if next == dom.NONE {
+        // ::after stays last.
+        let last = e.doc.nodes[parent.to_u64()].last
+        while last != dom.NONE && e.doc.nodes[last.to_u64()].kind is .Pseudo && e.doc.nodes[last.to_u64()].tag != "before" {
+            next = last
+            last = e.doc.nodes[last.to_u64()].prev
+        }
+        if next == n { next = e.doc.nodes[n.to_u64()].next }
+    }
+    e.shapes_changed(n)
+    e.doc.insert(parent, n, next)
+    e.unsettled = true
+    e.shapes_changed(n)
+    e.note_copies(n)
+    if e.has_unusable { e.update_usable(n) }
+}
+
+/// A shape came, went or moved to another place among its siblings. No style or box says so to the painter.
+fn Engine.shapes_changed(mut e: Engine, n: u32) {
+    let parent = e.doc.nodes[n.to_u64()].parent
+    if parent != dom.NONE && e.doc.nodes[n.to_u64()].role is .SvgChild { e.mark(parent, dom.DIRTY_PAINT) }
+}
+
+fn Engine.remove(mut e: Engine, top: u32) {
+    if top == dom.NONE || top == dom.ROOT { return }
+    let all: Vec<u32> = [top]
+    let i: u64 = 0
+    while i < all.len() {
+        let c = e.doc.nodes[all[i].to_u64()].first
+        while c != dom.NONE {
+            all.push(c)
+            c = e.doc.nodes[c.to_u64()].next
+        }
+        i += 1
+    }
+    // From the innermost outwards: hover and focus move to the parent each time.
+    for k in 0..all.len() { e.forget(all[all.len() - 1 - k]) }
+    e.shapes_changed(top)
+    e.doc.detach(top)
+    e.doc.drop_tree(top)
+    e.unsettled = true
+}
+
+/// Clears everything that refers to a node which is about to go.
+fn Engine.forget(mut e: Engine, n: u32) {
+    if n.to_u64() < e.names.len() && e.names[n.to_u64()] != 0 {
+        e.nodes[e.names[n.to_u64()].to_u64()] = 0
+        e.names[n.to_u64()] = 0
+    }
+    e.painter.forget(n)
+    e.note_copies(n)
+    for i in 0..e.uses.len() {
+        if e.uses[i].node == n {
+            let _ = e.uses.swap_remove(i) ?? Use {}
+            break
+        }
+    }
+    let parent = e.doc.nodes[n.to_u64()].parent
+    if e.pointer.over == n { e.pointer.over = parent }
+    if e.pointer.pressed == n { e.pointer.pressed = parent }
+    if e.pointer.captured == n { e.pointer.captured = dom.NONE }
+    if e.pointer.drag.node == n { e.pointer.drag = Drag {} }
+    if e.focus.node == n {
+        e.move_state(n, dom.NONE, dom.FOCUS_WITHIN)
+        e.focus = FocusState {}
+    }
+    for i in 0..e.pending.len() { if e.pending[i].node == n { e.pending[i].node = dom.NONE } }
+    for i in 0..e.scrolled.len() {
+        if e.scrolled[i] == n {
+            let _ = e.scrolled.swap_remove(i) ?? 0
+            break
+        }
+    }
+    for i in 0..e.observed.len() {
+        if e.observed[i].node == n {
+            let _ = e.observed.swap_remove(i) ?? Observed {}
+            break
+        }
+    }
+    for i in 0..e.scrolls.len() {
+        if e.scrolls[i].node == n {
+            let _ = e.scrolls.swap_remove(i) ?? Scrolling {}
+            break
+        }
+    }
+}
+
+// ---------------------------------------------------------------- attributes
+
+/// Attributes that only say where a shape is. No style depends on them.
+fn is_geometry(name: str) -> bool {
+    name is "d" | "x" | "y" | "cx" | "cy" | "r" | "rx" | "ry" | "x1" | "y1" | "x2" | "y2" | "points" | "viewBox" | "offset" | "dx" | "dy" | "width" | "height" | "gradientTransform" | "href"
+}
+
+fn Engine.set(mut e: Engine, n: u32, name: str, value: str) needs { paint.Atlas } {
+    let at = n.to_u64()
+    let role = e.doc.nodes[at].role
+    e.note_copies(n)
+    match name {
+        "class" => {
+            e.doc.nodes[at].classes.clear()
+            for word in words_of(value) { e.doc.nodes[at].classes.push(word.clone()) }
+            e.mark(n, dom.DIRTY_STYLE)
+            return
+        }
+        "style" => {
+            e.doc.nodes[at].inline = value.clone()
+            e.mark(n, dom.DIRTY_STYLE)
+            return
+        }
+        "id" => {
+            e.doc.nodes[at].id = value.clone()
+            e.mark(n, dom.DIRTY_STYLE)
+            return
+        }
+        "value" => {
+            if role is .Input | .TextArea {
+                e.set_value(n, value)
+                return
+            }
+        }
+        "checked" => {
+            e.set_state(n, dom.CHECKED, true)
+            return
+        }
+        "indeterminate" => e.set_state(n, dom.INDETERMINATE, true)
+        _ => {}
+    }
+    set_attr(mut e.doc.nodes[at], name, value)
+    if name is "disabled" | "inert" {
+        if name == "inert" || e.doc.nodes[at].tag == "fieldset" { e.has_unusable = true }
+        e.update_usable(n)
+    }
+    e.attribute_changed(n, name)
+}
+
+fn Engine.unset(mut e: Engine, n: u32, name: str) needs { paint.Atlas } {
+    let at = n.to_u64()
+    e.note_copies(n)
+    match name {
+        "class" => e.doc.nodes[at].classes.clear()
+        "style" => e.doc.nodes[at].inline = ""
+        "id" => e.doc.nodes[at].id = ""
+        "value" => e.set_value(n, "")
+        "checked" => e.set_state(n, dom.CHECKED, false)
+        "indeterminate" => e.set_state(n, dom.INDETERMINATE, false)
+        _ => {}
+    }
+    for i in 0..e.doc.nodes[at].attrs.len() {
+        if e.doc.nodes[at].attrs[i].name == name {
+            let _ = e.doc.nodes[at].attrs.remove(i) ?? dom.Attr { name: "", value: "" }
+            break
+        }
+    }
+    if name is "disabled" | "inert" { e.update_usable(n) }
+    e.attribute_changed(n, name)
+}
+
+fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        while i < text.len() && std.text.byte(text, i) <= ' ' { i += 1 }
+        let from = i
+        while i < text.len() && std.text.byte(text, i) > ' ' { i += 1 }
+        if i > from { out.push(text[from..i].clone()) }
+    }
+    out
+}
+
+fn set_attr(mut node: dom.Node, name: str, value: str) {
+    for i in 0..node.attrs.len() {
+        if node.attrs[i].name == name {
+            node.attrs[i].value = value.clone()
+            return
+        }
+    }
+    node.attrs.push(dom.Attr { name: name.clone(), value: value.clone() })
+}
+
+fn Engine.attribute_changed(mut e: Engine, n: u32, name: str) needs { paint.Atlas } {
+    let at = n.to_u64()
+    match e.doc.nodes[at].role {
+        .Image => {
+            if name == "src" {
+                let src = (e.doc.nodes[at].attr("src") ?? "").clone()
+                let picture = paint.Atlas.image(src)
+                e.doc.nodes[at].natural_w = picture.w
+                e.doc.nodes[at].natural_h = picture.h
+                e.mark(n, dom.DIRTY_LAYOUT | dom.DIRTY_PAINT)
+            }
+        }
+        .Canvas | .Svg => {
+            if name == "width" || name == "height" || name == "viewBox" {
+                e.doc.nodes[at].natural_w = px_of(e.doc.nodes[at], "width")
+                e.doc.nodes[at].natural_h = px_of(e.doc.nodes[at], "height")
+                e.mark(n, dom.DIRTY_LAYOUT | dom.DIRTY_PAINT)
+            }
+        }
+        .Input => { if name == "type" { e.mark(n, dom.DIRTY_LAYOUT | dom.DIRTY_PAINT) } }
+        .SvgChild => {
+            e.mark(n, if is_geometry(name) { dom.DIRTY_PAINT } else { dom.DIRTY_STYLE | dom.DIRTY_PAINT })
+            return
+        }
+        _ => {}
+    }
+    e.mark(n, dom.DIRTY_STYLE)
+}
+
+/// A size attribute in px, 0 when it's missing or a percentage.
+fn px_of(node: dom.Node, name: str) -> f32 {
+    let text = node.attr(name) ?? return 0.0
+    if text.ends_with("%") { return 0.0 }
+    let value = (std.num.parse_f64(std.text.strip_suffix(text, "px") ?? text.clone()) ?? 0.0).to_f32()
+    if value > 0.0 { value } else { 0.0 }
+}
+
+/// Whether an element can't be used, because of itself or of a fieldset around it. What is in the fieldset's legend can.
+fn is_off(d: dom.Doc, n: u32) -> bool {
+    let node = d.nodes[n.to_u64()]
+    if node.attr("disabled").is_some() { return true }
+    if !(node.tag is "button" | "input" | "select" | "textarea" | "fieldset") { return false }
+    let at = n
+    let up = node.parent
+    while up != dom.NONE {
+        let around = d.nodes[up.to_u64()]
+        if around.tag == "fieldset" && around.attr("disabled").is_some() {
+            let legend = around.first
+            while legend != dom.NONE && d.nodes[legend.to_u64()].tag != "legend" { legend = d.nodes[legend.to_u64()].next }
+            if legend != at { return true }
+        }
+        at = up
+        up = around.parent
+    }
+    false
+}
+
+/// Finds out again what can be used in `top`, itself included.
+fn Engine.update_usable(mut e: Engine, top: u32) {
+    let all: Vec<u32> = [top]
+    let i: u64 = 0
+    while i < all.len() {
+        let n = all[i]
+        if e.doc.nodes[n.to_u64()].kind is .Element {
+            e.set_state(n, dom.DISABLED, is_off(e.doc, n))
+            // Parents come before their children.
+            let up = e.doc.nodes[n.to_u64()].parent
+            let inert = e.doc.nodes[n.to_u64()].attr("inert").is_some() || up != dom.NONE && e.doc.nodes[up.to_u64()].state & dom.INERT != 0
+            let old = e.doc.nodes[n.to_u64()].state
+            e.doc.nodes[n.to_u64()].state = if inert { old | dom.INERT } else { old & ~dom.INERT }
+        }
+        let c = e.doc.nodes[n.to_u64()].first
+        while c != dom.NONE {
+            all.push(c)
+            c = e.doc.nodes[c.to_u64()].next
+        }
+        i += 1
+    }
+}
+
+fn Engine.set_state(mut e: Engine, n: u32, bit: u32, on: bool) {
+    let old = e.doc.nodes[n.to_u64()].state
+    let new = if on { old | bit } else { old & ~bit }
+    if new == old { return }
+    e.doc.nodes[n.to_u64()].state = new
+    // What the browser draws changes its colours, whether any rule says so or not.
+    let native = e.doc.nodes[n.to_u64()].role is .Input | .Button | .TextArea && e.doc.styles[n.to_u64()].native_look
+    e.mark(n, if native { dom.DIRTY_STYLE | dom.DIRTY_PAINT } else { dom.DIRTY_STYLE })
+}

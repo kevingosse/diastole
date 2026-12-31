@@ -1,0 +1,725 @@
+/// Moves styles over time: transitions, CSS animations and `animate` calls (web-animations).
+///
+/// An element that something moves on has a `Mover`. Its style without any motion is the base style: that's where
+/// transitions go to, and what's left when everything is over.
+namespace css
+
+/// What element.animate() gets from Svelte's transitions: keyframes at equal distances, linear, the last one kept until
+/// it's cancelled. Times are seconds on the clock of `Engine.update`.
+pub struct Keyframes { pub start: f64 = 0.0, pub duration: f64 = 0.0, pub frames: Vec<str> = [] }
+
+@derive(Copy, Eq, Show) pub enum MotionKind { Start, Iteration, End }
+
+/// Something that began, repeated or ended, for animationstart, transitionend and so on.
+pub struct Motion {
+    pub kind: MotionKind = .Start, pub transition: bool = false, pub node: u32 = 0
+    /// Name of the animation, or the property of the transition.
+    pub name: str = ""
+    pub elapsed: f64 = 0.0
+}
+
+/// A call of `animate`. `frames` is an index into `Engine.frames`.
+@derive(Copy) struct Call {
+    id: u32, node: u32, start: f64, duration: f64, frames: u32
+    ended: bool = false
+    /// The last update before it.
+    round: u32 = 0
+}
+
+/// `New` is before anybody looked.
+@derive(Copy, Eq) enum Phase { New, Before, Active, After }
+
+/// A CSS animation or a call of `animate`.
+@derive(Copy) struct Play {
+    /// Index into `Engine.frames`.
+    frames: u32 = 0
+    /// Id of the call, or 0.
+    call: u32 = 0
+    start: f64 = 0.0
+    /// Paused. `start` is the time it stands at then.
+    held: bool = false
+    delay: f64 = 0.0, duration: f64 = 0.0, count: f64 = 1.0, ease: u32 = 0
+    direction: Direction = .Normal, fill: Fill = .None, composite: Composite = .Replace
+    phase: Phase = .New, turn: f64 = 0.0
+    /// Where in the keyframes it is. .None: it has no effect.
+    part: Option<f64> = .None
+}
+
+/// Everything that moves on one element.
+struct Mover {
+    node: u32 = 0
+    /// Styles in `Engine.stock`, or 0. The base style, only there while something changes it.
+    base: u32 = 0
+    /// Where transitions started, and where they would have if they hadn't turned around in the middle.
+    from: u32 = 0, adjusted: u32 = 0
+    runs: Vec<Run> = [], plays: Vec<Play> = []
+    /// The properties that didn't have their base value in the last frame.
+    affected: Set = Set {}
+    /// Custom properties in motion, and the base values of those that could be.
+    names: Vec<Named> = [], seen: Vec<Named> = []
+    /// What the keyframes depend on: `USED_*` bits, and custom properties as `name % 256`.
+    used: u32 = 0, uses: Set = Set {}
+    /// It will look different in a later frame.
+    running: bool = false
+    /// It's in `Engine.active`.
+    listed: bool = false
+}
+
+/// As long as one of these is in motion the element holds the absolute and fixed boxes inside, or is a layer of its own.
+const LIFTING: Set = set_of([Prop.Transform, .Translate, .Rotate, .Scale, .Filter, .BackdropFilter, .Perspective])
+const LAYERING: Set = set_of([Prop.Opacity, .ClipPath, .MaskImage, .MixBlendMode])
+const EDGE_WIDTHS: Set = set_of([Prop.BorderTopWidth, .BorderRightWidth, .BorderBottomWidth, .BorderLeftWidth, .OutlineWidth])
+
+// Interface
+
+/// Like element.animate(). Returns an id for `cancel` and `finished`.
+pub fn Engine.animate(mut e: Engine, node: u32, move a: Keyframes) -> u32 {
+    e.last_call = e.last_call.wrapping_add(1)
+    let frames = e.read_frames(a.frames)
+    e.calls.push(Call { id: e.last_call, node, start: a.start, duration: std.f64.max(a.duration, 0.0), frames, round: e.matcher.round })
+    e.asked.push(node)
+    e.last_call
+}
+
+/// Takes back what `animate` did.
+pub fn Engine.cancel(mut e: Engine, id: u32) {
+    for i in 0..e.calls.len() {
+        if e.calls[i].id != id { continue }
+        e.asked.push(e.calls[i].node)
+        e.end_call(i)
+        return
+    }
+}
+
+/// Every animation, transition and `animate` call that has an end jumps to it in the next update, also those that start
+/// in it. For when a new version of a UI takes over: nothing should fade in a second time.
+pub fn Engine.finish_all(mut e: Engine) { e.finishing = true }
+
+// Keeping track
+
+/// Removes entry `i`, which has to be there.
+fn drop_at<T: std.Storable>(mut list: Vec<T>, i: u64) { try { let _ = list.remove(i)? } catch { std.NotFound { .. } => {} } }
+
+priv fn Engine.end_call(mut e: Engine, i: u64) {
+    let c = e.calls[i]
+    // Nothing may look at its keyframes any more.
+    if c.node.to_u64() < e.entries.len() {
+        let m = e.entries[c.node.to_u64()].motion.to_u64()
+        if m != 0 { for k in 0..e.movers[m].plays.len() { if e.movers[m].plays[k].call == c.id { drop_at(mut e.movers[m].plays, k); break } } }
+    }
+    e.drop_frames(c.frames)
+    drop_at(mut e.calls, i)
+}
+
+fn Engine.mover_of(mut e: Engine, n: u32) -> u64 {
+    let m = e.entries[n.to_u64()].motion
+    if m != 0 { return m.to_u64() }
+    if e.free_movers.try_pop() is .Some(k) { m = k } else {
+        e.movers.push(Mover {})
+        m = e.movers.len().to_u32() - 1
+    }
+    e.movers[m.to_u64()].node = n
+    e.entries[n.to_u64()].motion = m
+    m.to_u64()
+}
+
+/// Forgets everything that moves on an element.
+fn Engine.free_mover(mut e: Engine, n: u32) {
+    let m = e.entries[n.to_u64()].motion.to_u64()
+    if m == 0 { return }
+    e.entries[n.to_u64()].motion = 0
+    for i in [e.movers[m].base, e.movers[m].from, e.movers[m].adjusted] { if i != 0 { e.free_stock.push(i) } }
+    e.movers[m].node = 0
+    e.movers[m].base = 0
+    e.movers[m].from = 0
+    e.movers[m].adjusted = 0
+    e.movers[m].runs.clear()
+    e.movers[m].plays.clear()
+    e.movers[m].names.clear()
+    e.movers[m].seen.clear()
+    e.movers[m].affected = Set {}
+    e.movers[m].used = 0
+    e.movers[m].uses = Set {}
+    e.movers[m].running = false
+    e.free_movers.push(m.to_u32())
+}
+
+/// Gives back what a mover doesn't need any more.
+priv fn Engine.leave(mut e: Engine, n: u32, m: u64) {
+    if e.movers[m].runs.len() == 0 {
+        for i in [e.movers[m].from, e.movers[m].adjusted] { if i != 0 { e.free_stock.push(i) } }
+        e.movers[m].from = 0
+        e.movers[m].adjusted = 0
+    }
+    if e.movers[m].affected.is_empty() && e.movers[m].names.len() == 0 && e.movers[m].base != 0 {
+        e.free_stock.push(e.movers[m].base)
+        e.movers[m].base = 0
+    }
+    if e.movers[m].runs.len() == 0 && e.movers[m].plays.len() == 0 && e.movers[m].seen.len() == 0 && e.movers[m].base == 0 { e.free_mover(n) }
+}
+
+/// The number of a style to keep something in.
+fn Engine.take_stock(mut e: Engine) -> u32 {
+    if e.free_stock.try_pop() is .Some(i) {
+        e.stock[i.to_u64()].exprs.clear()
+        return i
+    }
+    e.stock.push(dom.Style {})
+    e.stock.len().to_u32() - 1
+}
+
+/// Copies every property, and what `write_bars` made of them.
+fn fill_style(from: dom.Style, mut to: dom.Style) {
+    to.exprs.clear()
+    let all = STYLED
+    while all.pull() is .Some(prop) { copy(prop, from, mut to) }
+    to.scrollbar_standard = from.scrollbar_standard
+    to.scrollbar_w = from.scrollbar_w
+    to.scrollbar_h = from.scrollbar_h
+}
+
+/// Copying lengths with min() or max() in them one by one leaves old expressions behind. This many are fine.
+const LOOSE_EXPRS: u64 = 100
+
+/// Throws away the unused expressions of a style in stock.
+fn Engine.tidy(mut e: Engine, i: u64) {
+    if e.stock[i].exprs.len() < LOOSE_EXPRS { return }
+    fill_style(e.stock[i], mut e.spare_style)
+    std.mem.swap(mut e.stock[i], mut e.spare_style)
+}
+
+/// The same for the style of a node.
+fn Engine.tidy_node(mut e: Engine, mut d: dom.Doc, at: u64) {
+    if d.styles[at].exprs.len() < LOOSE_EXPRS { return }
+    fill_style(d.styles[at], mut e.spare_style)
+    std.mem.swap(mut d.styles[at], mut e.spare_style)
+}
+
+/// Makes as many background or mask layers as `like` has, for properties that only fill them in.
+fn room(prop: Prop, like: dom.Style, mut out: dom.Style) {
+    match prop {
+        .BackgroundPositionX | .BackgroundPositionY | .BackgroundSize | .BackgroundRepeat | .BackgroundOrigin | .BackgroundClip | .BackgroundBlendMode => {
+            out.backgrounds.truncate(like.backgrounds.len())
+            while out.backgrounds.len() < like.backgrounds.len() { out.backgrounds.push(bare_layer(false)) }
+        }
+        .MaskPositionX | .MaskPositionY | .MaskSize | .MaskRepeat | .MaskOrigin | .MaskClip | .MaskComposite => {
+            out.masks.truncate(like.masks.len())
+            while out.masks.len() < like.masks.len() { out.masks.push(bare_layer(true)) }
+        }
+        _ => {}
+    }
+}
+
+/// Copies a property into a style that may have another number of layers.
+fn put(prop: Prop, from: dom.Style, mut to: dom.Style) {
+    room(prop, from, mut to)
+    copy(prop, from, mut to)
+}
+
+/// Tells about a start, a repetition or an end.
+priv fn Engine.tell(mut e: Engine, kind: MotionKind, m: u64, transition: bool, elapsed: f64, prop: Prop, custom: u32, frames: u32) {
+    let x = e.spare_motions.try_pop() ?? Motion {}
+    x.kind = kind
+    x.transition = transition
+    x.node = e.movers[m].node
+    x.elapsed = elapsed
+    x.name.clear()
+    if !transition { x.name.push(e.sheet.keyframes[frames.to_u64() - 1].title) }
+    else if custom != 0 { x.name.push(e.sheet.names.text(custom)) }
+    else { push_name(prop, mut x.name) }
+    e.motions.push(move x)
+}
+
+/// Appends the CSS name of a property.
+priv fn push_name(prop: Prop, mut out: str) {
+    let name: [u8] = prop.name()
+    for b in name { out.push_byte(if b == '_' { '-' } else { b }) }
+}
+
+/// Keeps the last update's `motions`, so that the next ones need no memory.
+fn Engine.recycle_motions(mut e: Engine) {
+    while e.motions.try_pop() is .Some(x) { if e.spare_motions.len() < 200 { e.spare_motions.push(move x) } }
+}
+
+// Time
+
+/// Seconds. Sums of times are never exact, and an end shouldn't come a frame late because of it.
+const TIME_ERROR: f64 = 0.000001
+
+/// The duration of all iterations together.
+priv fn Play.active(q: Play) -> f64 { if q.duration <= 0.0 || q.count <= 0.0 { 0.0 } else { q.duration * q.count } }
+
+/// Where an animation is, `local` seconds after its start: the phase, the place in the keyframes, and the iteration.
+priv fn Play.place(q: Play, local: f64) -> (Phase, Option<f64>, f64) {
+    let active = q.active()
+    let end = std.f64.max(q.delay + active, 0.0)
+    let phase: Phase = if local < std.f64.clamp(q.delay, 0.0, end) - TIME_ERROR { .Before } else if local >= end - TIME_ERROR { .After } else { .Active }
+    if phase is .Before && !(q.fill is .Backwards | .Both) || phase is .After && !(q.fill is .Forwards | .Both) { return (phase, .None, 0.0) }
+    let time = std.f64.clamp(local - q.delay, 0.0, active)
+    let overall = if q.duration <= 0.0 { if phase is .Before { 0.0 } else { q.count } } else { time / q.duration }
+    if !std.f64.is_finite(overall) { overall = 0.0 }
+    let turn = std.f64.floor(overall)
+    let x = overall - turn
+    // The end of the last iteration, not the beginning of another one.
+    if x == 0.0 && !(phase is .Before) && time == active && q.count > 0.0 {
+        x = 1.0
+        turn -= 1.0
+    }
+    let odd = std.f64.rem_euclid(turn, 2.0) == 1.0
+    let back = match q.direction { .Normal => false, .Reverse => true, .Alternate => odd, .AlternateReverse => !odd }
+    (phase, .Some(if back { 1.0 - x } else { x }), turn)
+}
+
+/// Finds out where everything that moves on an element is now, and tells about starts and ends.
+priv fn Engine.advance(mut e: Engine, m: u64) {
+    let running = false
+    let i: u64 = 0
+    while i < e.movers[m].runs.len() {
+        let r = e.movers[m].runs[i]
+        let local = if e.finishing { r.duration } else { e.now - r.start - r.delay }
+        if local >= -TIME_ERROR && r.phase != Phase.Active {
+            r.phase = .Active
+            e.tell(.Start, m, true, std.f64.clamp(-r.delay, 0.0, r.duration), r.prop, r.custom, 0)
+        }
+        if local >= r.duration - TIME_ERROR {
+            e.tell(.End, m, true, r.duration, r.prop, r.custom, 0)
+            drop_at(mut e.movers[m].runs, i)
+            continue
+        }
+        r.part = if local > 0.0 { e.eases[r.ease.to_u64()].at(local / r.duration, false) } else { e.eases[r.ease.to_u64()].at(0.0, local < -TIME_ERROR) }
+        e.movers[m].runs[i] = r
+        running = true
+        i += 1
+    }
+    for k in 0..e.movers[m].plays.len() {
+        let q = e.movers[m].plays[k]
+        let active = q.active()
+        if e.finishing && std.f64.is_finite(active) && !(q.phase is .After) {
+            // A bit later, so that rounding can't put it before the end again.
+            q.start = e.now - std.f64.max(q.delay + active, 0.0) - 0.001
+            q.held = false
+        }
+        let (old_phase, old_turn) = (q.phase, q.turn)
+        let (phase, part, turn) = q.place(if q.held { q.start } else { e.now - q.start })
+        q.phase = phase
+        q.part = part
+        q.turn = turn
+        e.movers[m].plays[k] = q
+        if !q.held && !(phase is .After) { running = true }
+        if q.call != 0 { continue }
+        if !(old_phase is .Active | .After) && phase is .Active | .After { e.tell(.Start, m, false, std.f64.clamp(-q.delay, 0.0, active), .Color, 0, q.frames) }
+        if old_phase is .Active && phase is .Active && turn != old_turn { e.tell(.Iteration, m, false, turn * q.duration, .Color, 0, q.frames) }
+        if !(old_phase is .After) && phase is .After { e.tell(.End, m, false, active, .Color, 0, q.frames) }
+    }
+    e.movers[m].running = running
+    if running && !e.movers[m].listed {
+        e.movers[m].listed = true
+        e.active.push(m.to_u32())
+    }
+}
+
+/// The properties that animations have a say in right now.
+priv fn Engine.played(e: Engine, m: u64) -> Set {
+    let out = Set {}
+    for q in e.movers[m].plays { if q.part.is_some() { out = out.or(e.frames[q.frames.to_u64()].props) } }
+    out
+}
+
+// In each update
+
+/// Queues everything that moves, and lets go of what isn't in the document any more.
+fn Engine.queue_moving(mut e: Engine, d: dom.Doc) {
+    if d.edits != e.edits {
+        e.edits = d.edits
+        for m in 1..e.movers.len() {
+            let n = e.movers[m].node
+            if n != 0 && !is_connected(d, n) { e.release(d, n) }
+        }
+        let i: u64 = 0
+        while i < e.calls.len() { if e.calls[i].ended && d.nodes[e.calls[i].node.to_u64()].kind is .Free { e.end_call(i) } else { i += 1 } }
+    }
+    for i in 0..e.active.len() {
+        let n = e.movers[e.active[i].to_u64()].node
+        if n != 0 { e.queue(n, TODO_TICK) }
+    }
+    if e.finishing {
+        // Those that are paused have an end as well.
+        for m in 1..e.movers.len() { let n = e.movers[m].node; if n != 0 { e.queue(n, TODO_TICK) } }
+        for c in mut e.calls { c.start = std.f64.min(c.start, e.now - c.duration - 0.001) }
+    }
+    for i in 0..e.asked.len() {
+        let n = e.asked[i]
+        if n == 0 || n.to_u64() >= d.nodes.len() || !(d.nodes[n.to_u64()].kind is .Element) { continue }
+        e.entries[n.to_u64()].called = true
+        if e.entries[n.to_u64()].styled { e.queue(n, TODO_TICK) }
+    }
+    e.asked.clear()
+}
+
+priv fn is_connected(d: dom.Doc, n: u32) -> bool {
+    let at = n
+    while at != dom.NONE && at != dom.ROOT { at = d.nodes[at.to_u64()].parent }
+    at == dom.ROOT
+}
+
+/// After an update: notes which calls ended. True when a later frame will look different.
+fn Engine.look_ahead(mut e: Engine) -> bool {
+    let moving = false
+    for c in mut e.calls {
+        if c.ended { continue }
+        // Whoever called waits for the end, even if the element can't be seen.
+        if e.now >= c.start + c.duration - TIME_ERROR { c.ended = true; e.finished.push(c.id) } else { moving = true }
+    }
+    let i: u64 = 0
+    while i < e.active.len() {
+        let m = e.active[i].to_u64()
+        if e.movers[m].running && e.movers[m].node != 0 { i += 1; continue }
+        e.movers[m].listed = false
+        drop_at(mut e.active, i)
+    }
+    moving || e.active.len() > 0
+}
+
+/// A new node may have the number of an old one. What was called for that one doesn't concern it.
+fn Engine.sort_calls(mut e: Engine, n: u32) {
+    let i: u64 = 0
+    let any = false
+    while i < e.calls.len() {
+        if e.calls[i].node != n { i += 1; continue }
+        if e.calls[i].round != e.matcher.round.wrapping_sub(1) { e.end_call(i); continue }
+        any = true
+        i += 1
+    }
+    e.entries[n.to_u64()].called = any
+}
+
+// Animations
+
+/// Matches the animations of an element with those its rule set names. Known ones go on.
+priv fn Engine.change_plays(mut e: Engine, n: u32, s: u64) {
+    let at = n.to_u64()
+    let wanted = e.sets[s].extra.animations.names.len()
+    if wanted == 0 && (e.entries[at].motion == 0 || e.movers[e.entries[at].motion.to_u64()].plays.len() == 0) { return }
+    let m = e.mover_of(n)
+    std.mem.swap(mut e.movers[m].plays, mut e.spare_plays)
+    for i in 0..wanted {
+        let name = e.sets[s].extra.animations.names[i]
+        let frames: u32 = 0
+        for k in 0..e.sheet.keyframes.len() { if name != 0 && e.sheet.keyframes[k].name == name { frames = k.to_u32() + 1; break } }
+        if frames == 0 { continue }
+        // The first one with a name goes on as the first one, the second as the second.
+        let skip: u64 = 0
+        for j in 0..i { if e.sets[s].extra.animations.names[j] == name { skip += 1 } }
+        let q = Play { frames, start: e.now }
+        for old in e.spare_plays {
+            if old.call != 0 || old.frames != frames { continue }
+            if skip == 0 { q = old; break }
+            skip -= 1
+        }
+        let a = e.sets[s].extra.animations
+        q.delay = nth_of(a.delays, i, 0.0)
+        q.duration = nth_of(a.durations, i, 0.0)
+        q.count = nth_of(a.counts, i, 1.0)
+        q.direction = nth_of(a.directions, i, .Normal)
+        q.fill = nth_of(a.fills, i, .None)
+        q.composite = nth_of(a.composites, i, .Replace)
+        q.ease = if a.eases.len() == 0 { ease_id(mut e.eases, EASE) } else { ease_id(mut e.eases, a.eases[i % a.eases.len()]) }
+        if nth_of(a.paused, i, false) != q.held {
+            // From a point in time to the time that has passed since, or back.
+            q.start = e.now - q.start
+            q.held = !q.held
+        }
+        e.movers[m].plays.push(q)
+    }
+    for i in 0..e.spare_plays.len() { if e.spare_plays[i].call != 0 { e.movers[m].plays.push(e.spare_plays[i]) } }
+    e.spare_plays.clear()
+    e.note_dependencies(m)
+}
+
+/// Adds the calls for an element that are new. Those that were cancelled are already gone.
+priv fn Engine.change_calls(mut e: Engine, n: u32) {
+    let any = false
+    for i in 0..e.calls.len() {
+        let c = e.calls[i]
+        if c.node != n { continue }
+        any = true
+        let m = e.mover_of(n)
+        let known = false
+        for q in e.movers[m].plays { if q.call == c.id { known = true } }
+        if !known { e.movers[m].plays.push(Play { frames: c.frames, call: c.id, start: c.start, duration: c.duration, fill: .Forwards }) }
+    }
+    e.entries[n.to_u64()].called = any
+    let m = e.entries[n.to_u64()].motion.to_u64()
+    if m != 0 { e.note_dependencies(m) }
+}
+
+/// Collects what the keyframes on an element depend on.
+priv fn Engine.note_dependencies(mut e: Engine, m: u64) {
+    let used: u32 = 0
+    let uses = Set {}
+    for q in e.movers[m].plays {
+        used |= e.frames[q.frames.to_u64()].used
+        uses = uses.or(e.frames[q.frames.to_u64()].uses)
+    }
+    e.movers[m].used = used
+    e.movers[m].uses = uses
+}
+
+// Showing it
+
+/// After a rule set was computed for an element that something moves on, or could: starts and ends transitions and
+/// animations, and writes the style as it is now into the document. `shown`: it had none before, or wasn't displayed.
+/// `start_set`: the rule set it would have come from (@starting-style), or 0. Returns the inherited properties that changed.
+fn Engine.change_motion(mut e: Engine, mut d: dom.Doc, n: u32, c: Context, shown: bool, fresh: bool, start_set: u64, old_set: u64) -> Set needs { dom.Text } {
+    let at = n.to_u64()
+    let s = e.entries[at].set.to_u64()
+    let played = Set {}
+    if e.entries[at].motion != 0 {
+        let m = e.entries[at].motion.to_u64()
+        e.advance(m)
+        played = e.played(m)
+    }
+    if e.sets[s].style.display is .None && !e.lingers(d, n, s) {
+        e.free_mover(n)
+        return e.write_plain(mut d, n, s, c, fresh)
+    }
+    e.change_plays(n, s)
+    if e.entries[at].called { e.change_calls(n) }
+    if e.entries[at].motion != 0 {
+        let m = e.entries[at].motion.to_u64()
+        e.advance(m)
+        played = played.or(e.played(m))
+    }
+    // Containers get their size while the first frame of an element is still being made.
+    let new = shown || e.entries[at].born >= e.chain
+    e.start_transitions(d, n, s, if start_set != 0 { start_set } else { old_set }, start_set != 0, new, played)
+    if e.sheet.registered.len() > 0 { e.start_name_transitions(n, s, new) }
+    let m = e.entries[at].motion.to_u64()
+    if m == 0 { return e.write_plain(mut d, n, s, c, fresh) }
+    e.advance(m)
+    e.show(mut d, n, .Some(c), fresh)
+}
+
+/// A frame in which only time has changed for this element.
+fn Engine.tick(mut e: Engine, mut d: dom.Doc, n: u32) -> Set needs { dom.Text } {
+    if e.entries[n.to_u64()].called { e.change_calls(n) }
+    let m = e.entries[n.to_u64()].motion.to_u64()
+    if m == 0 { return Set {} }
+    e.advance(m)
+    e.show(mut d, n, .None, false)
+}
+
+/// Writes the style of an element with everything that moves on it. `c`: its base style is in its rule set, and may be
+/// another one than before.
+priv fn Engine.show(mut e: Engine, mut d: dom.Doc, n: u32, c: Option<Context>, fresh: bool) -> Set needs { dom.Text } {
+    let at = n.to_u64()
+    let m = e.entries[at].motion.to_u64()
+    let s = e.entries[at].set.to_u64()
+    e.facing = false
+    let affected = e.played(m).minus(e.sets[s].important)
+    // Everything that is going to move counts as well, even while it stands still.
+    let moving = Set {}
+    for r in e.movers[m].runs { if r.custom == 0 { moving.add(r.prop) } }
+    affected = affected.or(moving)
+    for q in e.movers[m].plays { if q.phase is .Before | .Active { moving = moving.or(e.frames[q.frames.to_u64()].props) } }
+    if moving.meets(LIFTING) { affected.add(.WillChange) }
+    if moving.meets(LAYERING) { affected.add(.Isolation) }
+    let names = e.find_names(d, n, m)
+
+    let base = e.movers[m].base.to_u64()
+    if base == 0 && (names || !affected.is_empty()) {
+        base = e.take_stock().to_u64()
+        e.movers[m].base = base.to_u32()
+        if c.is_none() { fill_style(d.styles[at], mut e.stock[base]) }
+    }
+    if base != 0 && c.is_some() { fill_style(e.sets[s].style, mut e.stock[base]) }
+
+    // Values that depend on something that moves on the same element have to be computed again.
+    let again = names && e.move_names(d, n, c.is_some())
+    let face = Context {}
+    // In the frame after the end as well.
+    let ever = affected.or(e.movers[m].affected)
+    if ever.holds(.Color) && !e.sets[s].current.is_empty() {
+        again = true
+        if affected.holds(.Color) {
+            e.evaluate(d, n, m, .Color)
+            face.color = .Some(e.mixed.text.color)
+        }
+    }
+    if ever.holds(.FontSize) && e.sets[s].used & USED_FONT != 0 {
+        again = true
+        if affected.holds(.FontSize) {
+            e.evaluate(d, n, m, .FontSize)
+            face.size = .Some(e.mixed.text.size)
+        }
+    }
+    if again {
+        let next = e.context(d, n)
+        next.color = face.color
+        next.size = face.size
+        e.compute_set(d, s, d.nodes[at].parent, next)
+    }
+
+    let lifted = has_effect(d.styles[at])
+    let dirt: u32 = 0
+    let moved = Set {}
+    if fresh {
+        d.styles[at] = e.sets[s].style.clone()
+        moved = INHERITED
+        dirt = dom.DIRTY_LAYOUT | dom.DIRTY_PAINT
+    } else if again || c.is_some() {
+        let different = e.differences(d.styles[at], s).minus(affected)
+        moved = different.and(INHERITED)
+        dirt = write_style(e.sets[s].style, mut d.styles[at], different)
+    } else {
+        let back = e.movers[m].affected.minus(affected)
+        while back.pull() is .Some(prop) {
+            if same(prop, e.stock[base], d.styles[at]) { continue }
+            dirt |= motion_dirt(prop)
+            if prop.inherited() { moved.add(prop) }
+            copy(prop, e.stock[base], mut d.styles[at])
+        }
+    }
+    e.movers[m].affected = affected
+    let rest = affected
+    while rest.pull() is .Some(prop) {
+        e.evaluate(d, n, m, prop)
+        if same(prop, e.mixed, d.styles[at]) { continue }
+        dirt |= motion_dirt(prop)
+        if prop.inherited() { moved.add(prop) }
+        copy(prop, e.mixed, mut d.styles[at])
+    }
+    if affected.meets(FONT) {
+        // Fonts come in whole weights: otherwise each frame would need another one.
+        let weight = d.styles[at].text.weight
+        d.styles[at].text.weight = weight.round()
+        let font = e.work.font(d.styles[at].text)
+        d.styles[at].text.weight = weight
+        if font != d.styles[at].text.font {
+            d.styles[at].text.font = font
+            moved.add(.FontFamily)
+            dirt |= dom.DIRTY_LAYOUT | dom.DIRTY_PAINT
+        }
+    }
+    e.tidy_node(mut d, at)
+    dirt = only_needed(dirt)
+    if has_effect(d.styles[at]) != lifted && !fresh && holds_placed_boxes(d, n) { dirt |= dom.DIRTY_LAYOUT }
+    e.stamp_style(d, n, if again || c.is_some() { e.sets[s].extra.under } else { e.entries[at].under }, mut moved, fresh)
+    e.mark(mut d, n, dirt)
+    e.leave(n, m)
+    moved
+}
+
+/// An element on a layer of its own is put together with the others in another way, but looks the same.
+priv fn motion_dirt(prop: Prop) -> u32 { if prop is .WillChange | .Isolation { dom.DIRTY_MOVE } else { prop.dirt() } }
+
+/// Puts the value a property has right now into `e.mixed`.
+priv fn Engine.evaluate(mut e: Engine, d: dom.Doc, n: u32, m: u64, prop: Prop) needs { dom.Text } {
+    e.mixed.exprs.clear()
+    if prop is .WillChange { e.mixed.will_change = true; return }
+    if prop is .Isolation { e.mixed.isolate = true; return }
+    let base = e.movers[m].base.to_u64()
+    let s = e.entries[n.to_u64()].set.to_u64()
+    let size = (d.boxes[n.to_u64()].w, d.boxes[n.to_u64()].h)
+    // What refers to the element's `color` moves along with it.
+    let under = e.sets[s].extra.under
+    let along = e.movers[m].affected.holds(.Color) && (e.sets[s].current.holds(prop) || prop is .Fill && under.fill_current || prop is .Stroke && under.stroke_current || prop is .TextShadow && under.shadow_current)
+    if along { put(prop, e.sets[s].style, mut e.mixed) } else { put(prop, e.stock[base], mut e.mixed) }
+    let played = false
+    if !e.sets[s].important.holds(prop) {
+        for i in 0..e.movers[m].plays.len() {
+            let q = e.movers[m].plays[i]
+            let .Some(x) = q.part else { continue }
+            if !e.frames[q.frames.to_u64()].props.holds(prop) { continue }
+            e.play_prop(d, n, q, prop, x, size)
+            played = true
+        }
+    }
+    // An animation wins over a transition of the same property.
+    if !played {
+        for i in 0..e.movers[m].runs.len() {
+            let r = e.movers[m].runs[i]
+            if r.custom != 0 || r.prop != prop { continue }
+            let from = e.movers[m].from.to_u64()
+            let way = Way { t: r.part.to_f32() }
+            if along || r.follows || may_lack_color(prop) {
+                let color = d.styles[n.to_u64()].text.color
+                e.high.exprs.clear()
+                put(prop, e.mixed, mut e.high)
+                tint(prop, mut e.high, color, true)
+                e.low.exprs.clear()
+                put(prop, e.stock[from], mut e.low)
+                if r.follows { tint(prop, mut e.low, color, false) }
+                let _ = blend(prop, e.low, e.high, way, size, mut e.mixed)
+                continue
+            }
+            e.mixed.exprs.clear()
+            let _ = blend(prop, e.stock[from], e.stock[base], way, size, mut e.mixed)
+        }
+    }
+    if EDGE_WIDTHS.holds(prop) { hide_edge(prop, d.styles[n.to_u64()], mut e.mixed) }
+    settle_edge(prop, e.work.p.env.pixel, mut e.mixed)
+}
+
+/// A border without a style has no width.
+priv fn hide_edge(prop: Prop, s: dom.Style, mut out: dom.Style) {
+    match prop {
+        .BorderTopWidth => { if s.border_top.style is .None { out.border_top.width = 0.0 } }
+        .BorderRightWidth => { if s.border_right.style is .None { out.border_right.width = 0.0 } }
+        .BorderBottomWidth => { if s.border_bottom.style is .None { out.border_bottom.width = 0.0 } }
+        .BorderLeftWidth => { if s.border_left.style is .None { out.border_left.width = 0.0 } }
+        _ => { if s.outline.style is .None { out.outline.width = 0.0 } }
+    }
+}
+
+/// Edges grow by whole device pixels.
+fn settle_edge(prop: Prop, pixel: f64, mut out: dom.Style) {
+    match prop {
+        .BorderTopWidth => { out.border_top.width = cut_to_pixels(out.border_top.width, pixel) }
+        .BorderRightWidth => { out.border_right.width = cut_to_pixels(out.border_right.width, pixel) }
+        .BorderBottomWidth => { out.border_bottom.width = cut_to_pixels(out.border_bottom.width, pixel) }
+        .BorderLeftWidth => { out.border_left.width = cut_to_pixels(out.border_left.width, pixel) }
+        .OutlineWidth => { out.outline.width = cut_to_pixels(out.outline.width, pixel) }
+        .OutlineOffset => { out.outline_offset = cut_to_pixels(out.outline_offset, pixel) }
+        _ => {}
+    }
+}
+
+/// Collects the custom properties in motion in `e.spare_names`. True when there are any, or were in the last frame.
+priv fn Engine.find_names(mut e: Engine, d: dom.Doc, n: u32, m: u64) -> bool {
+    e.spare_names.clear()
+    for i in 0..e.movers[m].runs.len() {
+        let r = e.movers[m].runs[i]
+        if r.custom == 0 { continue }
+        let syntax: Syntax = if registration(e.sheet.registered, r.custom) is .Some(k) { k.syntax } else { .Any }
+        e.spare_names.push(Named { name: r.custom, value: .Some(r.typed_now(syntax)) })
+    }
+    for i in 0..e.movers[m].plays.len() {
+        let q = e.movers[m].plays[i]
+        let .Some(x) = q.part else { continue }
+        for k in 0..e.frames[q.frames.to_u64()].names.len() {
+            let name = e.frames[q.frames.to_u64()].names[k]
+            let base: Option<Typed> = .None
+            for v in e.movers[m].seen { if v.name == name { base = v.value } }
+            let .Some(now) = e.play_name(d, n, q, name, x, base) else { continue }
+            let known = false
+            for v in mut e.spare_names { if v.name == name { v = now; known = true } }
+            if !known { e.spare_names.push(now) }
+        }
+    }
+    e.spare_names.len() > 0 || e.movers[m].names.len() > 0
+}
+
+/// Gives custom properties in motion their values for now. `rebuilt`: the element's variables were just made without
+/// them. True when its rule set depends on one that changed.
+priv fn Engine.move_names(mut e: Engine, d: dom.Doc, n: u32, rebuilt: bool) -> bool {
+    let at = n.to_u64()
+    let m = e.entries[at].motion.to_u64()
+    if !rebuilt && e.spare_names == e.movers[m].names { return false }
+    std.mem.swap(mut e.movers[m].names, mut e.spare_names)
+    let changed = Set {}
+    let below = Set {}
+    e.rebuild_vars(d, n, mut changed, mut below, true, true)
+    e.renamed_below = e.renamed_below.or(below)
+    changed.meets(e.uses_of(n))
+}

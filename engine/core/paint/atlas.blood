@@ -1,0 +1,50 @@
+namespace paint
+
+/// A rectangle in the glyph and mask texture, in texels. Same layout as `dia_slot` in dia_gpu.h.
+@derive(Copy, Eq, Show) @repr(C) pub struct Slot {
+    pub x: u16 = 0, pub y: u16 = 0, pub w: u16 = 0, pub h: u16 = 0
+    /// From the pen position to the bitmap's top left corner, in device pixels, y down.
+    pub left: i16 = 0, pub top: i16 = 0
+    /// 0: coverage. 1: colour, for emoji.
+    pub page: u16 = 0
+    /// 0: there is nothing to draw, for a space or when the texture is full.
+    pub valid: u16 = 0
+}
+
+/// Bitmaps on the GPU, supplied by the platform.
+pub service Atlas {
+    /// `size` is in device pixels per em. `quarter` is the pen's horizontal position inside a pixel, in quarters.
+    fn glyph(font: u32, id: u32, size: f32, quarter: u32) -> Slot
+    /// Adds the glyph's outline to `out`, at 1 px per em, y down.
+    fn outline(font: u32, id: u32, mut out: vector.Path) -> ()
+    /// With `keep` the slot lives until `generation` changes, otherwise only during this frame.
+    fn mask(w: u32, h: u32, coverage: [u8], keep: bool) -> Slot
+    /// The same for a line in pieces, which the graphics card draws.
+    fn line(w: u32, h: u32, pieces: [vector.Piece], keep: bool) -> Slot
+    /// Changes when all slots so far have become invalid.
+    fn generation() -> u32
+    /// The texture of an image in the UI's package (or a data URL) and its size in px. Texture 0 when there is none.
+    fn image(url: view str) -> Picture
+}
+
+/// The mask of a stroke. Large ones are left to the graphics card: then it only holds pieces.
+fn stroke_mask(p: vector.Path, s: vector.Stroke, m: dom.Affine, within: vector.Clip, mut out: vector.Mask) {
+    if !vector.stroke_in_pieces(p, s, m, within, mut out) { vector.stroke(p, s, m, within, mut out) }
+}
+fn store_mask(m: vector.Mask, keep: bool) -> Slot needs { Atlas } {
+    if m.pieces.len() != 0 { Atlas.line(m.w, m.h, m.pieces, keep) } else { Atlas.mask(m.w, m.h, m.coverage, keep) }
+}
+
+@derive(Copy, Eq, Show) pub struct Picture { pub texture: u32 = 0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+/// For tests: a glyph is a square of one em with the same metrics as the Ahem font, and nothing is stored.
+pub layer Atlas.Squares: Atlas {
+    fn glyph(font: u32, id: u32, size: f32, quarter: u32) -> Slot {
+        Slot { x: id.to_u16(), y: quarter.to_u16(), w: size.ceil().to_u16(), h: size.ceil().to_u16(), top: (-size * 0.8).round().to_i16(), valid: 1 }
+    }
+    fn outline(font: u32, id: u32, mut out: vector.Path) -> () { out.rect(0.0, -0.8, 1.0, 1.0) }
+    fn mask(w: u32, h: u32, coverage: [u8], keep: bool) -> Slot { Slot { w: w.to_u16(), h: h.to_u16(), valid: 1 } }
+    fn line(w: u32, h: u32, pieces: [vector.Piece], keep: bool) -> Slot { Slot { w: w.to_u16(), h: h.to_u16(), valid: 1 } }
+    fn generation() -> u32 { 1 }
+    fn image(url: view str) -> Picture { Picture { texture: 7, w: 40.0, h: 20.0 } }
+}

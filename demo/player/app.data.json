@@ -1,0 +1,41 @@
+{
+  "tracks": [
+    {"id":"t1","title":"Glass Harbor","artist":"Mira Solène","album":"Tidal Memory","year":2024,"genre":"Ambient","durationSec":254,"hue":198,"liked":true,"plays":12},
+    {"id":"t2","title":"Night Bus to Lisbon","artist":"Orange Paper","album":"Postcards","year":2023,"genre":"Indie","durationSec":217,"hue":24,"liked":false,"plays":149},
+    {"id":"t3","title":"Static Bloom","artist":"KITE/OFF","album":"Voltage Garden","year":2025,"genre":"Electronic","durationSec":301,"hue":286,"liked":false,"plays":286},
+    {"id":"t4","title":"Paper Lanterns","artist":"Yuna Ibarra","album":"Slow Rivers","year":2022,"genre":"Folk","durationSec":189,"hue":42,"liked":false,"plays":423},
+    {"id":"t5","title":"Undertow","artist":"The Low Suns","album":"Undertow","year":2025,"genre":"Rock","durationSec":276,"hue":212,"liked":false,"plays":560},
+    {"id":"t6","title":"Copper & Rain","artist":"Mira Solène","album":"Tidal Memory","year":2024,"genre":"Ambient","durationSec":332,"hue":18,"liked":true,"plays":697},
+    {"id":"t7","title":"Ferris","artist":"Orange Paper","album":"Postcards","year":2023,"genre":"Indie","durationSec":204,"hue":336,"liked":false,"plays":834},
+    {"id":"t8","title":"Half-Life of Summer","artist":"Delphine Arc","album":"Isotopes","year":2026,"genre":"Pop","durationSec":198,"hue":52,"liked":false,"plays":71},
+    {"id":"t9","title":"Cathedral FM","artist":"KITE/OFF","album":"Voltage Garden","year":2025,"genre":"Electronic","durationSec":388,"hue":262,"liked":false,"plays":208},
+    {"id":"t10","title":"Saltwater Teeth","artist":"The Low Suns","album":"Undertow","year":2025,"genre":"Rock","durationSec":243,"hue":188,"liked":false,"plays":345},
+    {"id":"t11","title":"Moth Season","artist":"Yuna Ibarra","album":"Slow Rivers","year":2022,"genre":"Folk","durationSec":221,"hue":92,"liked":true,"plays":482},
+    {"id":"t12","title":"Neon Psalm","artist":"Delphine Arc","album":"Isotopes","year":2026,"genre":"Pop","durationSec":231,"hue":312,"liked":false,"plays":619},
+    {"id":"t13","title":"Long Exposure","artist":"Haruki Vale","album":"Darkroom","year":2021,"genre":"Jazz","durationSec":412,"hue":228,"liked":false,"plays":756},
+    {"id":"t14","title":"Blue Hour Taxi","artist":"Haruki Vale","album":"Darkroom","year":2021,"genre":"Jazz","durationSec":356,"hue":232,"liked":false,"plays":893},
+    {"id":"t15","title":"Soft Machines","artist":"KITE/OFF","album":"Prototype","year":2024,"genre":"Electronic","durationSec":268,"hue":170,"liked":false,"plays":130},
+    {"id":"t16","title":"Apricot","artist":"Orange Paper","album":"Fruit EP","year":2026,"genre":"Indie","durationSec":176,"hue":28,"liked":true,"plays":267},
+    {"id":"t17","title":"The Quiet Coast","artist":"Mira Solène","album":"Lighthouse","year":2026,"genre":"Ambient","durationSec":447,"hue":206,"liked":false,"plays":404},
+    {"id":"t18","title":"Wildfire Telegrams","artist":"The Low Suns","album":"Signal Hill","year":2023,"genre":"Rock","durationSec":259,"hue":8,"liked":false,"plays":541},
+    {"id":"t19","title":"Velvet Static","artist":"Delphine Arc","album":"Isotopes","year":2026,"genre":"Pop","durationSec":207,"hue":300,"liked":false,"plays":678},
+    {"id":"t20","title":"Winter Orchard","artist":"Yuna Ibarra","album":"Orchard","year":2025,"genre":"Folk","durationSec":238,"hue":140,"liked":false,"plays":815},
+    {"id":"t21","title":"Contact Sheet","artist":"Haruki Vale","album":"Darkroom","year":2021,"genre":"Jazz","durationSec":305,"hue":250,"liked":true,"plays":52},
+    {"id":"t22","title":"Dial Tone Lullaby","artist":"KITE/OFF","album":"Prototype","year":2024,"genre":"Electronic","durationSec":284,"hue":270,"liked":false,"plays":189},
+    {"id":"t23","title":"Sundial","artist":"Orange Paper","album":"Fruit EP","year":2026,"genre":"Indie","durationSec":193,"hue":46,"liked":false,"plays":326},
+    {"id":"t24","title":"Red Kites","artist":"The Low Suns","album":"Signal Hill","year":2023,"genre":"Rock","durationSec":322,"hue":352,"liked":false,"plays":463}
+  ],
+  "playlists": [
+    {"id":"p1","name":"Blue Hour","description":"For the drive home when nobody talks","hue":226,"trackIds":["t1","t13","t14","t17","t5","t10","t21","t6"]},
+    {"id":"p2","name":"Voltage","description":"Machines with feelings","hue":284,"trackIds":["t3","t9","t15","t22","t12","t19"]},
+    {"id":"p3","name":"Sunday Kitchen","description":"Coffee, open window","hue":36,"trackIds":["t2","t4","t8","t16","t23","t7","t11","t20"]},
+    {"id":"p4","name":"Loud Enough","description":"Guitars, mostly","hue":6,"trackIds":["t5","t10","t18","t24"]}
+  ],
+  "queue": ["t9","t13","t8","t17","t11","t24","t15"],
+  "currentId": "t3",
+  "playing": true,
+  "positionSec": 87.4,
+  "volume": 0.72,
+  "shuffle": false,
+  "repeat": "off"
+}

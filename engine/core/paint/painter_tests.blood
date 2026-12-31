@@ -1,0 +1,448 @@
+namespace paint
+
+/// "#rrggbb" with an optional alpha, and fonts like "12px Any".
+layer Words.Plain: Words {
+    fn color(text: str) -> dom.Color {
+        let v: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+        let bytes: [u8] = text
+        for i in 0..std.num.min((bytes.len - 1) / 2, 4) { v[i] = (hex(bytes[1 + 2 * i]) * 16 + hex(bytes[2 + 2 * i])).to_f32() / 255.0 }
+        dom.Color { r: v[0], g: v[1], b: v[2], a: v[3] }
+    }
+    fn font(text: str, spacing: str) -> CanvasFont {
+        let at: u64 = 0
+        CanvasFont { font: 1, size: read_number(text, mut at) ?? 10.0 }
+    }
+}
+fn hex(b: u8) -> u32 { if b >= 'a' { (b - 'a').to_u32() + 10 } else { (b - '0').to_u32() } }
+
+/// Rounded to a tenth, without a needless fraction.
+fn tenth(v: f32) -> str {
+    let r = (v * 10.0).round() / 10.0
+    if r == r.round() { let i = r.to_i32(); "$i" } else { let t = (r * 10.0).round().to_i32(); let w = t / 10; let f = (t % 10).abs(); if t < 0 && w == 0 { "-0.$f" } else { "$w.$f" } }
+}
+fn numbers(v: simd<f32, 4>, count: u64) -> str {
+    let out = ""
+    for i in 0..count {
+        if i != 0 { out.push(",") }
+        out.push(tenth(v.lane(i)))
+    }
+    out
+}
+
+/// One line per command: what it draws, in a short form.
+fn told(f: Frame) -> str {
+    let out = ""
+    for c in f.cmds {
+        let mode = if c.blend == 0 { "" } else { let b = c.blend; " blend $b" }
+        if c.op == PUSH { out.push("push ${numbers(f4(c.x, c.y, c.w, c.h), 4)}\n"); continue }
+        if c.op == POP { out.push("pop ${tenth(c.opacity)}$mode filters ${c.count}\n"); continue }
+        if c.op == BACKDROP { out.push("backdrop ${numbers(f4(c.x, c.y, c.w, c.h), 4)}\n"); continue }
+        out.push("draw$mode")
+        for i in c.first..c.first + c.count {
+            let q = f.insts[i.to_u64()]
+            let name = match q.kind & 0xff { BOX => "box", SHADOW => "shadow", INSET => "inset", GLYPH => "glyph", MASK => "mask", IMAGE => "image", ARC => "arc", _ => "line" }
+            out.push(" $name ${numbers(q.rect, if q.kind & 0xff == ARC { 2 } else { 4 })}")
+            if q.kind & 0xff == ARC { out.push(" r ${numbers(q.a, 4)}") }
+            if q.clip != 0 { out.push(" clip ${q.clip}") }
+            if q.xform != 0 && f.xforms[q.xform.to_u64()].m != (dom.Affine {}) { out.push(" xform") }
+            if q.paint != 0 { out.push(" paint") }
+            if q.opacity != 1.0 { out.push(" x${tenth(q.opacity)}") }
+            out.push(";")
+        }
+        out.push("\n")
+    }
+    out
+}
+fn told_damage(f: Frame) -> str { numbers(f4(f.damage.x, f.damage.y, f.damage.w, f.damage.h), 4) }
+
+/// A document whose boxes are given as "name x y w h", nested by indentation, in black.
+fn place_boxes(text: str) -> dom.Doc {
+    let d = sketch(text)
+    let n: u64 = 2
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let v: Vec<f32> = []
+        for w in line.trim().split(" ") { if w.contains(",") { read_numbers(w, mut v) } }
+        if v.len() == 4 {
+            d.boxes[n].x = v[0]
+            d.boxes[n].y = v[1]
+            d.boxes[n].w = v[2]
+            d.boxes[n].h = v[3]
+        }
+        n += 1
+    }
+    d
+}
+
+test "a frame of plain boxes is one command" {
+    provide { Atlas.Squares, dom.Text.Ahem, Words.Plain } {
+        let d = place_boxes("a 10,10,100,50\n    b 5,5,20,20\nc 200,0,50.4,10.5")
+        let p = Painter.new()
+        p.paint(mut d)
+        assert told(p.frame) == "draw box 10,10,100,50; box 15,15,20,20; box 200,0,50,11;\n"
+        assert told_damage(p.frame) == "0,0,0,0"
+        p.paint(mut d)
+        assert told(p.frame) == "draw box 10,10,100,50; box 15,15,20,20; box 200,0,50,11;\n"
+        assert p.frame.damage.w < 0.0
+    }
+}
+
+test "the page's colour is that of the lowest box that fills the window" {
+    provide { Atlas.Squares, dom.Text.Ahem, Words.Plain } {
+        let d = place_boxes("a 0,0,99,80\nb -5,0,105,80\n    c 0,0,200,80")
+        d.width = 100.0
+        d.height = 80.0
+        d.styles[3].background = dom.Color { g: 1.0, a: 1.0 }
+        let p = Painter.new()
+        p.paint(mut d)
+        assert numbers(p.frame.page_color(), 4) == "0,1,0,1"
+        // Something behind it shows through.
+        d.styles[3].background = dom.Color { g: 1.0, a: 0.5 }
+        d.mark(3, dom.DIRTY_PAINT)
+        p.paint(mut d)
+        assert numbers(p.frame.page_color(), 4) == "0,0,0,1"
+    }
+}
+
+test "damage covers the old and the new place of what moved" {
+    provide { Atlas.Squares, dom.Text.Ahem, Words.Plain } {
+        let d = place_boxes("a 10,10,100,50\nb 200,100,20,20")
+        let p = Painter.new()
+        p.paint(mut d)
+        d.boxes[3].x = 230.0
+        d.mark(3, dom.DIRTY_PAINT)
+        p.paint(mut d)
+        assert told_damage(p.frame) == "199,99,52,22"
+        d.styles[2].background = dom.Color { r: 1.0, a: 1.0 }
+        d.mark(2, dom.DIRTY_PAINT)
+        p.paint(mut d)
+        assert told_damage(p.frame) == "9,9,102,52"
+        d.styles[3].opacity = 0.5
+        d.mark(3, dom.DIRTY_MOVE)
+        p.paint(mut d)
+        assert told_damage(p.frame) == "229,99,22,22"
+        assert told(p.frame) == "draw box 10,10,100,50; box 230,100,20,20 x0.5;\n"
+    }
+}
+
+test "scrolling moves the content by whole pixels and cuts it off" {
+    provide { Atlas.Squares, dom.Text.Ahem, Words.Plain } {
+        let d = place_boxes("a scroll 10,10,100,50\n    b 0,0,80,40\n    c 0,45,80,40")
+        d.boxes[2].scroll_w = 90.0
+        d.boxes[2].scroll_h = 85.0
+        d.boxes[2].bar_w = 10.0
+        let p = Painter.new()
+        p.paint(mut d)
+        // The thumb is 6 px wide and 24 long at least, minus its margins.
+        assert told(p.frame) == "draw box 10,10,100,50; box 10,10,80,40; box 10,55,80,40 clip 1; box 102,12,6,25;\n"
+        d.nodes[2].scroll_y = 35.0
+        d.mark(2, dom.DIRTY_PAINT)
+        p.paint(mut d)
+        assert told(p.frame) == "draw box 10,10,100,50; box 10,-25,80,40 clip 1; box 10,20,80,40; box 102,33,6,25;\n"
+        assert p.hit(d, 20.0, 30.0) == Hit { node: 4 }
+        assert p.hit(d, 20.0, 12.0) == Hit { node: 3 }
+        assert p.hit(d, 105.0, 30.0) == Hit { node: 2, part: .VerticalBar, spot: .Before }
+        assert p.hit(d, 105.0, 40.0) == Hit { node: 2, part: .VerticalBar, spot: .Thumb }
+        assert p.hit(d, 300.0, 300.0) == Hit { node: 1 }
+    }
+}
+
+test "transparent groups need a layer only when something overlaps" {
+    provide { Atlas.Squares, dom.Text.Ahem, Words.Plain } {
+        let d = place_boxes("a fade 10,10,100,50\n    b 5,5,20,20\nc fade 200,0,50,10")
+        let p = Painter.new()
+        p.paint(mut d)
+        assert told(p.frame) == "push 10,10,100,50\ndraw box 10,10,100,50; box 15,15,20,20;\npop 0.5 filters 0\ndraw box 200,0,50,10 x0.5;\n"
+        d.styles[2].opacity = 0.0
+        d.mark(2, dom.DIRTY_MOVE)
+        p.paint(mut d)
+        assert told(p.frame) == "draw box 200,0,50,10 x0.5;\n"
+        assert told_damage(p.frame) == "9,9,102,52"
+    }
+}
+
+test "transforms move boxes without drawing them again" {
+    provide { Atlas.Squares, dom.Text.Ahem, Words.Plain } {
+        let d = place_boxes("a z=1 rel 10,10,100,50\n    b 5,5,20,20")
+        d.styles[2].transforms = [.Translate(dom.Len { px: 30.0 }, dom.Len { pct: 1.0 }, 0.0)]
+        let p = Painter.new()
+        p.paint(mut d)
+        // Its own space: the corner is at 0, the transform does the rest.
+        assert told(p.frame) == "draw box 0,0,100,50 xform; box 5,5,20,20 xform;\n"
+        assert p.frame.xforms[1].m == dom.Affine.translate(40.0, 60.0)
+        assert p.hit(d, 41.0, 61.0) == Hit { node: 2 }
+        assert p.hit(d, 46.0, 66.0) == Hit { node: 3 }
+        d.styles[2].transforms = [.Rotate(90.0)]
+        d.mark(2, dom.DIRTY_MOVE)
+        p.paint(mut d)
+        assert told(p.frame) == "draw box 0,0,100,50 xform; box 5,5,20,20 xform;\n"
+        // Turned around its centre (60, 35): 100 high and 50 wide now.
+        assert p.hit(d, 40.0, 0.0) == Hit { node: 2 }
+        assert p.hit(d, 20.0, 35.0) == Hit { node: 1 }
+    }
+}
+
+/// Canvas calls as numbers and text, in the form the script host sends them.
+struct Calls { words: Vec<u32> = [], text: str = "" }
+fn Calls.op(mut c: Calls, op: u32, v: [f32]) {
+    c.words.push(op)
+    for x in v { c.words.push(x.to_bits()) }
+}
+fn Calls.say(mut c: Calls, text: str) {
+    c.words.push(c.text.len().to_u32())
+    c.words.push(text.len().to_u32())
+    c.text.push(text)
+}
+fn canvas_doc() -> dom.Doc {
+    let d = place_boxes("c 10,20,200,100")
+    d.nodes[2].role = .Canvas
+    d.styles[2].background = dom.Color {}
+    d
+}
+
+test "simple canvas shapes become instances" {
+    provide { Atlas.Squares, dom.Text.Ahem, Words.Plain } {
+        let d = canvas_doc()
+        let c = Calls {}
+        c.op(V_CLEAR_RECT, [0.0, 0.0, 200.0, 100.0])
+        c.words.push(V_FILL_COLOR)
+        c.say("#ff0000")
+        c.op(V_FILL_RECT, [10.0, 10.0, 20.0, 30.0])
+        // A circle, filled.
+        c.op(V_BEGIN, [])
+        c.op(V_ARC, [100.0, 50.0, 20.0, 0.0, std.f32.TAU])
+        c.words.push(0)
+        c.words.push(V_FILL)
+        c.words.push(0)
+        // A quarter of a ring.
+        c.op(V_BEGIN, [])
+        c.op(V_ARC, [100.0, 50.0, 30.0, 0.0, std.f32.PI * 0.5])
+        c.words.push(0)
+        c.op(V_LINE_WIDTH, [4.0])
+        c.words.push(V_STROKE)
+        // Two lines.
+        c.op(V_BEGIN, [])
+        c.op(V_MOVE, [0.0, 0.0])
+        c.op(V_LINE, [50.0, 0.0])
+        c.op(V_MOVE, [0.0, 20.0])
+        c.op(V_LINE, [50.0, 20.0])
+        c.words.push(V_STROKE)
+        let p = Painter.new()
+        p.set_canvas(mut d, 2, c.words, c.text.clone())
+        p.paint(mut d)
+        assert told(p.frame) == "draw box 20,30,20,30 clip 1; box 90,50,40,40 clip 1; arc 110,70 r 30,2,0.8,0.8 clip 1; line 10,20,60,20 clip 1; line 10,40,60,40 clip 1;\n"
+    }
+}
+
+test "free canvas paths become masks, and special blending needs a layer" {
+    provide { Atlas.Squares, dom.Text.Ahem, Words.Plain } {
+        let d = canvas_doc()
+        let c = Calls {}
+        c.op(V_BEGIN, [])
+        c.op(V_MOVE, [10.0, 10.0])
+        c.op(V_LINE, [50.0, 10.0])
+        c.op(V_LINE, [50.0, 40.0])
+        c.words.push(V_CLOSE)
+        c.words.push(V_FILL)
+        c.words.push(0)
+        c.words.push(V_BLEND)
+        c.words.push(16)
+        c.op(V_FILL_RECT, [0.0, 0.0, 10.0, 10.0])
+        c.op(V_CLEAR_RECT, [20.0, 20.0, 10.0, 10.0])
+        let p = Painter.new()
+        p.set_canvas(mut d, 2, c.words, c.text.clone())
+        p.paint(mut d)
+        assert told(p.frame) == "push 10,20,200,100\ndraw mask 20,30,40,30;\ndraw blend 16 box 10,20,10,10;\ndraw blend 18 box 30,40,10,10;\npop 1 filters 0\n"
+    }
+}
+
+test "canvas text is aligned and gets a shadow in a layer" {
+    provide { Atlas.Squares, dom.Text.Ahem, Words.Plain } {
+        let d = canvas_doc()
+        let c = Calls {}
+        c.words.push(V_FONT)
+        c.say("20px Ahem")
+        c.say("0px")
+        c.words.push(V_ALIGN)
+        c.words.push(1)
+        c.words.push(V_BASELINE)
+        c.words.push(1)
+        c.op(V_SHADOW, [8.0, 0.0, 2.0])
+        c.say("#00ff00")
+        c.words.push(V_FILL_TEXT)
+        c.say("ab")
+        c.words.push((100.0f32).to_bits())
+        c.words.push((30.0f32).to_bits())
+        c.words.push((0.0f32).to_bits())
+        let p = Painter.new()
+        p.set_canvas(mut d, 2, c.words, c.text.clone())
+        p.paint(mut d)
+        // Two glyphs of 20 px, centred at x = 100, their top at y = 30.
+        assert told(p.frame) == "push 78,40,64,44\ndraw glyph 90,50,20,20; glyph 110,50,20,20;\npop 1 filters 1\n"
+    }
+}
+
+fn svg_doc(shapes: [(str, str, str)]) -> dom.Doc {
+    let d = place_boxes("s 10,20,100,100")
+    d.nodes[2].role = .Svg
+    d.nodes[2].tag = "svg"
+    d.nodes[2].attrs = [dom.Attr { name: "viewBox", value: "0 0 50 50" }]
+    d.styles[2].background = dom.Color {}
+    for shape in shapes {
+        let attrs: Vec<dom.Attr> = []
+        for pair in shape.1.split(";") {
+            let i = pair.find("=") ?? continue
+            attrs.push(dom.Attr { name: pair[..i].clone(), value: pair[i + 1..].clone() })
+        }
+        let n = d.add(dom.Node { kind: .Element, role: .SvgChild, tag: shape.0.clone(), attrs: move attrs })
+        d.insert(2, n, dom.NONE)
+        let s = dom.Style {}
+        if shape.2 == "stroke" {
+            s.text.fill = .None
+            s.text.stroke = .Color(dom.Color { a: 1.0 })
+            s.text.stroke_width = dom.Len { px: 2.0 }
+        }
+        d.styles[n.to_u64()] = move s
+    }
+    d
+}
+
+test "shapes of a picture are scaled by its viewBox" {
+    provide { Atlas.Squares, dom.Text.Ahem, Words.Plain } {
+        let d = svg_doc([
+            ("rect", "x=5;y=5;width=10;height=20;rx=2", "fill"), ("circle", "cx=25;cy=25;r=10", "stroke"), ("line", "x1=0;y1=40;x2=50;y2=40", "stroke")
+            ("path", "d=M30 0h10v10z", "fill")
+        ])
+        let p = Painter.new()
+        p.paint(mut d)
+        assert told(p.frame) == "draw box 20,30,20,40; arc 60,70 r 20,2,3.1,3.1; line 10,100,110,100; mask 70,20,20,20;\n"
+        // In the rectangle, on the ring, in the hole of the ring, and beside everything.
+        assert p.hit(d, 25.0, 40.0) == Hit { node: 3 }
+        assert p.hit(d, 80.0, 70.0) == Hit { node: 4 }
+        assert p.hit(d, 60.0, 70.0) == Hit { node: 2 }
+        assert p.hit(d, 300.0, 70.0) == Hit { node: 1 }
+    }
+}
+
+test "dashes of a circle are arcs, as in progress rings" {
+    provide { Atlas.Squares, dom.Text.Ahem, Words.Plain } {
+        let d = svg_doc([("circle", "cx=25;cy=25;r=10", "stroke")])
+        d.styles[3].text.dashes = [dom.Len { px: 62.831853 }]
+        d.styles[3].text.dash_offset = dom.Len { px: 31.4159265 }
+        let p = Painter.new()
+        p.paint(mut d)
+        // Half of the ring is left, from 0 to 180 degrees.
+        assert told(p.frame) == "draw arc 60,70 r 20,2,1.6,1.6;\n"
+    }
+}
+
+fn fade() -> dom.Image { .Gradient(dom.Gradient { stops: [dom.Stop { color: dom.Color { a: 1.0 } }, dom.Stop {}] }) }
+
+test "masks multiply what the group has drawn" {
+    provide { Atlas.Squares, dom.Text.Ahem, Words.Plain } {
+        let d = place_boxes("a z=1 rel 10,10,100,50")
+        d.boxes[2].padding = dom.Edges { top: 2.0, right: 2.0, bottom: 2.0, left: 2.0 }
+        d.styles[2].masks = [dom.Backdrop { image: fade() }]
+        let p = Painter.new()
+        p.paint(mut d)
+        assert told(p.frame) == "push 10,10,100,50\ndraw box 10,10,100,50;\ndraw blend 17 box 10,10,100,50 paint;\npop 1 filters 0\n"
+        // A border of 2 px: everything except for the content box.
+        let solid = dom.Image.Gradient(dom.Gradient { stops: [dom.Stop { color: dom.Color { a: 1.0 } }] })
+        d.styles[2].masks = [dom.Backdrop { image: fade(), clip: .ContentBox, mix: .Exclude }, dom.Backdrop { image: solid }]
+        d.mark(2, dom.DIRTY_PAINT)
+        p.paint(mut d)
+        assert told(p.frame) == "push 10,10,100,50\ndraw box 10,10,100,50;\ndraw blend 17 box 10,10,100,50 paint;\ndraw blend 18 box 12,12,96,46 paint;\npop 1 filters 0\n"
+    }
+}
+
+test "a drawing with clips of its own doesn't disturb the clips of masks and glass after it" {
+    provide { Atlas.Squares, dom.Text.Ahem, Words.Plain } {
+        let d = place_boxes("picture 0,0,40,40\nmasked z=1 rel 100,10,50,50\nglass z=2 rel 200,10,60,60")
+        d.styles[2].backgrounds = [dom.Backdrop { image: .Url("any") }]
+        d.styles[3].masks = [dom.Backdrop { image: fade() }]
+        d.styles[4].backdrop_filters = [.Blur(4.0)]
+        let p = Painter.new()
+        p.paint(mut d)
+        let lefts = ""
+        for c in p.frame.cmds { if c.op == POP || c.op == BACKDROP { lefts.push("${tenth(p.frame.clips[c.clip.to_u64()].x)} ") } }
+        assert lefts == "100 200 "
+    }
+}
+
+/// Everything in a scene of 400 by 400 at (100, 100) that's seen from 400 px away, straight from the front.
+fn stage(text: str) -> dom.Doc {
+    let d = place_boxes("stage 100,100,400,400\n$text")
+    d.styles[2].perspective = .Some(400.0)
+    d.styles[2].background = dom.Color {}
+    d
+}
+
+test "a turned element is drawn flat and put on the window at an angle" {
+    provide { Atlas.Squares, dom.Text.Ahem, Words.Plain } {
+        let d = stage("    card 150,150,100,100\n        dot 80,45,10,10")
+        d.styles[3].transforms.push(.RotateY(60.0))
+        let p = Painter.new()
+        p.paint(mut d)
+        // Its corners are 43.3 px before and behind the window. The left side is closer.
+        assert told(p.frame) == "push -1,-1,102,102\ndraw box 0,0,100,100; box 80,45,10,10;\npop 1 filters 1\n"
+        let pop = p.frame.cmds[2]
+        assert numbers(f4(pop.x, pop.y, pop.w, pop.h), 4) == "271,242,52,116"
+        assert p.frame.filters[pop.first.to_u64()].kind == SHEET
+        // The dot's middle, 35 px right of the turning axis.
+        let q = paint_point(d, 4, 5.0, 5.0)
+        assert numbers(f4(q.x, q.y, 0.0, 0.0), 2) == "316.3,300"
+        assert p.hit(d, 316.3, 300.0) == Hit { node: 4 }
+        assert p.hit(d, 290.0, 300.0) == Hit { node: 3 }
+        assert p.hit(d, 265.0, 300.0) == Hit { node: 2 }
+        assert (p.local(d, 4, q.x, q.y) ?? dom.Point {}).x.round() == 5.0
+        // Something changes on the sheet: only the place where that is seen has to be drawn again.
+        d.styles[4].background = dom.Color { r: 1.0, a: 1.0 }
+        d.mark(4, dom.DIRTY_PAINT)
+        p.paint(mut d)
+        assert told_damage(p.frame) == "312,293,8,14"
+        // Turned all the way round, it's a picture seen in a mirror and needs no sheet.
+        d.styles[3].transforms[0] = .RotateY(180.0)
+        d.mark(3, dom.DIRTY_MOVE)
+        p.paint(mut d)
+        assert told(p.frame) == "draw box 0,0,100,100 xform; box 80,45,10,10 xform;\n"
+        assert p.hit(d, 265.0, 300.0) == Hit { node: 4 }
+        // Its back can't be seen, and then nothing of it.
+        d.styles[3].backface_hidden = true
+        d.mark(3, dom.DIRTY_PAINT)
+        p.paint(mut d)
+        assert told(p.frame) == ""
+        assert p.hit(d, 265.0, 300.0) == Hit { node: 2 }
+    }
+}
+fn paint_point(d: dom.Doc, n: u32, x: f32, y: f32) -> dom.Point { box_in_window(d, n).at(dom.Point { x, y }) ?? dom.Point {} }
+
+test "in a scene, depth decides what is in front" {
+    provide { Atlas.Squares, dom.Text.Ahem, Words.Plain } {
+        let d = stage("    room 100,100,200,200\n        near 0,0,50,50\n        far 0,0,50,50\n        note 60,60,20,20")
+        d.styles[3].keeps_3d = true
+        d.styles[4].transforms.push(.Translate(dom.Len {}, dom.Len {}, 200.0))
+        d.styles[5].transforms.push(.Translate(dom.Len {}, dom.Len {}, -1200.0))
+        let p = Painter.new()
+        p.paint(mut d)
+        // Far, room and note, near. Half as far away means twice as large.
+        assert told(p.frame) == "draw box 0,0,50,50 xform; box 0,0,200,200 xform; box 60,60,20,20 xform; box 0,0,50,50 xform;\n"
+        assert p.frame.xforms[p.frame.insts[0].xform.to_u64()].m == dom.Affine { a: 0.25, d: 0.25, e: 275.0, f: 275.0 }
+        assert p.frame.xforms[p.frame.insts[3].xform.to_u64()].m == dom.Affine { a: 2.0, d: 2.0, e: 100.0, f: 100.0 }
+        assert p.hit(d, 150.0, 150.0) == Hit { node: 4 }
+        assert p.hit(d, 250.0, 250.0) == Hit { node: 3 }
+        assert p.hit(d, 270.0, 270.0) == Hit { node: 6 }
+        // Seen from behind, it's the other way round, and what was far is behind the viewer.
+        d.styles[3].transforms.push(.RotateY(180.0))
+        d.mark(3, dom.DIRTY_PAINT)
+        p.paint(mut d)
+        assert told(p.frame) == "draw box 0,0,50,50 xform; box 0,0,200,200 xform; box 60,60,20,20 xform;\n"
+        assert tenth(p.frame.xforms[p.frame.insts[0].xform.to_u64()].m.a) == "-0.7"
+        // Whatever cuts off the content of the room, makes it flat: now the order in the document counts.
+        d.styles[3].transforms.clear()
+        d.styles[3].overflow_x = .Hidden
+        d.styles[3].overflow_y = .Hidden
+        d.mark(3, dom.DIRTY_PAINT)
+        p.paint(mut d)
+        assert told(p.frame) == "draw box 200,200,200,200; box 260,260,20,20; box 0,0,50,50 xform; box 0,0,50,50 xform;\n"
+    }
+}

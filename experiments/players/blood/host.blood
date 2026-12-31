@@ -1,0 +1,106 @@
+/// The app side: the data and commands the running music player gives the UI. Do not edit.
+namespace player
+
+pub struct Track { id: u32, title: str, artist: str, album: str, year: u32, genre: str, secs: f32, hue: f32 }
+pub struct Playlist { name: str, description: str, hue: f32, count: u64, ids: [u32; 8] }
+@derive(Copy, Eq) pub enum Repeat { Off, All, One }
+
+pub const TRACKS: [Track; 24] = [
+    Track { id: 1, title: "Glass Harbor", artist: "Mira Solène", album: "Tidal Memory", year: 2024, genre: "Ambient", secs: 254.0, hue: 198.0 },
+    Track { id: 2, title: "Night Bus to Lisbon", artist: "Orange Paper", album: "Postcards", year: 2023, genre: "Indie", secs: 217.0, hue: 24.0 },
+    Track { id: 3, title: "Static Bloom", artist: "KITE/OFF", album: "Voltage Garden", year: 2025, genre: "Electronic", secs: 301.0, hue: 286.0 },
+    Track { id: 4, title: "Paper Lanterns", artist: "Yuna Ibarra", album: "Slow Rivers", year: 2022, genre: "Folk", secs: 189.0, hue: 42.0 },
+    Track { id: 5, title: "Undertow", artist: "The Low Suns", album: "Undertow", year: 2025, genre: "Rock", secs: 276.0, hue: 212.0 },
+    Track { id: 6, title: "Copper & Rain", artist: "Mira Solène", album: "Tidal Memory", year: 2024, genre: "Ambient", secs: 332.0, hue: 18.0 },
+    Track { id: 7, title: "Ferris", artist: "Orange Paper", album: "Postcards", year: 2023, genre: "Indie", secs: 204.0, hue: 336.0 },
+    Track { id: 8, title: "Half-Life of Summer", artist: "Delphine Arc", album: "Isotopes", year: 2026, genre: "Pop", secs: 198.0, hue: 52.0 },
+    Track { id: 9, title: "Cathedral FM", artist: "KITE/OFF", album: "Voltage Garden", year: 2025, genre: "Electronic", secs: 388.0, hue: 262.0 },
+    Track { id: 10, title: "Saltwater Teeth", artist: "The Low Suns", album: "Undertow", year: 2025, genre: "Rock", secs: 243.0, hue: 188.0 },
+    Track { id: 11, title: "Moth Season", artist: "Yuna Ibarra", album: "Slow Rivers", year: 2022, genre: "Folk", secs: 221.0, hue: 92.0 },
+    Track { id: 12, title: "Neon Psalm", artist: "Delphine Arc", album: "Isotopes", year: 2026, genre: "Pop", secs: 231.0, hue: 312.0 },
+    Track { id: 13, title: "Long Exposure", artist: "Haruki Vale", album: "Darkroom", year: 2021, genre: "Jazz", secs: 412.0, hue: 228.0 },
+    Track { id: 14, title: "Blue Hour Taxi", artist: "Haruki Vale", album: "Darkroom", year: 2021, genre: "Jazz", secs: 356.0, hue: 232.0 },
+    Track { id: 15, title: "Soft Machines", artist: "KITE/OFF", album: "Prototype", year: 2024, genre: "Electronic", secs: 268.0, hue: 170.0 },
+    Track { id: 16, title: "Apricot", artist: "Orange Paper", album: "Fruit EP", year: 2026, genre: "Indie", secs: 176.0, hue: 28.0 },
+    Track { id: 17, title: "The Quiet Coast", artist: "Mira Solène", album: "Lighthouse", year: 2026, genre: "Ambient", secs: 447.0, hue: 206.0 },
+    Track { id: 18, title: "Wildfire Telegrams", artist: "The Low Suns", album: "Signal Hill", year: 2023, genre: "Rock", secs: 259.0, hue: 8.0 },
+    Track { id: 19, title: "Velvet Static", artist: "Delphine Arc", album: "Isotopes", year: 2026, genre: "Pop", secs: 207.0, hue: 300.0 },
+    Track { id: 20, title: "Winter Orchard", artist: "Yuna Ibarra", album: "Orchard", year: 2025, genre: "Folk", secs: 238.0, hue: 140.0 },
+    Track { id: 21, title: "Contact Sheet", artist: "Haruki Vale", album: "Darkroom", year: 2021, genre: "Jazz", secs: 305.0, hue: 250.0 },
+    Track { id: 22, title: "Dial Tone Lullaby", artist: "KITE/OFF", album: "Prototype", year: 2024, genre: "Electronic", secs: 284.0, hue: 270.0 },
+    Track { id: 23, title: "Sundial", artist: "Orange Paper", album: "Fruit EP", year: 2026, genre: "Indie", secs: 193.0, hue: 46.0 },
+    Track { id: 24, title: "Red Kites", artist: "The Low Suns", album: "Signal Hill", year: 2023, genre: "Rock", secs: 322.0, hue: 352.0 },
+]
+pub const PLAYLISTS: [Playlist; 4] = [
+    Playlist { name: "Blue Hour", description: "For the drive home when nobody talks", hue: 226.0, count: 8, ids: [1, 13, 14, 17, 5, 10, 21, 6] },
+    Playlist { name: "Voltage", description: "Machines with feelings", hue: 284.0, count: 6, ids: [3, 9, 15, 22, 12, 19, 0, 0] },
+    Playlist { name: "Sunday Kitchen", description: "Coffee, open window", hue: 36.0, count: 8, ids: [2, 4, 8, 16, 23, 7, 11, 20] },
+    Playlist { name: "Loud Enough", description: "Guitars, mostly", hue: 6.0, count: 4, ids: [5, 10, 18, 24, 0, 0, 0, 0] },
+]
+
+/// Keep one of these in your State. `tick(dt)` advances time and the spectrum; call it once per frame while playing.
+pub struct Player {
+    current: u32 = 3
+    playing: bool = true
+    pos: f32 = 87.4
+    volume: f32 = 0.72
+    shuffle: bool = false
+    repeat: Repeat = .Off
+    /// upcoming track ids, next first
+    queue: Vec<u32>
+    liked: Vec<u32>
+    /// 48 magnitudes 0..1, low to high frequency
+    spectrum: [f32; 48]
+    clock: f32 = 0.0
+}
+pub fn Player.new() -> Player { Player { queue: [9, 13, 8, 17, 11, 24, 15], liked: [1, 6, 11, 16, 21], spectrum: [0.0; 48] } }
+pub fn Player.track(p: Player) -> Track { track_by_id(p.current) }
+pub fn track_by_id(id: u32) -> Track { TRACKS[(id - 1).to_u64()].clone() }
+pub fn Player.is_liked(p: Player, id: u32) -> bool { p.liked.contains(id) }
+pub fn Player.play(mut p: Player, id: u32) {
+    if id != p.current {
+        p.current = id
+        p.pos = 0.0
+    }
+    p.playing = true
+}
+pub fn Player.toggle(mut p: Player) { p.playing = !p.playing }
+pub fn Player.next(mut p: Player) {
+    if p.queue.len() > 0 {
+        p.current = p.queue.remove(0) ?? p.current
+    } else {
+        p.current = p.current % 24 + 1
+    }
+    p.pos = 0.0
+}
+pub fn Player.previous(mut p: Player) {
+    if p.pos <= 3.0 { p.current = (p.current + 22) % 24 + 1 }
+    p.pos = 0.0
+}
+pub fn Player.seek(mut p: Player, sec: f32) { p.pos = std.f32.min(std.f32.max(sec, 0.0), p.track().secs) }
+pub fn Player.set_volume(mut p: Player, v: f32) { p.volume = std.f32.min(std.f32.max(v, 0.0), 1.0) }
+pub fn Player.toggle_like(mut p: Player, id: u32) {
+    for i in 0..p.liked.len() {
+        if p.liked[i] == id {
+            let _ = p.liked.remove(i) ?? 0
+            return
+        }
+    }
+    p.liked.push(id)
+}
+pub fn Player.enqueue(mut p: Player, id: u32) { p.queue.push(id) }
+pub fn Player.tick(mut p: Player, dt: f32) {
+    p.clock += dt
+    if p.playing { p.pos += dt }
+    if p.pos >= p.track().secs { p.next() }
+    let beat = std.f32.max(0.0, std.f32.sin(p.clock * 6.47))
+    let kick = beat * beat * beat * beat * beat * beat
+    for i in 0..48 {
+        let x = i.to_f32()
+        let k = x / 47.0
+        let wave = 0.5 + 0.5 * std.f32.sin(p.clock * (2.1 + x * 0.37) + x * 1.7)
+        let v = if p.playing { std.f32.min(1.0, wave * (0.75 - 0.5 * k) * 0.8 + kick * (1.0 - k) * 0.6 + 0.06) } else { 0.0 }
+        let old = p.spectrum[i]
+        p.spectrum[i] = old + (v - old) * (if v > old { 0.45 } else { 0.12 })
+    }
+}

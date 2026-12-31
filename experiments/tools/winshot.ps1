@@ -1,0 +1,17 @@
+# Capture a native window without touching the real mouse. Example:
+#   pwsh -File winshot.ps1 -Exe player.exe -Out shot.png -At 1200
+#   pwsh -File winshot.ps1 -Exe player.exe -Out play.png -Click 300,240 -At 0,80,160,320     (one file per time: play.0.png, play.1.png ...)
+# -Click / -Hover are client coordinates in points (1200x800 space); clicks run in order, 250 ms apart, after -Settle ms.
+param([Parameter(Mandatory)][string]$Exe,[string]$Out='shot.png',[int[]]$At=@(0),[int]$Settle=1500,[string[]]$Click=@(),[string]$Hover='',[int]$MaxWidth=1400)
+Add-Type -AssemblyName System.Drawing
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+public static class S { public delegate bool P(IntPtr h, IntPtr l); [DllImport("user32.dll")] public static extern bool EnumWindows(P p, IntPtr l); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid); [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h); [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out R r); [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr d, uint f); [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l); [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h); [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v); public struct R { public int L,T,Rr,B; }
+ public static IntPtr Find(uint pid){ IntPtr f=IntPtr.Zero; EnumWindows((h,l)=>{ uint p; GetWindowThreadProcessId(h,out p); R r; if(p==pid&&IsWindowVisible(h)&&GetClientRect(h,out r)&&r.Rr>100){f=h;return false;} return true; },IntPtr.Zero); return f; } }
+'@
+[void][S]::SetProcessDpiAwarenessContext([IntPtr](-4)); $p=Start-Process -FilePath (Resolve-Path $Exe) -PassThru; $h=[IntPtr]::Zero; $t=0; while($h -eq [IntPtr]::Zero -and $t -lt 500 -and -not $p.HasExited){ Start-Sleep -Milliseconds 20; $h=[S]::Find([uint32]$p.Id); $t++ }
+if($h -eq [IntPtr]::Zero){ "no window (exit code $($p.ExitCode))"; exit 1 }; Start-Sleep -Milliseconds $Settle; $k=[S]::GetDpiForWindow($h)/96.0
+function Pt($s){ $x,$y=$s -split ','; [IntPtr](([int]([double]$y*$k) -shl 16) -bor ([int]([double]$x*$k) -band 0xffff)) }
+if($Hover){ [void][S]::PostMessageW($h,0x200,[IntPtr]::Zero,(Pt $Hover)) }; foreach($c in $Click){ $l=Pt $c; [void][S]::PostMessageW($h,0x200,[IntPtr]::Zero,$l); Start-Sleep -Milliseconds 40; [void][S]::PostMessageW($h,0x201,[IntPtr]1,$l); Start-Sleep -Milliseconds 40; [void][S]::PostMessageW($h,0x202,[IntPtr]::Zero,$l); if($c -ne $Click[-1]){ Start-Sleep -Milliseconds 250 } }
+$sw=[Diagnostics.Stopwatch]::StartNew(); $i=0; foreach($a in $At){ $w=$a-$sw.ElapsedMilliseconds; if($w -gt 0){ Start-Sleep -Milliseconds $w }; $r=New-Object S+R; [void][S]::GetClientRect($h,[ref]$r); $b=New-Object Drawing.Bitmap $r.Rr,$r.B; $g=[Drawing.Graphics]::FromImage($b); $d=$g.GetHdc(); [void][S]::PrintWindow($h,$d,3); $g.ReleaseHdc($d); $f= if($At.Count -gt 1){ [IO.Path]::ChangeExtension($Out,"$i.png") } else { $Out }; if($r.Rr -gt $MaxWidth){ $n=New-Object Drawing.Bitmap $b,(New-Object Drawing.Size $MaxWidth,([int]($r.B*$MaxWidth/$r.Rr))); $n.Save((Join-Path (Get-Location) $f)); $n.Dispose() } else { $b.Save((Join-Path (Get-Location) $f)) }; $g.Dispose(); $b.Dispose(); "wrote $f"; $i++ }
+if($p.HasExited){ "the app exited with code $($p.ExitCode)" } else { Stop-Process -Id $p.Id -Force }

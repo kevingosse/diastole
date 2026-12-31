@@ -1,0 +1,157 @@
+/// Cuts ways into dashes.
+namespace vector
+
+/// Dashes and gaps, and where in them a subpath starts.
+priv struct Pattern {
+    /// An even number of lengths, starting with a dash. Empty for solid strokes.
+    priv lengths: Vec<f64> = []
+    priv total: f64 = 0.0
+    /// Which length a subpath starts in, and how much of it is left there.
+    priv first: u64 = 0
+    priv left: f64 = 0.0
+}
+
+/// Chromium's limit for the dashes of a whole path.
+priv const MAX_DASHES: f64 = 1000000.0
+
+priv fn read_pattern(mut p: Pattern, dashes: [f32], offset: f32) {
+    p.lengths.clear()
+    p.total = 0.0
+    for d in dashes {
+        if !(d >= 0.0 && d.is_finite()) {
+            p.lengths.clear()
+            return
+        }
+        p.lengths.push(d.to_f64())
+        p.total += d.to_f64()
+    }
+    if p.total == 0.0 {
+        p.lengths.clear()
+        return
+    }
+    let n = p.lengths.len()
+    if n % 2 == 1 {
+        for k in 0..n { p.lengths.push(p.lengths[k]) }
+        p.total *= 2.0
+    }
+    let into = if offset.is_finite() { offset.to_f64() } else { 0.0 }
+    into -= (into / p.total).floor() * p.total
+    p.first = 0
+    p.left = p.lengths[0]
+    for k in 0..p.lengths.len() {
+        let length = p.lengths[k]
+        // A dash without length is a dot at the very start.
+        if into < length || (into == 0.0 && length == 0.0) {
+            p.first = k
+            p.left = length - into
+            return
+        }
+        into -= length
+    }
+}
+
+/// Draws the dashes of the way in `work.skeleton`, if they can be seen.
+priv fn draw_dashes(mut work: StrokeWork, visible: Option<Area>, mut out: Path) {
+    let length = work.skeleton.length
+    let total = work.pattern.total
+    let k = work.pattern.first
+    let start: f64 = 0.0
+    let end = work.pattern.left
+    // The node before the current place.
+    let node: u64 = 0
+    // On closed ways the last dash may run on into the first. So that one has to wait.
+    let first: Option<f64> = .None
+    let joined = false
+    let sight = if visible is .Some(area) { next_sight(work.skeleton, 0, area) } else { Sight { enter: 0.0, leave: length } }
+    while start < length {
+        if visible is .Some(area) { while sight.leave < start { sight = next_sight(work.skeleton, sight.next, area) } }
+        if sight.enter - start > total {
+            // Whole patterns are out of sight.
+            let skipped = ((sight.enter.min(length) - start) / total).floor() * total
+            start += skipped
+            end += skipped
+            if start >= length { break }
+        }
+        let stop = end.min(length)
+        if k % 2 == 0 {
+            if start == 0.0 && work.skeleton.closed {
+                first = .Some(stop)
+            } else if stop >= sight.enter || end >= length {
+                while node + 1 < work.skeleton.nodes.len() && work.skeleton.nodes[node + 1].at <= start { node += 1 }
+                cut(mut work.dash, work.skeleton, node, start, stop)
+                if end >= length && first is .Some(more) {
+                    joined = true
+                    run_on(mut work.dash, work.skeleton, more)
+                }
+                draw_dash(mut work.pen, work.dash, mut out)
+            }
+        }
+        k = (k + 1) % work.pattern.lengths.len()
+        start = end
+        end += work.pattern.lengths[k]
+    }
+    if first is .Some(stop) && !joined {
+        cut(mut work.dash, work.skeleton, 0, 0.0, stop)
+        draw_dash(mut work.pen, work.dash, mut out)
+    }
+}
+
+/// A stretch of a way that can be seen, between two distances from its start.
+@derive(Copy) priv struct Sight {
+    priv enter: f64
+    priv leave: f64
+    /// The node where the search goes on.
+    priv next: u64 = 0
+}
+
+/// The next piece of `way`, from the node `from` on, that comes through `area`. After the last one, that is at infinity.
+priv fn next_sight(way: Skeleton, from: u64, area: Area) -> Sight {
+    let n = way.nodes.len()
+    for k in from..(if way.closed { n } else { n - 1 }) {
+        let a = way.nodes[k]
+        let b = way.nodes[if k + 1 == n { 0u64 } else { k + 1 }]
+        // Which part of the line between the nodes is inside, from 0 to 1. The steps of curves are close enough to it.
+        let (t0, t1) = inside(a.x, b.x, area.x0, area.x1, 0.0, 1.0)
+        let (t0, t1) = inside(a.y, b.y, area.y0, area.y1, t0, t1)
+        if t0 <= t1 {
+            let length = way_between(way, k, if k + 1 == n { 0 } else { k + 1 })
+            return Sight { enter: a.at + t0 * length, leave: a.at + t1 * length, next: k + 1 }
+        }
+    }
+    Sight { enter: std.f64.INFINITY, leave: std.f64.INFINITY, next: n }
+}
+
+/// Narrows the range `t0..t1` of the way from `a` to `b` down to where it is between `lo` and `hi`.
+priv fn inside(a: f64, b: f64, lo: f64, hi: f64, t0: f64, t1: f64) -> (f64, f64) {
+    if a == b { return if a >= lo && a <= hi { (t0, t1) } else { (1.0, 0.0) } }
+    let p = (lo - a) / (b - a)
+    let q = (hi - a) / (b - a)
+    (t0.max(p.min(q)), t1.min(p.max(q)))
+}
+
+/// Makes `dash` the part of `way` from `start` to `stop`. `node` is the last node that isn't after the start.
+priv fn cut(mut dash: Skeleton, way: Skeleton, node: u64, start: f64, stop: f64) {
+    dash.nodes.clear()
+    dash.nodes.push(end_node(place_at(way, node, start), start))
+    let k = node
+    while k + 1 < way.nodes.len() && way.nodes[k + 1].at < stop {
+        k += 1
+        dash.nodes.push(way.nodes[k])
+    }
+    if stop > start { dash.nodes.push(end_node(place_at(way, k, stop), stop)) }
+}
+
+/// Lets a dash that reaches the end of a closed way go on from its start, up to `stop`.
+priv fn run_on(mut dash: Skeleton, way: Skeleton, stop: f64) {
+    dash.nodes.truncate(dash.nodes.len() - 1)
+    let k: u64 = 0
+    while k < way.nodes.len() && (k == 0 || way.nodes[k].at < stop) {
+        let n = way.nodes[k]
+        n.at += way.length
+        dash.nodes.push(n)
+        k += 1
+    }
+    if stop > 0.0 { dash.nodes.push(end_node(place_at(way, k - 1, stop), way.length + stop)) }
+}
+
+priv fn end_node(s: Spot, at: f64) -> Node { Node { x: s.x, y: s.y, in_x: s.ux, in_y: s.uy, out_x: s.ux, out_y: s.uy, at } }

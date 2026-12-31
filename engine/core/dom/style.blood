@@ -1,0 +1,240 @@
+namespace dom
+
+// Computed values: what the cascade produces and what layout and painting read.
+// Lengths are CSS px. `Style {}` holds every property's initial value.
+
+/// px + pct * basis, where pct 1.0 means 100%. When `expr` is not 0 the value is `Style.exprs[expr - 1]`
+/// instead: a min(), max() or clamp() that mixes percentages. Read it with `Style.resolve`.
+@derive(Copy, Eq, Show) pub struct Len { pub px: f32 = 0.0, pub pct: f32 = 0.0, pub expr: u32 = 0 }
+
+/// Operands are 1-based indices into the same `Style.exprs`.
+@derive(Copy, Eq, Show) pub enum Expr { Leaf(Len), Add(u32, u32), Scale(u32, f32), Min(u32, u32), Max(u32, u32) }
+
+@derive(Copy, Eq, Show) pub enum Size { Auto, None, Fixed(Len), MinContent, MaxContent, FitContent, Stretch }
+
+/// Gamma-encoded sRGB, not premultiplied, not clamped: values outside 0..1 are colours sRGB can't show.
+/// `modern` marks colours written as oklch(), oklab(), lab(), lch(), color() or color-mix(): they interpolate in
+/// Oklab, the older notations in sRGB.
+@derive(Copy, Eq, Show) pub struct Color {
+    pub r: f32 = 0.0, pub g: f32 = 0.0, pub b: f32 = 0.0, pub a: f32 = 0.0, pub modern: bool = false
+}
+
+@derive(Copy, Eq, Show) pub enum Display { None, Contents, Block, FlowRoot, Inline, InlineBlock, Flex, InlineFlex, Grid, InlineGrid }
+@derive(Copy, Eq, Show) pub enum Position { Static, Relative, Absolute, Fixed, Sticky }
+@derive(Copy, Eq, Show) pub enum Overflow { Visible, Hidden, Clip, Auto, Scroll }
+/// Every align-* and justify-* value. `Auto` only for align-self and justify-self.
+@derive(Copy, Eq, Show) pub enum Align { Auto, Normal, Start, End, Center, Stretch, Baseline, FlexStart, FlexEnd, SpaceBetween, SpaceAround, SpaceEvenly }
+@derive(Copy, Eq, Show) pub enum FlexDirection { Row, RowReverse, Column, ColumnReverse }
+@derive(Copy, Eq, Show) pub enum FlexWrap { NoWrap, Wrap, WrapReverse }
+@derive(Copy, Eq, Show) pub enum BorderStyle { None, Solid, Dashed, Dotted, Double }
+@derive(Copy, Eq, Show) pub enum TextAlign { Start, End, Left, Right, Center, Justify }
+@derive(Copy, Eq, Show) pub enum TextTransform { None, Uppercase, Lowercase, Capitalize }
+@derive(Copy, Eq, Show) pub enum WhiteSpace { Normal, NoWrap, Pre, PreWrap, PreLine, BreakSpaces }
+@derive(Copy, Eq, Show) pub enum WordBreak { Normal, BreakAll, KeepAll, BreakWord }
+@derive(Copy, Eq, Show) pub enum OverflowWrap { Normal, BreakWord, Anywhere }
+@derive(Copy, Eq, Show) pub enum TextWrap { Wrap, NoWrap, Balance, Pretty }
+@derive(Copy, Eq, Show) pub enum LineHeight { Normal, Number(f32), Px(f32) }
+/// `Shift` moves the baseline up by that much (percentages already resolved against the line height).
+@derive(Copy, Eq, Show) pub enum VerticalAlign { Baseline, Top, Bottom, Middle, TextTop, TextBottom, Sub, Super, Shift(f32) }
+@derive(Copy, Eq, Show) pub enum BlendMode { Normal, Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion, Hue, Saturation, Color, Luminosity, PlusLighter }
+@derive(Copy, Eq, Show) pub enum FillRule { NonZero, EvenOdd }
+@derive(Copy, Eq, Show) pub enum Cap { Butt, Round, Square }
+@derive(Copy, Eq, Show) pub enum Join { Miter, Round, Bevel }
+@derive(Copy, Eq, Show) pub enum BoxRef { BorderBox, PaddingBox, ContentBox, Text }
+@derive(Copy, Eq, Show) pub enum ObjectFit { Fill, Contain, Cover, None, ScaleDown }
+
+// Grid
+
+@derive(Copy, Eq, Show) pub enum Breadth { Fixed(Len), Fr(f32), Auto, MinContent, MaxContent, FitContent(Len) }
+@derive(Copy, Eq, Show) pub struct Track { pub min: Breadth = .Auto, pub max: Breadth = .Auto }
+/// One entry of a track list. repeat(4, ...) is already written out; auto-fill and auto-fit are left to layout.
+@derive(Eq, Show) pub enum TrackItem { One(Track), Names(Vec<str>), Repeat { fit: bool, tracks: Vec<TrackItem> } }
+/// `Line` counts from 1, or from the end when negative. `Named` with a number means that occurrence of the name.
+@derive(Eq, Show) pub enum GridLine { Auto, Line(i32), Span(u32), Named(str, i32), SpanNamed(str, u32) }
+@derive(Eq, Show) pub struct GridArea { pub name: str = "", pub row: u32 = 0, pub column: u32 = 0, pub rows: u32 = 1, pub columns: u32 = 1 }
+
+// Painting
+
+@derive(Copy, Eq, Show) pub struct Shadow { pub x: f32 = 0.0, pub y: f32 = 0.0, pub blur: f32 = 0.0, pub spread: f32 = 0.0, pub color: Color = Color {}, pub inset: bool = false }
+/// `at` is empty when the author gave no position. A hint has no colour of its own: `hint` is true.
+@derive(Copy, Eq, Show) pub struct Stop { pub color: Color = Color {}, pub at: Option<Len> = .None, pub hint: bool = false }
+@derive(Copy, Eq, Show) pub enum Extent { ClosestSide, ClosestCorner, FarthestSide, FarthestCorner }
+@derive(Copy, Eq, Show) pub enum GradientShape {
+    /// Degrees, clockwise from "to top".
+    Linear(f32),
+    /// "to top left" and so on: -1, 0 or 1 per axis.
+    Corner(f32, f32),
+    Circle(Extent), CircleOf(Len), Ellipse(Extent), EllipseOf(Len, Len),
+    /// Start angle in degrees. Stop positions are fractions of a turn, stored in `Len.pct`.
+    Conic(f32)
+}
+@derive(Copy, Eq, Show) pub enum MixSpace { Srgb, SrgbLinear, Oklab, Oklch, OklchLonger, Hsl, HslLonger }
+@derive(Eq, Show) pub struct Gradient {
+    pub shape: GradientShape = .Linear(180.0), pub x: Len = Len { pct: 0.5 }, pub y: Len = Len { pct: 0.5 }
+    pub repeating: bool = false, pub space: MixSpace = .Srgb, pub stops: Vec<Stop> = []
+}
+@derive(Eq, Show) pub enum Image { None, Gradient(Gradient), Url(str) }
+@derive(Copy, Eq, Show) pub enum BgSize { Auto, Cover, Contain, Of(Size, Size) }
+@derive(Copy, Eq, Show) pub enum Repeat { Repeat, NoRepeat, Space, Round }
+/// One background or mask layer, first one on top.
+@derive(Eq, Show) pub struct Backdrop {
+    pub image: Image = .None, pub x: Len = Len {}, pub y: Len = Len {}, pub size: BgSize = .Auto
+    pub repeat_x: Repeat = .Repeat, pub repeat_y: Repeat = .Repeat
+    pub origin: BoxRef = .PaddingBox, pub clip: BoxRef = .BorderBox, pub blend: BlendMode = .Normal
+    /// mask-composite: how a mask layer meets all those below it.
+    pub mix: MaskMix = .Add
+}
+/// Angles in degrees.
+@derive(Copy, Eq, Show) pub enum Transform {
+    Translate(Len, Len, f32), Scale(f32, f32, f32), Rotate(f32), RotateX(f32), RotateY(f32), Rotate3d(f32, f32, f32, f32)
+    Skew(f32, f32), Matrix(Affine), Perspective(f32)
+    /// Column by column, like matrix3d() in CSS.
+    Matrix3d([f32; 16])
+}
+@derive(Copy, Eq, Show) pub enum Filter {
+    Blur(f32), Brightness(f32), Contrast(f32), Grayscale(f32), HueRotate(f32), Invert(f32), Opacity(f32), Saturate(f32), Sepia(f32), DropShadow(Shadow)
+}
+@derive(Copy, Eq, Show) pub struct Corner { pub x: Len = Len {}, pub y: Len = Len {} }
+@derive(Copy, Eq, Show) pub struct Corners { pub top_left: Corner = Corner {}, pub top_right: Corner = Corner {}, pub bottom_right: Corner = Corner {}, pub bottom_left: Corner = Corner {} }
+@derive(Eq, Show) pub enum ClipPath {
+    None
+    Inset { top: Len, right: Len, bottom: Len, left: Len, round: Corners }
+    /// A radius of None means closest-side.
+    Circle { r: Option<Len>, x: Len, y: Len }
+    Ellipse { rx: Option<Len>, ry: Option<Len>, x: Len, y: Len }
+    Polygon { rule: FillRule, points: Vec<Corner> }
+    Path { rule: FillRule, d: str }
+}
+@derive(Copy, Eq, Show) pub struct Border { pub width: f32 = 0.0, pub style: BorderStyle = .None, pub color: Color = Color {} }
+@derive(Eq, Show) pub enum SvgPaint { None, Color(Color), Url(str) }
+
+/// What an upper mask does with those below it.
+@derive(Copy, Eq, Show) pub enum MaskMix { Add, Subtract, Intersect, Exclude }
+
+/// Properties a child takes from its parent.
+@derive(Eq, Show) pub struct Inherited {
+    pub color: Color = Color { a: 1.0 }
+    /// Handle from `Text.font`, for the family, weight, stretch and slant below.
+    pub font: u32 = 0
+    pub family: str = "", pub size: f32 = 16.0, pub weight: f32 = 400.0, pub stretch: f32 = 100.0, pub italic: bool = false
+    /// Bits of `Features`.
+    pub features: u32 = 0
+    pub line_height: LineHeight = .Normal, pub letter_spacing: f32 = 0.0, pub word_spacing: f32 = 0.0, pub indent: Len = Len {}
+    pub align: TextAlign = .Start, pub transform: TextTransform = .None, pub white_space: WhiteSpace = .Normal
+    pub word_break: WordBreak = .Normal, pub overflow_wrap: OverflowWrap = .Normal, pub text_wrap: TextWrap = .Wrap, pub tab_size: f32 = 8.0
+    pub text_shadow: Vec<Shadow> = []
+    pub visible: bool = true, pub pointer_events: bool = true, pub selectable: bool = true
+    /// The CSS keyword, "auto" by default.
+    pub cursor: str = "auto"
+    pub caret_color: Option<Color> = .None
+    /// accent-color. None: auto.
+    pub accent: Option<Color> = .None
+    pub fill: SvgPaint = .Color(Color { a: 1.0 }), pub fill_opacity: f32 = 1.0, pub fill_rule: FillRule = .NonZero, pub clip_rule: FillRule = .NonZero
+    pub stroke: SvgPaint = .None, pub stroke_opacity: f32 = 1.0, pub stroke_width: Len = Len { px: 1.0 }
+    pub cap: Cap = .Butt, pub join: Join = .Miter, pub miter_limit: f32 = 4.0, pub dashes: Vec<Len> = [], pub dash_offset: Len = Len {}
+    /// 0 start, 0.5 middle, 1 end.
+    pub text_anchor: f32 = 0.0
+    /// scrollbar-color: thumb and track. None: auto.
+    pub bar_colors: Option<(Color, Color)> = .None
+    /// -webkit-text-fill-color. Without it, letters have `color`.
+    pub letter_fill: Option<Color> = .None
+    /// -webkit-text-stroke in px, half of it outside of the letters. Without a colour of its own it has `color`.
+    pub letter_stroke: f32 = 0.0, pub letter_stroke_color: Option<Color> = .None
+    /// paint-order: strokes come first and fills cover them, for letters and shapes.
+    pub stroke_first: bool = false
+    /// ::selection. Without a colour of their own, selected letters keep theirs.
+    pub selected_background: Option<Color> = .None, pub selected_color: Option<Color> = .None
+    /// color-scheme: dark is in use. Scrollbars and controls with `native_look` are dark then.
+    pub dark: bool = false
+}
+
+/// Bits for `Text.shape`. Kerning and standard ligatures are on unless turned off.
+pub const FEATURE_TABULAR: u32 = 1
+pub const FEATURE_NO_LIGATURES: u32 = 2
+pub const FEATURE_NO_KERNING: u32 = 4
+pub const FEATURE_SMALL_CAPS: u32 = 8
+pub const FEATURE_SLASHED_ZERO: u32 = 16
+pub const FEATURE_LINING: u32 = 32
+pub const FEATURE_OLDSTYLE: u32 = 64
+
+@derive(Eq, Show) pub struct Style {
+    pub text: Inherited = Inherited {}
+    pub display: Display = .Inline, pub position: Position = .Static, pub border_box: bool = false
+    pub top: Size = .Auto, pub right: Size = .Auto, pub bottom: Size = .Auto, pub left: Size = .Auto
+    pub width: Size = .Auto, pub height: Size = .Auto
+    pub min_width: Size = .Auto, pub min_height: Size = .Auto, pub max_width: Size = .None, pub max_height: Size = .None
+    /// Width divided by height. `ratio_auto`: a replaced element prefers its natural ratio.
+    pub ratio: Option<f32> = .None, pub ratio_auto: bool = true
+    pub margin_top: Size = .Fixed(Len {}), pub margin_right: Size = .Fixed(Len {}), pub margin_bottom: Size = .Fixed(Len {}), pub margin_left: Size = .Fixed(Len {})
+    pub padding_top: Len = Len {}, pub padding_right: Len = Len {}, pub padding_bottom: Len = Len {}, pub padding_left: Len = Len {}
+    pub border_top: Border = Border {}, pub border_right: Border = Border {}, pub border_bottom: Border = Border {}, pub border_left: Border = Border {}
+    pub overflow_x: Overflow = .Visible, pub overflow_y: Overflow = .Visible
+    pub scrollbar_hidden: bool = false, pub scrollbar_thin: bool = false, pub scrollbar_stable: bool = false
+    /// The width of a vertical scrollbar and the height of a horizontal one, in CSS px. 0: it takes no room and isn't drawn.
+    pub scrollbar_w: f32 = 10.0, pub scrollbar_h: f32 = 10.0
+    /// `scrollbar-width` or `scrollbar-color` isn't auto: bars look like those of the system, in `text.bar_colors`, and there are no
+    /// scrollbar parts. Otherwise the parts say what they look like.
+    pub scrollbar_standard: bool = false
+    pub z_index: Option<i32> = .None, pub order: i32 = 0
+    pub direction: FlexDirection = .Row, pub wrap: FlexWrap = .NoWrap, pub grow: f32 = 0.0, pub shrink: f32 = 1.0, pub basis: Size = .Auto
+    pub align_items: Align = .Normal, pub align_self: Align = .Auto, pub align_content: Align = .Normal
+    pub justify_items: Align = .Normal, pub justify_self: Align = .Auto, pub justify_content: Align = .Normal
+    pub row_gap: Len = Len {}, pub column_gap: Len = Len {}
+    pub columns: Vec<TrackItem> = [], pub rows: Vec<TrackItem> = [], pub areas: Vec<GridArea> = []
+    pub auto_columns: Vec<Track> = [], pub auto_rows: Vec<Track> = [], pub flow_column: bool = false, pub flow_dense: bool = false
+    pub column_start: GridLine = .Auto, pub column_end: GridLine = .Auto, pub row_start: GridLine = .Auto, pub row_end: GridLine = .Auto
+    pub vertical_align: VerticalAlign = .Baseline, pub ellipsis: bool = false, pub line_clamp: u32 = 0
+    pub object_fit: ObjectFit = .Fill, pub object_x: Len = Len { pct: 0.5 }, pub object_y: Len = Len { pct: 0.5 }
+    /// 0 none, 1 inline-size, 2 size.
+    pub container: u32 = 0
+
+    pub background: Color = Color {}, pub backgrounds: Vec<Backdrop> = [], pub background_clip: BoxRef = .BorderBox
+    pub radii: Corners = Corners {}, pub shadows: Vec<Shadow> = []
+    pub outline: Border = Border {}, pub outline_offset: f32 = 0.0
+    /// Bits: 1 underline, 2 overline, 4 line-through. No colour means the text's.
+    pub decoration: u32 = 0, pub decoration_color: Option<Color> = .None, pub decoration_style: BorderStyle = .Solid
+    /// text-decoration-style: wavy
+    pub wavy: bool = false
+    pub decoration_thickness: Option<f32> = .None, pub underline_offset: Option<f32> = .None
+    pub opacity: f32 = 1.0, pub blend: BlendMode = .Normal, pub isolate: bool = false, pub will_change: bool = false
+    pub transforms: Vec<Transform> = [], pub translate: Option<(Len, Len)> = .None, pub rotate: Option<f32> = .None, pub scale: Option<(f32, f32)> = .None
+    /// The third values of `translate` and `scale`, and the axis that `rotate` turns about.
+    pub translate_z: f32 = 0.0, pub scale_z: f32 = 1.0, pub axis_x: f32 = 0.0, pub axis_y: f32 = 0.0, pub axis_z: f32 = 1.0
+    pub origin_x: Len = Len { pct: 0.5 }, pub origin_y: Len = Len { pct: 0.5 }, pub origin_z: f32 = 0.0
+    /// transform-box: fill-box, the default outside SVG. Inside SVG the default is view-box.
+    pub fill_box: bool = false
+    pub perspective: Option<f32> = .None, pub perspective_x: Len = Len { pct: 0.5 }, pub perspective_y: Len = Len { pct: 0.5 }, pub backface_hidden: bool = false
+    /// transform-style: preserve-3d.
+    pub keeps_3d: bool = false
+    pub filters: Vec<Filter> = [], pub backdrop_filters: Vec<Filter> = []
+    pub clip_path: ClipPath = .None, pub masks: Vec<Backdrop> = []
+    pub stop_color: Color = Color { a: 1.0 }, pub vector_effect_fixed: bool = false
+    pub touch_none: bool = false, pub drag_window: bool = false
+    /// The browser draws this control. False for `appearance: none`, and once a page has styled its background or border itself.
+    pub native_look: bool = true
+    /// `appearance: none`. A `select` without its own look still has its arrow, but not then.
+    pub bare: bool = false
+    /// `overscroll-behavior: contain` or `none`: at its end, scrolling doesn't go on with what's around.
+    pub keeps_scroll: bool = false
+    /// `scroll-behavior: smooth`
+    pub smooth_scroll: bool = false
+    /// `field-sizing: content`: a text field is as big as its text.
+    pub field_content: bool = false
+    pub exprs: Vec<Expr> = []
+}
+
+/// The value of `l` in px, for percentages of `basis`.
+pub fn Style.resolve(s: Style, l: Len, basis: f32) -> f32 {
+    if l.expr == 0 { return l.px + l.pct * basis }
+    resolve_expr(s.exprs, l.expr, basis)
+}
+
+fn resolve_expr(exprs: [Expr], at: u32, basis: f32) -> f32 {
+    match exprs[at.to_u64() - 1] {
+        .Leaf(l) => l.px + l.pct * basis
+        .Add(a, b) => resolve_expr(exprs, a, basis) + resolve_expr(exprs, b, basis)
+        .Scale(a, k) => resolve_expr(exprs, a, basis) * k
+        .Min(a, b) => { let x = resolve_expr(exprs, a, basis); let y = resolve_expr(exprs, b, basis); if x < y { x } else { y } }
+        .Max(a, b) => { let x = resolve_expr(exprs, a, basis); let y = resolve_expr(exprs, b, basis); if x > y { x } else { y } }
+    }
+}

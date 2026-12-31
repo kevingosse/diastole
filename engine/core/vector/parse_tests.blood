@@ -1,0 +1,77 @@
+/// Path strings, compared with how Chromium understands them.
+namespace vector
+
+/// Unpacks a fixture: lines of JSON up to an empty line. Returns them and what comes after.
+priv fn unpack(file: str) -> (Vec<str>, Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError, std.compress.deflate.Error, std.Malformed } {
+    let packed = std.sys.Fs.read_regular_bounded(file, 1 << 26)?
+    let data = std.compress.deflate.inflate(packed.into_vec(), std.compress.deflate.Options { max_out: 1 << 28 })?
+    let lines: Vec<str> = []
+    let at: u64 = 0
+    while data[at] != '\n' {
+        let end = at
+        while data[end] != '\n' { end += 1 }
+        lines.push(std.bytes.Bytes.from_vec(data.slice(at, end)).into_str()?)
+        at = end + 1
+    }
+    (lines, data.slice(at + 1, data.len()))
+}
+
+priv fn close_to(a: f32, b: f32, size: f32) -> bool { a == b || (a - b).abs() <= 0.00002 * (a.abs() + b.abs()) + 0.00002 * size + 0.000001 }
+
+/// Whether two paths have the same segments, apart from rounding: Chromium prints only six digits.
+priv fn same(a: Path, b: Path) -> bool {
+    if a.ops.len() != b.ops.len() || a.xs.len() != b.xs.len() { return false }
+    let size = most(most(a.hull.x1, -a.hull.x0), most(a.hull.y1, -a.hull.y0))
+    let at: u64 = 0
+    for k in 0..a.ops.len() {
+        if a.ops[k] != b.ops[k] { return false }
+        let n: u64 = match a.ops[k] {
+            .Move => 1
+            .Lines(n) => n.to_u64()
+            .Quad => 2
+            .Cubic => 3
+            .Arc => 5
+            .Close => 0
+        }
+        if a.ops[k] is .Arc {
+            let one = arc_at(a, at)
+            let two = arc_at(b, at)
+            let radius = most(one.ux.abs(), one.uy.abs()) + most(one.vx.abs(), one.vy.abs())
+            for t in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                let p = arc_point(one, t)
+                let q = arc_point(two, t)
+                // Half circles are sensitive to the last digit.
+                if (p.x - q.x).abs() + (p.y - q.y).abs() > 0.01 * radius + 0.0001 * size { return false }
+            }
+        } else {
+            for i in at..at + n { if !close_to(a.xs[i], b.xs[i], size) || !close_to(a.ys[i], b.ys[i], size) { return false } }
+        }
+        at += n
+    }
+    true
+}
+
+priv fn arc_point(a: Arc, t: f32) -> dom.Point {
+    let angle = a.start + t * a.sweep
+    dom.Point { x: a.cx + a.ux * angle.cos() + a.vx * angle.sin(), y: a.cy + a.uy * angle.cos() + a.vy * angle.sin() }
+}
+
+test "path data means the same as in Chromium" {
+    provide { std.sys.Host } {
+        let lines = unpack("vector/fixtures/path-data.bin")?.0
+        let wrong: u64 = 0
+        for line in lines {
+            let c = std.json.Cursor.new(line)
+            let d = c.str_or("d", "")?
+            let chromium = c.str_or("chromium", "")?
+            let ours = Path.parse(d)
+            let theirs = Path.parse(chromium)
+            if !same(ours, theirs) {
+                wrong += 1
+                if wrong < 20 { std.sys.Stdio.eprintln("${line}\n  ops ${ours.ops} xs ${ours.xs} ys ${ours.ys}\n  ops ${theirs.ops} xs ${theirs.xs} ys ${theirs.ys}") }
+            }
+        }
+        assert wrong == 0
+        assert lines.len() > 500
+    }
+}

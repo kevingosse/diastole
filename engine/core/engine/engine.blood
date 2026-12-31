@@ -1,0 +1,161 @@
+/// The document and everything that keeps it up to date: styles, layout, painting, and what the user does to it.
+///
+/// Times are in milliseconds on the script's clock. Positions are CSS px, except for what comes from the window.
+namespace engine
+
+pub struct Engine {
+    pub doc: dom.Doc
+    pub events: Outbox = Outbox {}
+    /// Keyboard shortcuts of macOS instead of those of Windows.
+    pub mac: bool = false
+    priv styles: css.Engine, priv layout: layout.Layout, priv painter: paint.Painter
+    /// The script's node numbers to ours, and back. 0 when there is none.
+    priv nodes: Vec<u32> = [dom.NONE, dom.ROOT], priv names: Vec<u32> = [0, 1]
+    /// The script's animations to those of `styles`.
+    priv animations: Map<u32, u32> = Map.new()
+    priv now: f64 = 0.0
+    /// Styles or boxes may be out of date.
+    priv unsettled: bool = true
+    /// The picture may be out of date.
+    priv unpainted: bool = true
+    /// An animation or a transition is running.
+    priv moving: bool = false
+    /// Groups of events that the script listens to.
+    priv wants: u32 = 0
+    /// Every <use>, and whether something changed that they may show.
+    priv uses: Vec<Use> = [], priv copies_due: bool = false
+    /// Whether there has ever been a disabled <fieldset> or something inert. Most UIs have none, and then nobody has to look for it.
+    priv has_unusable: bool = false
+    priv observed: Vec<Observed> = []
+    /// What the script is being asked about, one thing at most, and what has happened since.
+    priv pending: Vec<Pending> = [], priv later: Vec<Input> = []
+    /// What is scrolling, and which elements aren't at their start.
+    priv scrolls: Vec<Scrolling> = [], priv scrolled: Vec<u32> = []
+    priv media: css.Media = css.Media {}
+    /// The window has the keyboard. The user touched it last, not the mouse.
+    priv active: bool = false, priv by_keyboard: bool = false
+    priv pointer: PointerState = PointerState {}, priv focus: FocusState = FocusState {}
+}
+
+/// An element whose size somebody wants to know.
+@derive(Copy) struct Observed { node: u32 = 0, w: f32 = -1.0, h: f32 = -1.0, outer_w: f32 = -1.0, outer_h: f32 = -1.0, inner_w: f32 = -1.0, inner_h: f32 = -1.0 }
+
+// What `frame` returns
+pub const CHANGED: u32 = 1
+/// Call it again for the next frame.
+pub const CONTINUES: u32 = 2
+
+pub fn Engine.new(css_text: str, width: f32, height: f32, scale: f32, media: css.Media) -> Engine {
+    Engine { doc: dom.Doc.new(width, height, scale), styles: css.Engine.new(css.Sheet.parse(css_text), media), media, layout: layout.Layout.new(), painter: paint.Painter.new() }
+}
+
+pub fn Engine.resize(mut e: Engine, width: f32, height: f32, scale: f32) {
+    if e.doc.width == width && e.doc.height == height && e.doc.scale == scale { return }
+    e.doc.width = width
+    e.doc.height = height
+    e.doc.scale = scale
+    e.mark(dom.ROOT, dom.DIRTY_LAYOUT | dom.DIRTY_PAINT)
+}
+
+pub fn Engine.set_media(mut e: Engine, media: css.Media) {
+    e.media = media
+    e.styles.set_media(media)
+    e.unsettled = true
+}
+
+/// The number of a script's node, 0 if there is no such node.
+fn Engine.node(e: Engine, name: u32) -> u32 { if name.to_u64() < e.nodes.len() { e.nodes[name.to_u64()] } else { dom.NONE } }
+/// The script's number for one of ours. Pseudo-elements and text answer with their element.
+fn Engine.name(e: Engine, n: u32) -> u32 {
+    let at = n
+    while at != dom.NONE && (at.to_u64() >= e.names.len() || e.names[at.to_u64()] == 0) { at = e.doc.nodes[at.to_u64()].parent }
+    if at == dom.NONE { 0 } else { e.names[at.to_u64()] }
+}
+
+fn Engine.mark(mut e: Engine, n: u32, bits: u32) {
+    e.doc.mark(n, bits)
+    e.unsettled = true
+    e.unpainted = true
+}
+
+/// Brings styles and boxes up to date.
+pub fn Engine.settle(mut e: Engine) needs { dom.Text } {
+    if !e.unsettled { return }
+    e.refresh_copies()
+    e.unsettled = false
+    e.unpainted = true
+    // A container query can change the size of its own container's surroundings, so this could go on forever.
+    for _ in 0..3 {
+        e.moving = e.styles.update(mut e.doc, e.now / 1000.0)
+        e.report_motions()
+        e.layout.run(mut e.doc)
+        if !e.styles.containers_changed(e.doc) { break }
+    }
+    e.keep_scrolls_in_range()
+}
+
+/// Builds the picture for the time `now`. It's in `picture` afterwards, unless the result lacks CHANGED.
+pub fn Engine.frame(mut e: Engine, now: f64) -> u32 needs { dom.Text, paint.Atlas, paint.Words } {
+    let passed = std.f64.clamp(now - e.now, 0.0, 100.0)
+    e.now = now
+    if e.moving { e.unsettled = true }
+    e.scroll_on()
+    e.move_scrolls(passed)
+    e.blink()
+    e.settle()
+    // Hidden, disabled or inert elements can't keep the focus.
+    if e.focus.node != dom.NONE && !can_focus(e.doc, e.focus.node, false) {
+        e.set_focus(dom.NONE, false)
+        e.settle()
+    }
+    let scrolls = e.scrolls.len() != 0 || e.pointer.drag.kind is .Hold
+    if !e.unpainted { return if e.moving || scrolls { CONTINUES } else { 0 } }
+    e.unpainted = false
+    let marks = e.field_marks()
+    let _ = e.painter.mark_field(mut e.doc, move marks)
+    e.painter.paint(mut e.doc)
+    e.report_sizes()
+    // Something else may be under the pointer now.
+    e.update_hover()
+    if e.painter.rough && !e.moving { e.unpainted = true }
+    let result = if e.painter.frame.damage.w < 0.0 { 0 } else { CHANGED }
+    if e.moving || e.unsettled || e.unpainted || scrolls { result | CONTINUES } else { result }
+}
+
+/// When the next frame is due although nothing moves: for the blinking caret. 0: never.
+pub fn Engine.next_blink(e: Engine) -> f64 { if e.focus.field == dom.NONE { 0.0 } else { e.focus.blink_at } }
+
+/// Makes the next frame draw everything.
+pub fn Engine.draw_everything(mut e: Engine) {
+    e.painter.forget_damage()
+    e.unpainted = true
+}
+
+pub fn Engine.picture(e: Engine) -> view paint.Frame { e.painter.frame }
+
+fn Engine.report_sizes(mut e: Engine) {
+    for i in 0..e.observed.len() {
+        let o = e.observed[i]
+        let b = e.doc.boxes[o.node.to_u64()]
+        let w = std.f32.max(b.w - b.border.left - b.border.right - b.bar_w, 0.0)
+        let h = std.f32.max(b.h - b.border.top - b.border.bottom - b.bar_h, 0.0)
+        // The box inside the padding, for `contentRect`.
+        let x = std.f32.max(w - b.padding.left - b.padding.right, 0.0)
+        let y = std.f32.max(h - b.padding.top - b.padding.bottom, 0.0)
+        if w == o.w && h == o.h && b.w == o.outer_w && b.h == o.outer_h && x == o.inner_w && y == o.inner_h { continue }
+        e.observed[i] = Observed { node: o.node, w, h, outer_w: b.w, outer_h: b.h, inner_w: x, inner_h: y }
+        let target = e.name(o.node)
+        e.events.list.push(Event { kind: RESIZED, target, x, y, w: whole(w), h: whole(h), outer_w: whole(b.w), outer_h: whole(b.h) })
+    }
+}
+
+/// `Event.what`: 0 start, 1 iteration, 2 end, and 3 more for transitions.
+fn Engine.report_motions(mut e: Engine) {
+    if e.wants & G_MOTION == 0 { return }
+    for i in 0..e.styles.motions.len() {
+        let target = e.name(e.styles.motions[i].node)
+        let what = (match e.styles.motions[i].kind { .Start => 0, .Iteration => 1, .End => 2 }) + (if e.styles.motions[i].transition { 3 } else { 0 })
+        let (text, text_len) = e.events.say(e.styles.motions[i].name)
+        e.events.list.push(Event { kind: MOTION, target, what, x: e.styles.motions[i].elapsed.to_f32(), text, text_len })
+    }
+}

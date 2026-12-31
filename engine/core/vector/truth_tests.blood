@@ -1,0 +1,421 @@
+/// What a filled or stroked path should look like, computed slowly and simply, independent of the real code.
+/// Curves become very many lines, and each pixel row is measured along 64 horizontal lines.
+namespace vector
+
+priv const SCANS: u64 = 64
+
+/// A closed polygon in device pixels.
+priv struct Polygon { priv xs: Vec<f64> = [], priv ys: Vec<f64> = [] }
+
+@derive(Copy) priv struct Crosses { priv x: f64, priv winding: i32 }
+
+/// Coverage 0..255 of `polygons` in a window of w * h pixels at (0, 0).
+priv fn true_coverage(polygons: Vec<Polygon>, even_odd: bool, w: u64, h: u64) -> Vec<f32> {
+    let scans: Vec<Vec<Crosses>> = [Vec.new<Crosses>() for _ in 0..h * SCANS]
+    for p in polygons {
+        let n = p.xs.len()
+        for i in 0..n {
+            let j = if i + 1 == n { 0u64 } else { i + 1 }
+            true_edge(mut scans, p.xs[i], p.ys[i], p.xs[j], p.ys[j])
+        }
+    }
+    let out = Vec.with_capacity<f32>(w * h)
+    let changes: Vec<f64> = Vec.filled<f64>(w + 2, 0.0)
+    for y in 0..h {
+        for k in 0..w + 2 { changes[k] = 0.0 }
+        for s in y * SCANS..(y + 1) * SCANS {
+            scans[s].sort_unstable_by { a, b => if a.x < b.x { .Less } else if a.x > b.x { .Greater } else { .Equal } }
+            let winding: i32 = 0
+            for c in scans[s] {
+                let was = if even_odd { winding & 1 != 0 } else { winding != 0 }
+                winding += c.winding
+                let now = if even_odd { winding & 1 != 0 } else { winding != 0 }
+                if was != now {
+                    let x = c.x.clamp(0.0, w.to_f64())
+                    let at = x.floor()
+                    let sign = if now { 1.0 } else { -1.0 }
+                    changes[at.to_u64()] += sign * (at + 1.0 - x)
+                    changes[at.to_u64() + 1] += sign * (x - at)
+                }
+            }
+        }
+        let sum: f64 = 0.0
+        for k in 0..w {
+            sum += changes[k]
+            out.push((sum / SCANS.to_f64() * 255.0).to_f32())
+        }
+    }
+    out
+}
+
+priv fn true_edge(mut scans: Vec<Vec<Crosses>>, x0: f64, y0: f64, x1: f64, y1: f64) {
+    let scale = SCANS.to_f64()
+    let top = if y0 < y1 { y0 } else { y1 }
+    let bottom = if y0 < y1 { y1 } else { y0 }
+    // Sample k is at (k + 0.5) / SCANS.
+    let first = (top * scale - 0.5).ceil().clamp(0.0, scans.len().to_f64()).to_u64()
+    let end = (bottom * scale - 0.5).ceil().clamp(0.0, scans.len().to_f64()).to_u64()
+    let slope = (x1 - x0) / (y1 - y0)
+    for k in first..end {
+        let y = (k.to_f64() + 0.5) / scale
+        scans[k].push(Crosses { x: x0 + (y - y0) * slope, winding: if y1 > y0 { 1 } else { -1 } })
+    }
+}
+
+/// Points along a subpath in user space.
+priv struct Trail { priv marks: Vec<Mark> = [], priv closed: bool = false, priv drawn: bool = false }
+
+@derive(Copy) priv struct Mark {
+    priv x: f64 = 0.0, priv y: f64 = 0.0
+    /// The exact directions of the path before and after it.
+    priv in_x: f64 = 0.0, priv in_y: f64 = 0.0, priv out_x: f64 = 0.0, priv out_y: f64 = 0.0
+    /// Between two segments, not inside of a curve.
+    priv corner: bool = true
+}
+
+/// Adds a point that is reached in the direction (`dx`, `dy`), and left in the same one until something else is known.
+priv fn Trail.add(mut t: Trail, x: f64, y: f64, dx: f64, dy: f64, corner: bool) {
+    let last = t.marks[t.marks.len() - 1]
+    let l = (dx * dx + dy * dy).sqrt()
+    let ux = if l > 0.0 { dx / l } else { last.out_x }
+    let uy = if l > 0.0 { dy / l } else { last.out_y }
+    t.marks.push(Mark { x, y, in_x: ux, in_y: uy, out_x: ux, out_y: uy, corner })
+}
+
+priv fn Trail.leave(mut t: Trail, x: f64, y: f64) {
+    let l = (x * x + y * y).sqrt()
+    let last = t.marks.len() - 1
+    if l > 0.0 {
+        t.marks[last].out_x = x / l
+        t.marks[last].out_y = y / l
+    }
+}
+
+/// The subpaths of `p` in very fine steps. `scale` is how many pixels a unit covers.
+priv fn true_trails(p: Path, scale: f64) -> Vec<Trail> {
+    let out: Vec<Trail> = []
+    let now = Trail {}
+    let at: u64 = 0
+    for op in p.ops {
+        if op is .Move {
+            if now.marks.len() > 0 { out.push(std.mem.replace(mut now, Trail {})) }
+            now.marks.push(Mark { x: p.xs[at].to_f64(), y: p.ys[at].to_f64() })
+            at += 1
+            continue
+        }
+        now.drawn = true
+        let from = now.marks[now.marks.len() - 1]
+        let x0 = from.x
+        let y0 = from.y
+        match op {
+            .Move => {}
+            .Lines(n) => {
+                for k in at..at + n.to_u64() { true_line(mut now, p.xs[k].to_f64(), p.ys[k].to_f64(), scale) }
+                at += n.to_u64()
+            }
+            .Quad => {
+                let x1 = p.xs[at].to_f64()
+                let y1 = p.ys[at].to_f64()
+                let x2 = p.xs[at + 1].to_f64()
+                let y2 = p.ys[at + 1].to_f64()
+                true_cubic(mut now, [x0, x0 + (x1 - x0) * 2.0 / 3.0, x2 + (x1 - x2) * 2.0 / 3.0, x2], [y0, y0 + (y1 - y0) * 2.0 / 3.0, y2 + (y1 - y2) * 2.0 / 3.0, y2], scale)
+                at += 2
+            }
+            .Cubic => {
+                true_cubic(mut now, [x0, p.xs[at].to_f64(), p.xs[at + 1].to_f64(), p.xs[at + 2].to_f64()], [y0, p.ys[at].to_f64(), p.ys[at + 1].to_f64(), p.ys[at + 2].to_f64()], scale)
+                at += 3
+            }
+            .Arc => {
+                true_arc(mut now, arc_at(p, at), p.xs[at + 4].to_f64(), p.ys[at + 4].to_f64(), scale)
+                at += 5
+            }
+            .Close => {
+                true_line(mut now, now.marks[0].x, now.marks[0].y, scale)
+                now.closed = true
+            }
+        }
+    }
+    if now.marks.len() > 0 { out.push(now) }
+    out
+}
+
+priv fn true_line(mut t: Trail, x: f64, y: f64, scale: f64) {
+    let last = t.marks[t.marks.len() - 1]
+    let dx = x - last.x
+    let dy = y - last.y
+    // Lines as short as that are only there because of rounding, and don't count.
+    if std.f64.max(dx.abs(), dy.abs()) * scale <= 1.0 / 4096.0 { return }
+    t.leave(dx, dy)
+    t.add(x, y, dx, dy, true)
+}
+
+priv fn true_steps(bend: f64) -> u64 { (bend / (8.0 * 0.0004)).sqrt().clamp(8.0, 3000.0).to_u64() }
+
+priv fn true_cubic(mut t: Trail, x: [f64; 4], y: [f64; 4], scale: f64) {
+    if x[0] == x[1] && x[1] == x[2] && x[2] == x[3] && y[0] == y[1] && y[1] == y[2] && y[2] == y[3] { return }
+    let bend = 0.0
+    for k in 0..2u64 {
+        let bx = x[k] - 2.0 * x[k + 1] + x[k + 2]
+        let by = y[k] - 2.0 * y[k + 1] + y[k + 2]
+        bend = std.f64.max(bend, 6.0 * (bx * bx + by * by).sqrt())
+    }
+    let n = true_steps(bend * scale)
+    // The direction at an end is towards the nearest control point that isn't in the same place.
+    for k in 1..4u64 {
+        if (x[k] - x[0]).abs() + (y[k] - y[0]).abs() > 0.0000001 {
+            t.leave(x[k] - x[0], y[k] - y[0])
+            break
+        }
+    }
+    for i in 1..n {
+        let s = i.to_f64() / n.to_f64()
+        let r = 1.0 - s
+        let px = r * r * r * x[0] + 3.0 * r * r * s * x[1] + 3.0 * r * s * s * x[2] + s * s * s * x[3]
+        let py = r * r * r * y[0] + 3.0 * r * r * s * y[1] + 3.0 * r * s * s * y[2] + s * s * s * y[3]
+        let dx = r * r * (x[1] - x[0]) + 2.0 * r * s * (x[2] - x[1]) + s * s * (x[3] - x[2])
+        let dy = r * r * (y[1] - y[0]) + 2.0 * r * s * (y[2] - y[1]) + s * s * (y[3] - y[2])
+        t.add(px, py, dx, dy, false)
+    }
+    for k in [2u64, 1, 0] {
+        if (x[k] - x[3]).abs() + (y[k] - y[3]).abs() > 0.0000001 {
+            t.add(x[3], y[3], x[3] - x[k], y[3] - y[k], true)
+            break
+        }
+    }
+}
+
+priv fn true_arc(mut t: Trail, a: Arc, x: f64, y: f64, scale: f64) {
+    let r = (a.ux.to_f64() * a.ux.to_f64() + a.uy.to_f64() * a.uy.to_f64() + a.vx.to_f64() * a.vx.to_f64() + a.vy.to_f64() * a.vy.to_f64()).sqrt()
+    let sweep = a.sweep.to_f64()
+    let n = true_steps(r * sweep * sweep * scale)
+    let side = if sweep < 0.0 { -1.0 } else { 1.0 }
+    for i in 0..=n {
+        let (s, c) = (a.start.to_f64() + sweep * i.to_f64() / n.to_f64()).sin_cos()
+        let dx = (a.vx.to_f64() * c - a.ux.to_f64() * s) * side
+        let dy = (a.vy.to_f64() * c - a.uy.to_f64() * s) * side
+        if i == 0 {
+            t.leave(dx, dy)
+        } else if i == n {
+            t.add(x, y, dx, dy, true)
+        } else {
+            t.add(a.cx.to_f64() + a.ux.to_f64() * c + a.vx.to_f64() * s, a.cy.to_f64() + a.uy.to_f64() * c + a.vy.to_f64() * s, dx, dy, false)
+        }
+    }
+}
+
+priv fn to_device(m: dom.Affine, x: f64, y: f64) -> (f64, f64) {
+    (m.a.to_f64() * x + m.c.to_f64() * y + m.e.to_f64(), m.b.to_f64() * x + m.d.to_f64() * y + m.f.to_f64())
+}
+
+priv fn true_scale(m: dom.Affine) -> f64 { (m.a.to_f64() * m.a.to_f64() + m.b.to_f64() * m.b.to_f64() + m.c.to_f64() * m.c.to_f64() + m.d.to_f64() * m.d.to_f64()).sqrt() }
+
+priv fn true_fill(p: Path, m: dom.Affine, even_odd: bool, w: u64, h: u64) -> Vec<f32> {
+    let polygons: Vec<Polygon> = []
+    for t in true_trails(p, true_scale(m)) {
+        let polygon = Polygon {}
+        for a in t.marks {
+            let (x, y) = to_device(m, a.x, a.y)
+            polygon.xs.push(x)
+            polygon.ys.push(y)
+        }
+        polygons.push(polygon)
+    }
+    true_coverage(polygons, even_odd, w, h)
+}
+
+/// Pieces of a stroke, all going round in the same direction: then the non-zero rule fills their union.
+priv struct Pieces { priv polygons: Vec<Polygon> = [], priv m: dom.Affine = dom.Affine {}, priv half: f64 = 0.0 }
+
+/// Adds a convex polygon.
+priv fn Pieces.add(mut p: Pieces, points: [(f64, f64)]) {
+    let area: f64 = 0.0
+    for k in 0..points.len {
+        let a = points[k]
+        let b = points[(k + 1) % points.len]
+        area += a.0 * b.1 - b.0 * a.1
+    }
+    let polygon = Polygon {}
+    for k in 0..points.len {
+        let a = if area >= 0.0 { points[k] } else { points[points.len - 1 - k] }
+        let (x, y) = to_device(p.m, a.0, a.1)
+        polygon.xs.push(x)
+        polygon.ys.push(y)
+    }
+    p.polygons.push(polygon)
+}
+
+/// Part of a disc: from the direction (`ux`, `uy`) on by `angle`.
+priv fn Pieces.sector(mut p: Pieces, x: f64, y: f64, ux: f64, uy: f64, angle: f64) {
+    let n = (angle.abs() * 60.0).to_u64() + 2
+    let points: Vec<(f64, f64)> = [(x, y)]
+    for k in 0..=n {
+        let (s, c) = (angle * k.to_f64() / n.to_f64()).sin_cos()
+        points.push((x + (ux * c - uy * s) * p.half, y + (uy * c + ux * s) * p.half))
+    }
+    p.add(points)
+}
+
+/// Everything between the lines across the way at two neighbouring marks.
+priv fn Pieces.stretch(mut p: Pieces, a: Mark, b: Mark) {
+    let h = p.half
+    let l0 = (a.x + a.out_y * h, a.y - a.out_x * h)
+    let r0 = (a.x - a.out_y * h, a.y + a.out_x * h)
+    let l1 = (b.x + b.in_y * h, b.y - b.in_x * h)
+    let r1 = (b.x - b.in_y * h, b.y + b.in_x * h)
+    let sin = a.out_x * b.in_y - a.out_y * b.in_x
+    let cos = a.out_x * b.in_x + a.out_y * b.in_y
+    if cos < 0.9988 {
+        // A tight turn sweeps over both sides.
+        let angle = sin.atan2(cos)
+        p.sector(b.x, b.y, a.out_y, -a.out_x, angle)
+        p.sector(b.x, b.y, -a.out_y, a.out_x, angle)
+        if cos < 0.8 { return }
+    }
+    let side = if sin > 0.0 { -1.0 } else { 1.0 }
+    let reach = if sin != 0.0 { ((b.x - a.x) * -b.in_x - (b.y - a.y) * b.in_y) * side / sin } else { h }
+    if reach >= 0.0 && reach < h {
+        // The lines cross.
+        let c = (a.x + a.out_y * side * reach, a.y - a.out_x * side * reach)
+        p.add([l0, l1, c])
+        p.add([r0, r1, c])
+    } else {
+        p.add([l0, l1, r1, r0])
+    }
+}
+
+priv fn Pieces.join(mut p: Pieces, b: Mark, s: Stroke) {
+    let h = p.half
+    let sin = b.in_x * b.out_y - b.in_y * b.out_x
+    let cos = b.in_x * b.out_x + b.in_y * b.out_y
+    let side = if sin >= 0.0 { 1.0 } else { -1.0 }
+    if s.join is .Round {
+        // Turning right back, `sin` can be -0.0. That still is half a turn to this side.
+        p.sector(b.x, b.y, b.in_y * side, -b.in_x * side, sin.abs().atan2(cos) * side)
+        return
+    }
+    let a0 = (b.x + b.in_y * side * h, b.y - b.in_x * side * h)
+    let a1 = (b.x + b.out_y * side * h, b.y - b.out_x * side * h)
+    let miter = (2.0 / (1.0 + cos)).sqrt()
+    if s.join is .Miter && miter <= s.miter_limit.to_f64() {
+        let k = side * h / (1.0 + cos)
+        p.add([(b.x, b.y), a0, (b.x + (b.in_y + b.out_y) * k, b.y - (b.in_x + b.out_x) * k), a1])
+    } else {
+        p.add([(b.x, b.y), a0, a1])
+    }
+}
+
+/// The end of a way that arrives in the direction (`ux`, `uy`).
+priv fn Pieces.cap(mut p: Pieces, x: f64, y: f64, ux: f64, uy: f64, cap: dom.Cap) {
+    let h = p.half
+    match cap {
+        .Butt => {}
+        .Round => p.sector(x, y, uy, -ux, std.f64.PI)
+        .Square => p.add([(x + uy * h, y - ux * h), (x + (uy + ux) * h, y - (ux - uy) * h), (x - (uy - ux) * h, y + (ux + uy) * h), (x - uy * h, y + ux * h)])
+    }
+}
+
+priv fn Pieces.trail(mut p: Pieces, marks: [Mark], closed: bool, s: Stroke) {
+    let n = marks.len
+    if n < 2 || (n == 2 && marks[0].x == marks[1].x && marks[0].y == marks[1].y) {
+        if s.cap is .Round { p.sector(marks[0].x, marks[0].y, 1.0, 0.0, std.f64.TAU) }
+        if s.cap is .Square {
+            let h = p.half
+            p.add([(marks[0].x - h, marks[0].y - h), (marks[0].x + h, marks[0].y - h), (marks[0].x + h, marks[0].y + h), (marks[0].x - h, marks[0].y + h)])
+        }
+        return
+    }
+    for k in 1..n {
+        p.stretch(marks[k - 1], marks[k])
+        if marks[k].corner && k + 1 < n { p.join(marks[k], s) }
+    }
+    if closed {
+        p.join(Mark { out_x: marks[0].out_x, out_y: marks[0].out_y, ..marks[n - 1] }, s)
+    } else {
+        p.cap(marks[n - 1].x, marks[n - 1].y, marks[n - 1].in_x, marks[n - 1].in_y, s.cap)
+        p.cap(marks[0].x, marks[0].y, -marks[0].out_x, -marks[0].out_y, s.cap)
+    }
+}
+
+priv fn cut_mark(a: Mark, b: Mark, t: f64) -> Mark {
+    let ux = a.out_x + (b.in_x - a.out_x) * t
+    let uy = a.out_y + (b.in_y - a.out_y) * t
+    let l = (ux * ux + uy * uy).sqrt()
+    Mark { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, in_x: ux / l, in_y: uy / l, out_x: ux / l, out_y: uy / l }
+}
+
+/// The part of a trail between two distances from its start.
+priv fn part(marks: [Mark], from: f64, to: f64) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    let at: f64 = 0.0
+    for k in 1..marks.len {
+        let a = marks[k - 1]
+        let b = marks[k]
+        let l = ((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)).sqrt()
+        let end = at + l
+        // A dash that starts at a corner belongs to what comes after it.
+        if out.len() == 0 && end > from {
+            out.push(cut_mark(a, b, ((from - at) / l).clamp(0.0, 1.0)))
+        }
+        if out.len() > 0 && end >= to {
+            out.push(cut_mark(a, b, ((to - at) / l).clamp(0.0, 1.0)))
+            return out
+        }
+        if out.len() > 0 { out.push(b) }
+        at = end
+    }
+    out
+}
+
+priv fn true_stroke(p: Path, s: Stroke, m: dom.Affine, w: u64, h: u64) -> Vec<f32> {
+    let pieces = Pieces { m, half: s.width.to_f64() * 0.5 }
+    let total: f64 = 0.0
+    for d in s.dashes { total += d.to_f64() }
+    for t in true_trails(p, true_scale(m)) {
+        if !t.drawn || (t.marks.len() < 2 && !s.dots) { continue }
+        if total <= 0.0 || t.marks.len() < 2 {
+            pieces.trail(t.marks, t.closed && t.marks.len() > 1, s)
+            continue
+        }
+        let length: f64 = 0.0
+        for k in 1..t.marks.len() {
+            let dx = t.marks[k].x - t.marks[k - 1].x
+            let dy = t.marks[k].y - t.marks[k - 1].y
+            length += (dx * dx + dy * dy).sqrt()
+        }
+        // Walk through the pattern from its own start, which is at or before that of the trail.
+        let n = s.dashes.len()
+        let round = if n % 2 == 1 { 2.0 * total } else { total }
+        let offset = s.dash_offset.to_f64()
+        let at = -(offset - (offset / round).floor() * round)
+        let k: u64 = 0
+        let first: Option<f64> = .None
+        while at < length {
+            let end = at + s.dashes[k % n].to_f64()
+            if k % 2 == 0 && t.closed && at <= 0.0 && end >= length {
+                pieces.trail(t.marks, true, s)
+            } else if k % 2 == 0 && end >= 0.0 && (end > 0.0 || at == 0.0) {
+                let from = std.f64.max(at, 0.0)
+                let to = std.f64.min(end, length)
+                if t.closed && at <= 0.0 && end < length {
+                    first = .Some(to)
+                } else if t.closed && end >= length && first is .Some(more) {
+                    let marks = part(t.marks, from, length)
+                    let rest = part(t.marks, 0.0, more)
+                    let last = marks.len() - 1
+                    marks[last].out_x = rest[0].out_x
+                    marks[last].out_y = rest[0].out_y
+                    marks[last].corner = true
+                    for i in 1..rest.len() { marks.push(rest[i]) }
+                    pieces.trail(marks, false, s)
+                    first = .None
+                } else {
+                    pieces.trail(part(t.marks, from, to), false, s)
+                }
+            }
+            at = end
+            k += 1
+        }
+        if first is .Some(to) { pieces.trail(part(t.marks, 0.0, to), false, s) }
+    }
+    true_coverage(pieces.polygons, false, w, h)
+}

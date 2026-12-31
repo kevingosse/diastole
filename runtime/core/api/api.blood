@@ -1,0 +1,328 @@
+/// The core's C interface. runtime/src/core.cpp is the only one who uses it.
+///
+/// The core never calls the host in the middle of its work. What the host has to do is handed over at the very end of a
+/// call, one after the other, and the host may only take note of it: the next call can come once this one has returned.
+///
+/// There are two handles. The desk holds what the app reaches from any of its threads, the session everything else. Only one
+/// thread at a time may use them, so the host needs a lock. The functions without a handle need none.
+///
+/// If something in here goes wrong ("trap"), the call gives 0 and blood_last_trap_msg() says why. The handle is of no use
+/// after that. The desk outlives a mistake in the session, and with it the app's data.
+namespace api
+
+extern service Host {
+    /// Before (1) and after (0) the core uses the disk. Other threads may use the desk meanwhile.
+    @indirect fn gate(f: u64, me: u64, open: u32)
+    /// Something to do, see core.Do.
+    @indirect fn effect(f: u64, me: u64, what: u32, flag: u32, ui: u64, number: u64, value: f64, text: [u8], more: [u8])
+    /// A text that belongs to the result of the call: mostly why it gives 0.
+    @indirect fn say(f: u64, me: u64, text: [u8])
+}
+
+// ---- the app's side ------------------------------------------------------------------------------------------------
+
+/// The desk for a contract, or 0 and why.
+@export("dia_core_open") pub fn open(contract: [u8], check: u32, say: u64, me: u64) -> u64 {
+    let why = ""
+    let desk: u64 = 0
+    try { desk = std.hot.try_box_new_shared(core.Desk.open(contract, check != 0)?).ok() ?? 0 } catch { core.Refused { why: w } => why = w }
+    if desk == 0 { provide { std.Unsafe } { provide { Host } { Host.say(say, me, why) } } }
+    desk
+}
+@export("dia_core_close") pub fn close(desk: u64) { let _ = std.hot.try_box_drop<core.Desk>(desk) }
+
+/// Says {"streams":{name:[offset,length]}}: where the streams are in their common block of floats.
+@export("dia_core_stream_layout") pub fn stream_layout(desk: u64, say: u64, me: u64) -> u32 {
+    let text = std.hot.try_with_box_mut<core.Desk, Vec<u8>>(desk, { mut d => d.stream_layout() }) ?? return 0
+    provide { std.Unsafe } { provide { Host } { Host.say(say, me, text) } }
+    1
+}
+
+/// Reads what the app wants to change, for dia_core_change(). `remove` is -1 to set a value, otherwise it's a splice.
+/// Needs no lock. 0 and why if it's nonsense.
+@export("dia_core_read_change") pub fn read_change(path: [u8], json: [u8], index: u64, remove: i64, say: u64, me: u64) -> u64 {
+    let why = ""
+    let change: u64 = 0
+    let splice: Option<core.Splice> = if remove < 0 { .None } else { .Some(core.Splice { index, remove: remove.to_u64() }) }
+    try { change = std.hot.try_box_new_shared(core.read_wish(path, json, splice)?).ok() ?? 0 } catch { core.Refused { why: w } => why = w }
+    if change == 0 { provide { std.Unsafe } { provide { Host } { Host.say(say, me, why) } } }
+    change
+}
+/// Uses up `change`. 0 and why if it isn't possible, 1 if everything is like that already, 2 if there is something new to send.
+@export("dia_core_change") pub fn change(desk: u64, change: u64, say: u64, me: u64) -> u32 {
+    let wish = std.hot.try_box_into_inner<core.Wish>(change) ?? return 0
+    let why = ""
+    let done = std.hot.try_with_box_mut<core.Desk, u32>(desk, { mut d =>
+        let is_new = d.fulfil(move wish) catch { core.Refused { why: w } => { why = w; return 0 } }
+        if is_new { 2 } else { 1 }
+    }) ?? 0
+    if done == 0 { provide { std.Unsafe } { provide { Host } { Host.say(say, me, why) } } }
+    done
+}
+
+/// Reads an answer to a command, for dia_core_reply(). Needs no lock. 0 and why if it isn't JSON.
+@export("dia_core_read_answer") pub fn read_answer(json: [u8], say: u64, me: u64) -> u64 {
+    let why = ""
+    let value: u64 = 0
+    try { value = std.hot.try_box_new_shared(core.parse_json(json)?).ok() ?? 0 } catch {
+        e => why = "the answer isn't valid JSON: ${e.text()}"
+    }
+    if value == 0 { provide { std.Unsafe } { provide { Host } { Host.say(say, me, why) } } }
+    value
+}
+/// The app's answer to a command. Uses up `value`; 0 means that the command failed because of `failure`. Gives 0 and why if
+/// nobody waits under this id, or if it isn't what the contract promises. dia_core_flush_answers() sends the answers.
+@export("dia_core_reply") pub fn reply(desk: u64, call_id: u64, value: u64, failure: [u8], say: u64, me: u64) -> u32 {
+    let given: Option<core.Json> = if value == 0 { .None } else { std.hot.try_box_into_inner<core.Json>(value) }
+    let why = ""
+    let done = std.hot.try_with_box_mut<core.Desk, u32>(desk, { mut d =>
+        d.answer(call_id, given, failure) catch { core.Refused { why: w } => { why = w; return 0 } }
+        1
+    }) ?? 0
+    if done == 0 { provide { std.Unsafe } { provide { Host } { Host.say(say, me, why) } } }
+    done
+}
+
+// ---- the session ---------------------------------------------------------------------------------------------------
+
+/// The host's functions, and what it wants to get along with every call.
+@derive(Copy) struct Contact { effect: u64 = 0, gate: u64 = 0, me: u64 = 0 }
+struct Shell { session: core.Session, contact: Contact }
+
+fn contact_of(session: u64) -> Contact { std.hot.try_with_box_mut<Shell, Contact>(session, { mut s => s.contact }) ?? Contact {} }
+
+/// The disk, with the gate open.
+layer Unlocked(c: Contact): core.Disk needs { core.Disk, Host } {
+    fn open_package(path: str) -> core.Package fails { core.Refused } {
+        let why = ""
+        Host.gate(c.gate, c.me, 1)
+        let package = core.Disk.open_package(path) catch { core.Refused { why: w } => { why = w; core.no_package() } }
+        Host.gate(c.gate, c.me, 0)
+        if !why.is_empty() { fail core.Refused { why } }
+        package
+    }
+    fn read(path: str) -> Option<Vec<u8>> {
+        Host.gate(c.gate, c.me, 1)
+        let bytes = core.Disk.read(path)
+        Host.gate(c.gate, c.me, 0)
+        bytes
+    }
+    fn write(path: str, bytes: Vec<u8>) -> () {
+        Host.gate(c.gate, c.me, 1)
+        core.Disk.write(path, bytes)
+        Host.gate(c.gate, c.me, 0)
+    }
+    fn remove(path: str) -> () {
+        Host.gate(c.gate, c.me, 1)
+        core.Disk.remove(path)
+        Host.gate(c.gate, c.me, 0)
+    }
+    fn size(path: str) -> Option<u64> {
+        Host.gate(c.gate, c.me, 1)
+        let size = core.Disk.size(path)
+        Host.gate(c.gate, c.me, 0)
+        size
+    }
+    fn make_folder(path: str) -> () {
+        Host.gate(c.gate, c.me, 1)
+        core.Disk.make_folder(path)
+        Host.gate(c.gate, c.me, 0)
+    }
+}
+
+/// Everything else around the app's data. `folder`: where pushed packages are kept. `effect` gets everything the host has to
+/// do, and `gate` hears when others may use the desk, both together with `me`.
+@export("dia_core_begin") pub fn begin(
+    desk: u64, folder: [u8], builtin_ui: [u8], app_id: [u8], fresh: u32, use_engine: u32, effect: u64, gate: u64, me: u64,
+) -> u64 {
+    let contract = std.hot.try_with_box_mut<core.Desk, core.Contract>(desk, { mut d => d.contract.clone() }) ?? return 0
+    provide { std.sys.SystemFs, std.sys.Clock.Live, core.Disk.Real } {
+        let library = core.Library.open(std.text.from_utf8_lossy(folder))
+        let session = core.Session.new(
+            desk, contract, library, std.text.from_utf8_lossy(builtin_ui), std.text.from_utf8_lossy(app_id), fresh != 0, use_engine != 0,
+        )
+        std.hot.try_box_new_shared(Shell { session, contact: Contact { effect, gate, me } }).ok() ?? 0
+    }
+}
+@export("dia_core_end") pub fn end(session: u64) { let _ = std.hot.try_box_drop<Shell>(session) }
+
+/// Lets the session take in an event at the time `now`, then tells the host what to do. 0 if the session is gone.
+fn enter(session: u64, now: f64, event: (mut core.Session) -> ()) -> u32 needs { std.Unsafe, Host, core.Disk } {
+    let c = Contact {}
+    let list = std.hot.try_with_box_mut<Shell, Vec<core.Effect>>(session, { mut s =>
+        s.session.now = now
+        s.session.arrived()
+        event(mut s.session)
+        s.session.end_turn()
+        c = s.contact
+        std.mem.take(mut s.session.effects)
+    }) ?? return 0
+    for e in list { Host.effect(c.effect, c.me, e.what.number(), if e.flag { 1 } else { 0 }, e.ui, e.number, e.value, e.text, e.more) }
+    1
+}
+fn text(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+/// Who asked for a change: a client of the control pipe, with its own name for the request as JSON, or nobody.
+fn asker(client: u64, id: [u8]) -> core.Asker { core.Asker { client, id: id.to_vec() } }
+
+/// What the effect Show asked for is done. The host has to say so at once.
+@export("dia_core_arrived") pub fn arrived(session: u64, now: f64) -> u32 {
+    provide { std.Unsafe } { provide { Host, std.sys.SystemFs, std.sys.Clock.Live, core.Disk.Real, Unlocked(contact_of(session)) } {
+        enter(session, now, { mut s => s.arrived() })
+    } }
+}
+
+/// Brings up the first UI.
+@export("dia_core_launch") pub fn launch(session: u64, now: f64) -> u32 {
+    provide { std.Unsafe } { provide { Host, std.sys.SystemFs, std.sys.Clock.Live, core.Disk.Real, Unlocked(contact_of(session)) } {
+        enter(session, now, { mut s => s.launch() })
+    } }
+}
+
+/// Replaces the UI with the package at `path`. `client`: who gets an answer, or 0.
+@export("dia_core_push") pub fn push(session: u64, now: f64, path: [u8], client: u64, id: [u8]) -> u32 {
+    provide { std.Unsafe } { provide { Host, std.sys.SystemFs, std.sys.Clock.Live, core.Disk.Real, Unlocked(contact_of(session)) } {
+        enter(session, now, { mut s => s.push(text(path), asker(client, id)) })
+    } }
+}
+
+/// Back to the UI before this one. 2 if there is none.
+@export("dia_core_rollback") pub fn rollback(session: u64, now: f64, why: [u8], client: u64, id: [u8]) -> u32 {
+    let found = true
+    let done = provide { std.Unsafe } { provide { Host, std.sys.SystemFs, std.sys.Clock.Live, core.Disk.Real, Unlocked(contact_of(session)) } {
+        enter(session, now, { mut s => found = s.rollback(text(why), asker(client, id)) })
+    } }
+    if found { done } else { 2 }
+}
+
+/// Back to the UI that comes with the app.
+@export("dia_core_reset") pub fn reset(session: u64, now: f64, why: [u8], client: u64, id: [u8]) -> u32 {
+    provide { std.Unsafe } { provide { Host, std.sys.SystemFs, std.sys.Clock.Live, core.Disk.Real, Unlocked(contact_of(session)) } {
+        enter(session, now, { mut s => s.reset(text(why), asker(client, id)) })
+    } }
+}
+
+/// The reserved key: back once, or to the built-in UI if it's pressed twice.
+@export("dia_core_rescue") pub fn rescue(session: u64, now: f64) -> u32 {
+    provide { std.Unsafe } { provide { Host, std.sys.SystemFs, std.sys.Clock.Live, core.Disk.Real, Unlocked(contact_of(session)) } {
+        enter(session, now, { mut s => s.rescue() })
+    } }
+}
+
+/// The app is closing. If the UI was fine, it will be there next time.
+@export("dia_core_shut") pub fn shut(session: u64, now: f64) -> u32 {
+    provide { std.Unsafe } { provide { Host, std.sys.SystemFs, std.sys.Clock.Live, core.Disk.Real, Unlocked(contact_of(session)) } {
+        enter(session, now, { mut s => s.close() })
+    } }
+}
+
+@export("dia_core_set_visible") pub fn set_visible(session: u64, now: f64, visible: u32) -> u32 {
+    provide { std.Unsafe } { provide { Host, std.sys.SystemFs, std.sys.Clock.Live, core.Disk.Real, Unlocked(contact_of(session)) } {
+        enter(session, now, { mut s => s.set_visible(visible != 0) })
+    } }
+}
+
+/// Sends the UIs what changed on the desk.
+@export("dia_core_flush") pub fn flush(session: u64, now: f64) -> u32 {
+    provide { std.Unsafe } { provide { Host, std.sys.SystemFs, std.sys.Clock.Live, core.Disk.Real, Unlocked(contact_of(session)) } {
+        enter(session, now, { mut s => s.flush() })
+    } }
+}
+
+/// Sends the UIs the answers to their commands.
+@export("dia_core_flush_answers") pub fn flush_answers(session: u64, now: f64) -> u32 {
+    provide { std.Unsafe } { provide { Host, std.sys.SystemFs, std.sys.Clock.Live, core.Disk.Real, Unlocked(contact_of(session)) } {
+        enter(session, now, { mut s => s.flush_answers() })
+    } }
+}
+
+/// The alarm went off.
+@export("dia_core_tick") pub fn tick(session: u64, now: f64) -> u32 {
+    provide { std.Unsafe } { provide { Host, std.sys.SystemFs, std.sys.Clock.Live, core.Disk.Real, Unlocked(contact_of(session)) } {
+        enter(session, now, { mut s => s.tick() })
+    } }
+}
+
+/// A remark for the log.
+@export("dia_core_warn") pub fn warn(session: u64, now: f64, remark: [u8]) -> u32 {
+    provide { std.Unsafe } { provide { Host, std.sys.SystemFs, std.sys.Clock.Live, core.Disk.Real, Unlocked(contact_of(session)) } {
+        enter(session, now, { mut s => s.warn(text(remark)) })
+    } }
+}
+
+/// A surface is there. `limit`: how long it may take until its UI starts loading, in ms.
+@export("dia_core_created") pub fn created(session: u64, now: f64, ui: u64, in_browser: u32, limit: f64) -> u32 {
+    provide { std.Unsafe } { provide { Host, std.sys.SystemFs, std.sys.Clock.Live, core.Disk.Real, Unlocked(contact_of(session)) } {
+        enter(session, now, { mut s => s.created(ui, in_browser != 0, limit) })
+    } }
+}
+
+/// Everything is set up and the UI's script starts loading.
+@export("dia_core_loading") pub fn loading(session: u64, now: f64, ui: u64) -> u32 {
+    provide { std.Unsafe } { provide { Host, std.sys.SystemFs, std.sys.Clock.Live, core.Disk.Real, Unlocked(contact_of(session)) } {
+        enter(session, now, { mut s => s.loading(ui) })
+    } }
+}
+
+/// A message from a UI: untrusted text, maybe not even JSON.
+@export("dia_core_message") pub fn message(session: u64, now: f64, ui: u64, message: [u8]) -> u32 {
+    provide { std.Unsafe } { provide { Host, std.sys.SystemFs, std.sys.Clock.Live, core.Disk.Real, Unlocked(contact_of(session)) } {
+        enter(session, now, { mut s => s.message(ui, message) })
+    } }
+}
+
+/// Nothing more will come from a surface. `loss`: 0 only this one, 1 its browser with everything in it, 2 our own engine.
+@export("dia_core_lost") pub fn lost(session: u64, now: f64, ui: u64, loss: u32, why: [u8]) -> u32 {
+    provide { std.Unsafe } { provide { Host, std.sys.SystemFs, std.sys.Clock.Live, core.Disk.Real, Unlocked(contact_of(session)) } {
+        enter(session, now, { mut s => s.lost(ui, match loss { 1 => .Browser, 2 => .Engine, _ => .Surface }, text(why)) })
+    } }
+}
+
+@export("dia_core_painted") pub fn painted(session: u64, now: f64, ui: u64, number: u64) -> u32 {
+    provide { std.Unsafe } { provide { Host, std.sys.SystemFs, std.sys.Clock.Live, core.Disk.Real, Unlocked(contact_of(session)) } {
+        enter(session, now, { mut s => s.painted(ui, number) })
+    } }
+}
+
+@export("dia_core_browser_answered") pub fn browser_answered(session: u64, now: f64, number: u64) -> u32 {
+    provide { std.Unsafe } { provide { Host, std.sys.SystemFs, std.sys.Clock.Live, core.Disk.Real, Unlocked(contact_of(session)) } {
+        enter(session, now, { mut s => s.browser_answered(number) })
+    } }
+}
+
+/// No error means that the picture is there.
+@export("dia_core_captured") pub fn captured(session: u64, now: f64, number: u64, error: [u8]) -> u32 {
+    provide { std.Unsafe } { provide { Host, std.sys.SystemFs, std.sys.Clock.Live, core.Disk.Real, Unlocked(contact_of(session)) } {
+        enter(session, now, { mut s => s.captured(number, text(error)) })
+    } }
+}
+
+/// The time between frames, in ms.
+@export("dia_core_measured") pub fn measured(session: u64, now: f64, number: u64, frames: [f64], error: [u8]) -> u32 {
+    provide { std.Unsafe } { provide { Host, std.sys.SystemFs, std.sys.Clock.Live, core.Disk.Real, Unlocked(contact_of(session)) } {
+        enter(session, now, { mut s => s.measured(number, frames, text(error)) })
+    } }
+}
+
+/// Processor time since the start and private memory in RAM, of the app and everything that draws its UI.
+@export("dia_core_usage") pub fn usage(session: u64, now: f64, number: u64, cpu_ms: f64, memory_mb: f64) -> u32 {
+    provide { std.Unsafe } { provide { Host, std.sys.SystemFs, std.sys.Clock.Live, core.Disk.Real, Unlocked(contact_of(session)) } {
+        enter(session, now, { mut s => s.usage(number, cpu_ms, memory_mb) })
+    } }
+}
+
+/// A line from a client of the control pipe. `width` and `height` are in CSS pixels. `backend`: what draws the UI on screen.
+/// `streams`: what all streams hold now.
+@export("dia_core_control") pub fn control(
+    session: u64, now: f64, client: u64, line: [u8], width: f64, height: f64, scale: f64, backend: [u8], streams: [f32],
+) -> u32 {
+    provide { std.Unsafe } { provide { Host, std.sys.SystemFs, std.sys.Clock.Live, core.Disk.Real, Unlocked(contact_of(session)) } {
+        enter(session, now, { mut s => s.control(client, line, core.Window { width, height, scale, backend: text(backend) }, streams) })
+    } }
+}
+
+/// For tests: a mistake in the middle of the session's work.
+@export("dia_core_break") pub fn break_down(session: u64, now: f64) -> u32 {
+    provide { std.Unsafe } { provide { Host, std.sys.SystemFs, std.sys.Clock.Live, core.Disk.Real, Unlocked(contact_of(session)) } {
+        enter(session, now, { mut s => { let nothing: Vec<u64> = []; s.now = nothing[nothing.len()].to_f64() } })
+    } }
+}

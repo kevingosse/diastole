@@ -1,0 +1,88 @@
+namespace layout
+
+@derive(Copy) struct KnownFont { font: u32 = 0, metrics: dom.FontMetrics = dom.FontMetrics {} }
+
+/// Asks the text service once per font.
+fn font_metrics(mut l: Layout, font: u32) -> dom.FontMetrics needs { dom.Text } {
+    for k in l.fonts { if k.font == font { return k.metrics } }
+    let metrics = dom.Text.metrics(font)
+    l.fonts.push(KnownFont { font, metrics })
+    metrics
+}
+
+/// Vertical measures of a line of text, as distances from the baseline, positive on both sides.
+@derive(Copy) struct TextMetrics {
+    /// From the font: what the background of an inline element covers.
+    ascent: f32 = 0.0, descent: f32 = 0.0
+    /// With half of the extra line height on each side: what the line needs.
+    up: f32 = 0.0, down: f32 = 0.0
+    x_height: f32 = 0.0, size: f32 = 0.0
+}
+
+/// For the text directly in element `n`.
+fn text_metrics(mut l: Layout, d: dom.Doc, n: u32) -> TextMetrics needs { dom.Text } { metrics_of_font(mut l, d, n, d.styles[n.to_u64()].text.font) }
+
+/// Chromium's fonts come in steps of 0.01 px: text at 16.8 px is really 16.79 px large, because 16.8 has no exact f32.
+fn font_size(t: dom.Inherited) -> f32 { if t.size > 0.0 { (min(t.size, 100000.0) * 100.0).floor() / 100.0 } else { 0.0 } }
+
+/// The same for another font than the element's own, which has characters that one lacks.
+/// Chromium rounds ascent, descent and the half of the leading to whole device pixels.
+fn metrics_of_font(mut l: Layout, d: dom.Doc, n: u32, font: u32) -> TextMetrics needs { dom.Text } {
+    let m = font_metrics(mut l, font)
+    let scale = d.scale
+    let t = d.styles[n.to_u64()].text
+    let size = font_size(t)
+    let ascent = round_device(m.ascent * size, scale)
+    let descent = round_device(m.descent * size, scale)
+    let line = match if ignores_line_height(d, n) { dom.LineHeight.Normal } else { t.line_height } {
+        .Normal => ascent + descent + round_device(m.line_gap * size, scale)
+        .Number(n) => if n > 0.0 && t.size > 0.0 { snap(min(n * snap_near(t.size), LIMIT)) } else { 0.0 }
+        .Px(p) => if p > 0.0 { snap_near(min(p, LIMIT)) } else { 0.0 }
+    }
+    let half = floor_device((line - ascent - descent) / 2.0, scale)
+    TextMetrics { ascent, descent, up: ascent + half, down: line - ascent - half, x_height: m.x_height * size, size }
+}
+
+/// Whether an input has lines of the normal height, whatever its style says: that's so when they would be no higher than the
+/// letters, or lower than the box is anyway.
+fn ignores_line_height(d: dom.Doc, n: u32) -> bool {
+    if !(d.nodes[n.to_u64()].role is .Input) { return false }
+    let s = d.styles[n.to_u64()]
+    let line = match s.text.line_height { .Normal => { return false }, .Number(by) => by * s.text.size, .Px(px) => px }
+    // Chromium looks at whole device pixels.
+    let whole = (line * d.scale).floor()
+    if s.height is .Fixed(v) { if relative(s, v) || v.px * d.scale > whole { return true } }
+    (s.text.size * d.scale).round() >= whole || field_kind(d.nodes[n.to_u64()]) is .Label
+}
+
+fn round_device(x: f32, scale: f32) -> f32 { (x * scale + 0.5).floor() / scale }
+/// At scales like 1.5 a whole number of device pixels can come out a little smaller or larger. That mustn't cost a pixel.
+fn floor_device(x: f32, scale: f32) -> f32 { (x * scale + 0.001).floor() / scale }
+fn ceil_device(x: f32, scale: f32) -> f32 { (x * scale - 0.001).ceil() / scale }
+
+/// Glyphs that layout adds itself: the hyphen at a soft hyphen, the ellipsis behind cut text, the space tabs are measured in.
+@derive(Copy) struct Mark { face: Face = Face {}, what: MarkKind = .Space, w: f32 = 0.0, glyph: u32 = 0, glyph_to: u32 = 0, plain: bool = false }
+@derive(Copy, Eq) enum MarkKind { Space, Hyphen, Ellipsis }
+
+/// Font sizes can be animated: marks aren't collected for ever. Not to be called while a line refers to some.
+fn forget_marks(mut l: Layout) { if l.marks.len() >= 64 { l.marks.clear(); l.mark_glyphs.clear() } }
+
+fn mark_of(mut l: Layout, face: Face, what: MarkKind) -> Mark needs { dom.Text } {
+    for m in l.marks { if m.face == face && m.what == what { return m } }
+    let from = l.mark_glyphs.len()
+    dom.Text.shape(face.font, face.size, face.features, match what { .Space => " ", .Hyphen => "\u{2010}", .Ellipsis => "\u{2026}" }, mut l.mark_glyphs)
+    // Like Chromium: not from another font, rather with the simpler characters.
+    let plain = false
+    for k in from..l.mark_glyphs.len() { if l.mark_glyphs[k].font != face.font { plain = true } }
+    if plain && !(what is .Space) {
+        l.mark_glyphs.truncate(from)
+        dom.Text.shape(face.font, face.size, face.features, if what is .Hyphen { "-" } else { "..." }, mut l.mark_glyphs)
+    }
+    let w: f32 = 0.0
+    for k in from..l.mark_glyphs.len() { w += l.mark_glyphs[k].advance }
+    let m = Mark { face, what, w: if w > 0.0 && w < LIMIT { w } else { 0.0 }, glyph: from.to_u32(), glyph_to: l.mark_glyphs.len().to_u32(), plain }
+    l.marks.push(m)
+    m
+}
+
+fn mark_text(m: Mark) -> str { match m.what { .Space => " ", .Hyphen => if m.plain { "-" } else { "\u{2010}" }, .Ellipsis => if m.plain { "..." } else { "\u{2026}" } } }

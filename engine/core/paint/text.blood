@@ -1,0 +1,323 @@
+/// Lines of text, and the boxes of inline elements around it.
+namespace paint
+
+/// How a drawing on screen is placed: `m` without its shift applies to positions in the box, then `x` and `y`, which
+/// are smaller than one pixel, are added.
+@derive(Copy) struct Onto { m: dom.Affine = dom.Affine {}, x: f32 = 0.0, y: f32 = 0.0, k: f32 = 1.0, moving: bool = false }
+
+fn Onto.at(o: Onto, x: f32, y: f32) -> dom.Point {
+    dom.Point { x: o.m.a * x + o.m.c * y + o.x, y: o.m.b * x + o.m.d * y + o.y }
+}
+fn Onto.matrix(o: Onto) -> dom.Affine { dom.Affine { e: o.x, f: o.y, ..o.m } }
+fn Onto.only_shifts(o: Onto) -> bool { o.m.a == 1.0 && o.m.b == 0.0 && o.m.c == 0.0 && o.m.d == 1.0 }
+
+/// Larger glyphs are drawn as shapes, or a single headline would fill the glyph texture.
+const LARGEST_GLYPH: f32 = 200.0
+
+/// Draws the lines of block `n`: what belongs to the inline element `of`, or to none when that is NONE.
+/// `selected`: where the selection is, in CSS px.
+fn draw_lines(d: dom.Doc, n: u32, of: u32, selected: [dom.Rect], onto: Onto, mut out: Drawing) needs { Atlas, dom.Text } {
+    out.on_screen = true
+    let lines = d.lines[n.to_u64()]
+    let k = onto.k
+    let frame: u32 = 0
+    for piece in lines.pieces {
+        if own_layer(d, piece.node, n) != of { continue }
+        let source = if node_of(d, piece.node).kind is .Text { node_of(d, piece.node).parent } else { piece.node }
+        let s = style_of(d, source)
+        if !s.text.visible { continue }
+        if piece.kind is .Inline {
+            if !onto.only_shifts() && frame == 0 {
+                out.xforms.push(onto.matrix())
+                frame = out.xforms.len().to_u32()
+            }
+            let shift = if frame == 0 { dom.Point { x: onto.x, y: onto.y } } else { dom.Point {} }
+            let box = box_of(d, piece.node)
+            decorate(s, Area { x: piece.x * k + shift.x, y: piece.y * k + shift.y, w: piece.w * k, h: piece.h * k, border: box.border, padding: box.padding, starts: piece.starts, ends: piece.ends }, k, frame, mut out)
+            continue
+        }
+        let glyphs = lines.glyphs.view_of()[piece.glyphs.to_u64()..(piece.glyphs + piece.count).to_u64()]
+        let run = Run { x: piece.x * k, y: piece.baseline * k, w: piece.w * k, size: s.text.size * k, font: s.text.font }
+        for i in 0..s.text.text_shadow.len() { draw_text_shadow(glyphs, run, s.text.text_shadow[s.text.text_shadow.len() - 1 - i], onto, mut out) }
+        draw_text_backgrounds(d, source, n, glyphs, run, onto, mut out)
+        draw_decorations(d, source, n, run, 3, onto, mut out)
+        draw_with_selection(s.text, glyphs, run, selected, onto, mut out)
+        draw_decorations(d, source, n, run, 4, onto, mut out)
+    }
+}
+
+/// Windows' highlight colour with 40 %, as in kit/web/base.css.
+const SELECTED: dom.Color = dom.Color { r: 0.0, g: 0.47059, b: 0.84314, a: 0.4 }
+
+/// Fills rectangles given in CSS px. They start on a whole pixel, and are never thinner than one.
+fn draw_marks(rects: [dom.Rect], color: dom.Color, onto: Onto, mut out: Drawing) {
+    out.on_screen = true
+    if color.a <= 0.0 { return }
+    let k = onto.k
+    if !onto.only_shifts() { out.xforms.push(onto.matrix()) }
+    let frame = if onto.only_shifts() { 0 } else { out.xforms.len().to_u32() }
+    for r in rects {
+        let x = r.x * k + (if frame == 0 { onto.x } else { 0.0 })
+        let y = r.y * k + (if frame == 0 { onto.y } else { 0.0 })
+        let b = Bounds { x0: snap(x), y0: snap(y), x1: most(snap(x + r.w * k), snap(x) + 1.0), y1: most(snap(y + r.h * k), snap(y) + 1.0) }
+        out.add(Inst { xform: frame, ..filled(b, Radii {}, color) }, if frame == 0 { b } else { b.through(onto.matrix()) })
+    }
+}
+
+/// The innermost inline element around `node`, itself included, that is painted on its own: positioned, transparent...
+fn own_layer(d: dom.Doc, node: u32, block: u32) -> u32 {
+    let n = node
+    while n != block && n != dom.NONE {
+        if !(node_of(d, n).kind is .Text) && is_inline(d, n) && (is_positioned(style_of(d, n)) || makes_context(d, n)) { return n }
+        n = node_of(d, n).parent
+    }
+    dom.NONE
+}
+
+/// Glyphs that follow each other, in device pixels before `Onto`.
+@derive(Copy) struct Run { x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, size: f32 = 0.0, font: u32 = 0 }
+
+/// Selected letters may have a colour of their own.
+fn draw_with_selection(t: dom.Inherited, glyphs: [dom.Glyph], run: Run, selected: [dom.Rect], onto: Onto, mut out: Drawing) needs { Atlas } {
+    let usual = t.letter_fill ?? t.color
+    let special = t.selected_color ?? usual
+    if selected.len == 0 || special == usual {
+        draw_letters(t, usual, glyphs, run, onto, mut out)
+        return
+    }
+    let k = onto.k
+    let from: u64 = 0
+    let x = run.x
+    while from < glyphs.len {
+        let inside = is_selected(selected, (x + glyphs[from].advance * k * 0.5) / k, run.y / k - 1.0)
+        let to = from
+        let end = x
+        while to < glyphs.len && is_selected(selected, (end + glyphs[to].advance * k * 0.5) / k, run.y / k - 1.0) == inside {
+            end += glyphs[to].advance * k
+            to += 1
+        }
+        draw_letters(t, if inside { special } else { usual }, glyphs[from..to], Run { x, w: end - x, ..run }, onto, mut out)
+        x = end
+        from = to
+    }
+}
+
+fn is_selected(selected: [dom.Rect], x: f32, y: f32) -> bool {
+    for r in selected { if inside_rect(r, x, y) { return true } }
+    false
+}
+
+/// Fill and outline, in the order of paint-order.
+fn draw_letters(t: dom.Inherited, fill: dom.Color, glyphs: [dom.Glyph], run: Run, onto: Onto, mut out: Drawing) needs { Atlas } {
+    let edge = t.letter_stroke_color ?? t.color
+    let pen = vector.Stroke { width: if edge.a > 0.0 { t.letter_stroke * onto.k } else { 0.0 } }
+    if t.stroke_first { stroke_glyphs(glyphs, run, pen, edge, 0, onto, mut out) }
+    if fill.a > 0.0 { draw_glyphs(glyphs, run, fill, 0, onto, mut out) }
+    if !t.stroke_first { stroke_glyphs(glyphs, run, pen, edge, 0, onto, mut out) }
+}
+
+fn stroke_glyphs(glyphs: [dom.Glyph], run: Run, pen: vector.Stroke, color: dom.Color, paint: u32, onto: Onto, mut out: Drawing) needs { Atlas } {
+    if pen.width <= 0.0 { return }
+    let mask = vector.Mask.new()
+    vector.stroke(glyph_paths(glyphs, run, onto.k, 0.0, 0.0), pen, onto.matrix(), FAR, mut mask)
+    add_mask(mask, color, paint, !onto.moving, mut out)
+}
+
+fn draw_glyphs(glyphs: [dom.Glyph], run: Run, color: dom.Color, paint: u32, onto: Onto, mut out: Drawing) needs { Atlas } {
+    let ink = half_color(color)
+    let straight = onto.m.b.abs() < 0.00001 && onto.m.c.abs() < 0.00001 && onto.m.a > 0.0 && onto.m.d > 0.0
+    let size = run.size * onto.m.d
+    if !straight || size > LARGEST_GLYPH {
+        let mask = outlines(glyphs, run, onto, 0.0, 0.0)
+        add_mask(mask, color, paint, !onto.moving, mut out)
+        return
+    }
+    // While something is being scaled, the glyphs of the original size are stretched.
+    let stretch = onto.moving && size != run.size || onto.m.a != onto.m.d
+    if stretch && onto.moving { out.rough = true }
+    let drawn = if onto.moving && stretch { run.size } else { size }
+    let pen = run.x
+    for g in glyphs {
+        let p = onto.at(pen + g.dx * onto.k, run.y + g.dy * onto.k)
+        pen += g.advance * onto.k
+        // Skia's rounding: a quarter of a pixel across, whole pixels down.
+        let quarters = ((p.x + 0.125) * 4.0).floor()
+        let left = (quarters * 0.25).floor()
+        let slot = Atlas.glyph(g.font, g.id, drawn, if stretch { 0 } else { (quarters - left * 4.0).to_u32() })
+        if slot.valid == 0 { continue }
+        let sx = if stretch { onto.m.a * size / drawn / onto.m.d } else { 1.0 }
+        let sy = if stretch { size / drawn } else { 1.0 }
+        let x = (if stretch { p.x } else { left }) + slot.left.to_f32() * sx
+        let y = snap(p.y) + slot.top.to_f32() * sy
+        let w = slot.w.to_f32()
+        let h = slot.h.to_f32()
+        out.add(Inst {
+            kind: if slot.page == 1 { GLYPH | COLOR_PAGE } else { GLYPH }, rect: f4(x, y, w * sx, h * sy), a: f4(slot.x.to_f32(), slot.y.to_f32(), w, h), color: ink, paint
+        }, Bounds { x0: x, y0: y, x1: x + w * sx, y1: y + h * sy })
+    }
+}
+
+/// The glyphs as one mask.
+fn outlines(glyphs: [dom.Glyph], run: Run, onto: Onto, dx: f32, dy: f32) -> vector.Mask needs { Atlas } {
+    let mask = vector.Mask.new()
+    vector.fill(glyph_paths(glyphs, run, onto.k, dx, dy), onto.matrix(), .NonZero, FAR, mut mask)
+    mask
+}
+
+fn glyph_paths(glyphs: [dom.Glyph], run: Run, k: f32, dx: f32, dy: f32) -> vector.Path needs { Atlas } {
+    let whole = vector.Path.new()
+    let pen = run.x
+    for g in glyphs {
+        let one = vector.Path.new()
+        Atlas.outline(g.font, g.id, mut one)
+        whole.append(one, dom.Affine { a: run.size, d: run.size, e: pen + g.dx * k + dx, f: run.y + g.dy * k + dy })
+        pen += g.advance * k
+    }
+    whole
+}
+
+fn add_mask(m: vector.Mask, color: dom.Color, paint: u32, keep: bool, mut out: Drawing) needs { Atlas } {
+    if m.w == 0 || m.h == 0 { return }
+    let slot = store_mask(m, keep)
+    if slot.valid == 0 { return }
+    let b = Bounds { x0: m.x.to_f32(), y0: m.y.to_f32(), x1: m.x.to_f32() + m.w.to_f32(), y1: m.y.to_f32() + m.h.to_f32() }
+    out.add(Inst { kind: MASK, rect: f4(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0), a: f4(slot.x.to_f32(), slot.y.to_f32(), slot.w.to_f32(), slot.h.to_f32()), color: half_color(color), paint }, b)
+}
+
+fn draw_text_shadow(glyphs: [dom.Glyph], run: Run, shadow: dom.Shadow, onto: Onto, mut out: Drawing) needs { Atlas } {
+    if shadow.color.a <= 0.0 { return }
+    let k = onto.k
+    if shadow.blur <= 0.0 {
+        draw_glyphs(glyphs, Run { x: run.x + shadow.x * k, y: run.y + shadow.y * k, ..run }, shadow.color, 0, onto, mut out)
+        return
+    }
+    let mask = outlines(glyphs, run, onto, shadow.x * k, shadow.y * k)
+    blur(mut mask, shadow.blur * k * 0.5 * onto.m.d.abs())
+    add_mask(mask, shadow.color, 0, !onto.moving, mut out)
+}
+
+/// background-clip: text. The background of `source`, or of an element between it and the block, seen through the glyphs.
+fn draw_text_backgrounds(d: dom.Doc, source: u32, block: u32, glyphs: [dom.Glyph], run: Run, onto: Onto, mut out: Drawing) needs { Atlas } {
+    let n = source
+    while n != dom.NONE {
+        let s = style_of(d, n)
+        let clipped = s.background_clip is .Text
+        for layer in s.backgrounds { if layer.clip is .Text { clipped = true } }
+        if clipped {
+            let box = box_of(d, n)
+            let at = if n == block { dom.Point {} } else { dom.Point { x: box.x * onto.k, y: box.y * onto.k } }
+            if s.background.a > 0.0 { draw_glyphs(glyphs, run, s.background, 0, onto, mut out) }
+            for i in 0..s.backgrounds.len() {
+                let layer = s.backgrounds[s.backgrounds.len() - 1 - i]
+                if !(layer.clip is .Text) { continue }
+                if layer.image is .Gradient(g) {
+                    let paint = add_gradient(g, s, at.x, at.y, box.w * onto.k, box.h * onto.k, onto.k, mut out)
+                    move_paint(mut out.paints[(paint - 1).to_u64()], onto.matrix())
+                    draw_glyphs(glyphs, run, dom.Color { a: 1.0 }, paint, onto, mut out)
+                }
+            }
+        }
+        if n == block { return }
+        n = node_of(d, n).parent
+    }
+}
+
+/// Underline (1), overline (2) and line-through (4). `which` are the ones to draw now.
+fn draw_decorations(d: dom.Doc, source: u32, block: u32, run: Run, which: u32, onto: Onto, mut out: Drawing) needs { Atlas, dom.Text } {
+    let n = source
+    while n != dom.NONE {
+        let s = style_of(d, n)
+        let bits = s.decoration & which
+        if bits != 0 && !s.text.size.is_nan() {
+            // Chromium's rules: a tenth of the font size thick, and at least a pixel away from the text.
+            let size = s.text.size * onto.k
+            let thick = most((match s.decoration_thickness { .Some(t) => t * onto.k, .None => size / 10.0 }).floor(), 1.0)
+            let edge = if s.text.letter_stroke > 0.0 { s.text.letter_stroke_color } else { Option<dom.Color>.None }
+            let color = s.decoration_color ?? edge ?? s.text.letter_fill ?? s.text.color
+            let away = match s.underline_offset { .Some(o) => o * onto.k, .None => most((thick / 2.0).ceil(), 1.0) }
+            if bits & 1 != 0 { draw_rule(run, run.y + away, thick, color, s, thick + 1.0, onto, mut out) }
+            if bits & 2 != 0 { draw_rule(run, run.y - size, thick, color, s, -thick - 1.0, onto, mut out) }
+            if bits & 4 != 0 { draw_rule(run, run.y - dom.Text.metrics(s.text.font).ascent * size / 3.0 - (thick / 2.0).floor(), thick, color, s, 0.0, onto, mut out) }
+        }
+        if n == block { return }
+        n = node_of(d, n).parent
+    }
+}
+
+/// `shift`: how much further from the text a wave runs than a line.
+fn draw_rule(run: Run, y: f32, thick: f32, color: dom.Color, s: dom.Style, shift: f32, onto: Onto, mut out: Drawing) needs { Atlas } {
+    if color.a <= 0.0 { return }
+    if s.wavy {
+        draw_wave(run, y + shift, thick, color, onto, mut out)
+        return
+    }
+    let style = s.decoration_style
+    if onto.only_shifts() && style is .Solid | .None {
+        let top = snap(y + onto.y)
+        let b = Bounds { x0: run.x + onto.x, y0: top, x1: run.x + onto.x + run.w, y1: top + thick }
+        let inst = filled(b, Radii {}, color)
+        inst.kind = BOX
+        out.add(inst, b)
+        return
+    }
+    out.xforms.push(onto.matrix())
+    let b = Bounds { x0: run.x, y0: y, x1: run.x + run.w, y1: y + thick }
+    // Dashes and dots are those of a top border.
+    let inst = filled(b, Radii {}, color)
+    inst.kind = BOX
+    if style is .Dashed | .Dotted | .Double {
+        inst.kind = BOX | NO_FILL | (match style { .Dashed => DASHED, .Dotted => DOTTED, _ => DOUBLE })
+        inst.a = f4(thick, 0.0, 0.0, 0.0)
+        inst.color2 = half_color(color)
+    }
+    inst.xform = out.xforms.len().to_u32()
+    out.add(inst, b.through(onto.matrix()))
+}
+
+/// Chromium's wave. One curve makes a whole period, with control points above and below its middle.
+fn draw_wave(run: Run, y: f32, thick: f32, color: dom.Color, onto: Onto, mut out: Drawing) needs { Atlas } {
+    let period = 1.0 + 2.0 * (2.0 * thick + 0.5).round()
+    let swing = 0.5 + (3.0 * thick + 0.5).round()
+    let middle = y + 0.5
+    let path = vector.Path.new()
+    path.move_to(run.x, middle)
+    let x = run.x
+    while x < run.x + run.w {
+        path.cubic_to(x + period * 0.5, middle + swing, x + period * 0.5, middle - swing, x + period, middle)
+        x += period
+    }
+    let within = FAR
+    if onto.only_shifts() {
+        within.x0 = (run.x + onto.x).floor().to_i32()
+        within.x1 = (run.x + run.w + onto.x).ceil().to_i32()
+    }
+    let mask = vector.Mask.new()
+    vector.stroke(path, vector.Stroke { width: thick }, onto.matrix(), within, mut mask)
+    add_mask(mask, color, 0, !onto.moving, mut out)
+}
+
+/// Applies `m` to a gradient. A slanted linear gradient stays linear: only its line is chosen anew.
+fn move_paint(mut p: GradientPaint, m: dom.Affine) {
+    if m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 {
+        p.p = p.p + (if p.kind == LINEAR { f4(m.e, m.f, m.e, m.f) } else { f4(m.e, m.f, 0.0, 0.0) })
+        return
+    }
+    let from = m.at(dom.Point { x: p.p.lane(0), y: p.p.lane(1) })
+    if p.kind == LINEAR {
+        let dx = p.p.lane(2) - p.p.lane(0)
+        let dy = p.p.lane(3) - p.p.lane(1)
+        // Lines of equal colour run across the gradient. After `m` they point this way:
+        let ax = m.c * dx - m.a * dy
+        let ay = m.d * dx - m.b * dy
+        // The new gradient line is at a right angle to them, as long as the old end's distance.
+        let ex = m.a * dx + m.c * dy
+        let ey = m.b * dx + m.d * dy
+        let n = most(ax * ax + ay * ay, 0.0000001)
+        let t = (ex * ay - ey * ax) / n
+        p.p = f4(from.x, from.y, from.x + ay * t, from.y - ax * t)
+        return
+    }
+    let sx = (m.a * m.a + m.b * m.b).sqrt()
+    let sy = (m.c * m.c + m.d * m.d).sqrt()
+    p.p = if p.kind == RADIAL { f4(from.x, from.y, p.p.lane(2) * sx, p.p.lane(3) * sy) } else { f4(from.x, from.y, p.p.lane(2) + m.b.atan2(m.a), 0.0) }
+}

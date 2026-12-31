@@ -1,0 +1,266 @@
+/// What is painted after what: appendix E of CSS 2.1, with flex and grid items painted as units, like inline-blocks.
+///
+/// The result is a flat list, rebuilt only when something it depends on changes. Hit testing reads it backwards.
+namespace paint
+
+@derive(Copy, Eq, Show) pub enum StepKind {
+    /// Shadows, background and border of a box.
+    Box
+    /// Lines of the block `node`: text, and the boxes of inline elements around it. Only what belongs to the inline
+    /// element `of`, or what belongs to none when that is NONE.
+    Lines
+    /// The content of a replaced element.
+    Svg, Canvas, Picture
+    Scrollbars, Outline
+    /// Around everything that is blended as one: opacity, filters, masks, blend modes. `of`: the index of the other one.
+    Open, Close
+    /// Around an element for which depth matters. `of` as above.
+    Turn, TurnEnd
+}
+
+@derive(Copy, Eq, Show) pub struct Step { pub kind: StepKind = .Box, pub node: u32 = 0, pub of: u32 = 0 }
+
+pub struct Order {
+    pub steps: Vec<Step> = []
+    /// Also list the boxes that draw nothing. Hit testing needs them.
+    pub complete: bool = false
+    /// Per node: everything in its style that the order depends on.
+    priv keys: Vec<u64> = []
+    /// Stacks, used while building. The parts of outer elements stay below those of inner ones.
+    priv layers: Vec<Ranked> = []
+    priv children: Vec<Ranked> = []
+}
+
+@derive(Copy) priv struct Ranked { priv rank: i32 = 0, priv node: u32 = 0 }
+
+/// Compares a changed node with what the current order was built from.
+pub fn Order.outdated(mut o: Order, d: dom.Doc, n: u32) -> bool {
+    while o.keys.len() < d.nodes.len() { o.keys.push(0) }
+    let key = order_key(d, n)
+    if o.keys[n.to_u64()] == key { return false }
+    o.keys[n.to_u64()] = key
+    true
+}
+
+fn order_key(d: dom.Doc, n: u32) -> u64 {
+    let node = node_of(d, n)
+    if node.kind is .Text | .Free { return 1 }
+    let s = style_of(d, n)
+    let key: u64 = 1
+    for bit in [
+        makes_context(d, n), is_positioned(s), needs_group(s), s.blend is .Normal, paints_box(d, n), has_outline(s), has_lines(d, n), can_scroll(s), box_of(d, n).shown
+        s.display is .None, s.display is .Contents, s.display is .Inline, is_inline_block(s), holds_items(s), keeps_space(s), enters_space(d, n)
+    ] { key = key * 2 + (if bit { 1 } else { 0 }) }
+    let z = std.num.clamp(s.z_index ?? 0, -500000, 500000).to_i64() + 500000
+    let order = std.num.clamp(s.order, -500000, 500000).to_i64() + 500000
+    (key << 40) ^ (z.to_u64() << 20) ^ order.to_u64()
+}
+
+pub fn Order.build(mut o: Order, d: dom.Doc) {
+    o.steps.clear()
+    o.layers.clear()
+    o.children.clear()
+    while o.keys.len() < d.nodes.len() { o.keys.push(0) }
+    if box_of(d, dom.ROOT).shown { o.context(d, dom.ROOT) }
+}
+
+/// Paints a stacking context.
+fn Order.context(mut o: Order, d: dom.Doc, n: u32) {
+    let first = o.layers.len()
+    o.collect(d, n)
+    let end = o.layers.len()
+    sort_ranked(mut o.layers, first)
+    // Children that blend do so with what this context has drawn, not with what lies behind it.
+    let isolated = false
+    for i in first..end { if !(style_of(d, o.layers[i].node).blend is .Normal) { isolated = true } }
+    let group = needs_group(style_of(d, n)) || (isolated && n != dom.ROOT && !keeps_space(style_of(d, n)))
+    let turn = o.steps.len()
+    let turns = enters_space(d, n)
+    if turns { o.steps.push(Step { kind: .Turn, node: n }) }
+    let open = o.steps.len()
+    if group { o.steps.push(Step { kind: .Open, node: n }) }
+    o.box(d, n)
+    let i = first
+    while i < end && o.layers[i].rank < 0 {
+        o.layer(d, o.layers[i].node)
+        i += 1
+    }
+    o.blocks(d, n)
+    o.content(d, n)
+    o.scrollbars(d, n)
+    while i < end {
+        o.layer(d, o.layers[i].node)
+        i += 1
+    }
+    o.outline(d, n)
+    if group {
+        o.steps[open].of = o.steps.len().to_u32()
+        o.steps.push(Step { kind: .Close, node: n, of: open.to_u32() })
+    }
+    if turns {
+        o.steps[turn].of = o.steps.len().to_u32()
+        o.steps.push(Step { kind: .TurnEnd, node: n, of: turn.to_u32() })
+    }
+    o.layers.truncate(first)
+}
+
+fn Order.layer(mut o: Order, d: dom.Doc, n: u32) { if makes_context(d, n) { o.context(d, n) } else { o.unit(d, n) } }
+
+/// Paints a box and what's in it as one, except for what the stacking context around it has collected.
+fn Order.unit(mut o: Order, d: dom.Doc, n: u32) {
+    o.box(d, n)
+    o.blocks(d, n)
+    o.content(d, n)
+    o.scrollbars(d, n)
+    o.outline(d, n)
+}
+
+/// Finds what is painted by its z-index: positioned boxes and stacking contexts.
+fn Order.collect(mut o: Order, d: dom.Doc, n: u32) {
+    let from = o.list_children(d, n)
+    let to = o.children.len()
+    for i in from..to {
+        let c = o.children[i].node
+        let s = style_of(d, c)
+        if makes_context(d, c) {
+            o.layers.push(Ranked { rank: s.z_index ?? 0, node: c })
+            continue
+        }
+        if is_positioned(s) { o.layers.push(Ranked { rank: 0, node: c }) }
+        o.collect(d, c)
+    }
+    o.children.truncate(from)
+}
+
+/// The boxes of block children, and of their block children, and so on.
+fn Order.blocks(mut o: Order, d: dom.Doc, n: u32) {
+    if holds_items(style_of(d, n)) { return }
+    let from = o.list_children(d, n)
+    let to = o.children.len()
+    for i in from..to {
+        let c = o.children[i].node
+        let s = style_of(d, c)
+        if makes_context(d, c) || is_positioned(s) || s.display is .Inline || is_inline_block(s) { continue }
+        o.box(d, c)
+        o.blocks(d, c)
+    }
+    o.children.truncate(from)
+}
+
+/// Text, inline boxes and units.
+fn Order.content(mut o: Order, d: dom.Doc, n: u32) {
+    let style = style_of(d, n)
+    if is_inline(d, n) { o.steps.push(Step { kind: .Lines, node: box_of(d, n).holder, of: n }) } else if has_lines(d, n) { o.steps.push(Step { kind: .Lines, node: n }) }
+    o.content_below(d, n, holds_items(style))
+}
+
+fn Order.content_below(mut o: Order, d: dom.Doc, n: u32, items: bool) {
+    let from = o.list_children(d, n)
+    let to = o.children.len()
+    for i in from..to {
+        let c = o.children[i].node
+        let s = style_of(d, c)
+        if makes_context(d, c) || is_positioned(s) { continue }
+        if items || is_inline_block(s) || (s.display is .Inline && !is_inline(d, c)) {
+            o.unit(d, c)
+        } else if s.display is .Inline {
+            // Its text is among the lines of the block.
+            o.content_below(d, c, false)
+        } else {
+            o.content(d, c)
+            o.scrollbars(d, c)
+            o.outline(d, c)
+        }
+    }
+    o.children.truncate(from)
+}
+
+fn Order.box(mut o: Order, d: dom.Doc, n: u32) {
+    if is_inline(d, n) { return }
+    if o.complete || paints_box(d, n) { o.steps.push(Step { kind: .Box, node: n }) }
+    match node_of(d, n).role {
+        .Svg => o.steps.push(Step { kind: .Svg, node: n })
+        .Canvas => o.steps.push(Step { kind: .Canvas, node: n })
+        .Image => o.steps.push(Step { kind: .Picture, node: n })
+        _ => {}
+    }
+}
+fn Order.outline(mut o: Order, d: dom.Doc, n: u32) { if has_outline(style_of(d, n)) { o.steps.push(Step { kind: .Outline, node: n }) } }
+fn Order.scrollbars(mut o: Order, d: dom.Doc, n: u32) { if can_scroll(style_of(d, n)) { o.steps.push(Step { kind: .Scrollbars, node: n }) } }
+
+/// Appends the elements inside `n` to `o.children`, sorted by `order`, and returns where they start.
+/// Those of elements with display: contents count as its own.
+fn Order.list_children(mut o: Order, d: dom.Doc, n: u32) -> u64 {
+    let from = o.children.len()
+    if node_of(d, n).role is .Svg | .Canvas | .Image { return from }
+    let ordered = o.append_children(d, n)
+    if ordered && holds_items(style_of(d, n)) { sort_ranked(mut o.children, from) }
+    from
+}
+fn Order.append_children(mut o: Order, d: dom.Doc, n: u32) -> bool {
+    let ordered = false
+    let c = node_of(d, n).first
+    while c != dom.NONE {
+        let node = node_of(d, c)
+        let s = style_of(d, c)
+        if !(node.kind is .Text) {
+            if s.display is .Contents {
+                if o.append_children(d, c) { ordered = true }
+            } else if box_of(d, c).shown && !(s.display is .None) {
+                o.children.push(Ranked { rank: s.order, node: c })
+                if s.order != 0 { ordered = true }
+            }
+        }
+        c = node.next
+    }
+    ordered
+}
+
+/// Stable. The lists are short and nearly always in order already.
+fn sort_ranked(mut list: Vec<Ranked>, from: u64) {
+    let i = from + 1
+    while i < list.len() {
+        let x = list[i]
+        let j = i
+        while j > from && list[j - 1].rank > x.rank {
+            list[j] = list[j - 1]
+            j -= 1
+        }
+        list[j] = x
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------- questions about styles
+
+@inline fn is_positioned(s: dom.Style) -> bool { !(s.position is .Static) }
+@inline fn holds_items(s: dom.Style) -> bool { s.display is .Flex | .InlineFlex | .Grid | .InlineGrid }
+@inline fn is_inline_block(s: dom.Style) -> bool { s.display is .InlineBlock | .InlineFlex | .InlineGrid }
+/// A span: its text and boxes are part of the lines of the block around it.
+@inline fn is_inline(d: dom.Doc, n: u32) -> bool { style_of(d, n).display is .Inline && node_of(d, n).role is .Plain | .Break }
+/// An empty text field still shows its caret.
+@inline fn has_lines(d: dom.Doc, n: u32) -> bool { d.lines[n.to_u64()].pieces.len() != 0 || node_of(d, n).role is .Input | .TextArea }
+@inline fn can_scroll(s: dom.Style) -> bool { !s.scrollbar_hidden && (s.overflow_x is .Auto | .Scroll || s.overflow_y is .Auto | .Scroll) }
+@inline fn has_outline(s: dom.Style) -> bool { !(s.outline.style is .None) && s.outline.width > 0.0 && s.outline.color.a > 0.0 && s.text.visible }
+
+fn paints_box(d: dom.Doc, n: u32) -> bool {
+    let s = style_of(d, n)
+    if !s.text.visible { return false }
+    if !(control_of(d, n) is .None) || has_arrow(d, n) { return true }
+    s.background.a > 0.0 || s.backgrounds.len() != 0 || s.shadows.len() != 0 || paints(s.border_top) || paints(s.border_right) || paints(s.border_bottom) || paints(s.border_left)
+}
+@inline fn paints(b: dom.Border) -> bool { b.width > 0.0 && b.color.a > 0.0 && !(b.style is .None) }
+
+/// Blended as a whole, so it may need a layer of its own.
+fn needs_group(s: dom.Style) -> bool {
+    s.opacity < 1.0 || !(s.blend is .Normal) || s.filters.len() != 0 || s.backdrop_filters.len() != 0 || s.masks.len() != 0
+}
+
+fn makes_context(d: dom.Doc, n: u32) -> bool {
+    let s = style_of(d, n)
+    if s.position is .Fixed | .Sticky || needs_group(s) || has_transform(s) || !(s.clip_path is .None) || s.isolate || s.will_change || s.perspective.is_some() || s.keeps_3d { return true }
+    if s.z_index.is_none() { return false }
+    let parent = node_of(d, n).parent
+    while parent != dom.NONE && style_of(d, parent).display is .Contents { parent = node_of(d, parent).parent }
+    is_positioned(s) || holds_items(style_of(d, parent))
+}

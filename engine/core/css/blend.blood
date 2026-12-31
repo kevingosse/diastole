@@ -1,0 +1,610 @@
+/// Values between two others, and sums of two, for transitions and animations (css-values "combining values").
+namespace css
+
+/// How to combine two values: `t` of the way from the first to the second, which may lie outside of 0..1. Or both added up.
+@derive(Copy) pub struct Way { pub t: f32 = 1.0, pub sum: bool = false }
+
+@inline pub fn between(a: f32, b: f32, w: Way) -> f32 { if w.sum { a + b } else { a + (b - a) * w.t } }
+
+/// Sets `prop` of `out` to a combination of `a` and `b`. False when the two values can't be combined: then it's `a` in
+/// the first half of the way and `b` in the second.
+/// Percentages in transforms that only blend as matrices are of `size`. Layers of backgrounds and masks are only filled
+/// in, so `out` has to have as many as it needs.
+pub fn blend(prop: Prop, a: dom.Style, b: dom.Style, w: Way, size: (f32, f32), mut out: dom.Style) -> bool {
+    let ok = match prop {
+        .FontSize => { out.text.size = above(between(a.text.size, b.text.size, w)); true }
+        .FontWeight => { out.text.weight = in_quarters(std.f32.clamp(between(a.text.weight, b.text.weight, w), 1.0, 1000.0)); true }
+        .FontStretch => { out.text.stretch = in_quarters(above(between(a.text.stretch, b.text.stretch, w))); true }
+        .LineHeight => match (a.text.line_height, b.text.line_height) {
+            (.Number(x), .Number(y)) => { out.text.line_height = .Number(above(between(x, y, w))); true }
+            (.Px(x), .Px(y)) => { out.text.line_height = .Px(above(between(x, y, w))); true }
+            _ => false
+        }
+        .Color => { out.text.color = blend_colors(a.text.color, b.text.color, w); true }
+        .LetterSpacing => { out.text.letter_spacing = between(a.text.letter_spacing, b.text.letter_spacing, w); true }
+        .WordSpacing => { out.text.word_spacing = between(a.text.word_spacing, b.text.word_spacing, w); true }
+        .TextIndent => { out.text.indent = blend_len(a, a.text.indent, b, b.text.indent, w, mut out.exprs); true }
+        .TabSize => { out.text.tab_size = above(between(a.text.tab_size, b.text.tab_size, w)); true }
+        .TextShadow => blend_shadows(a.text.text_shadow, b.text.text_shadow, w, mut out.text.text_shadow)
+        .TextUnderlineOffset => blend_option(a.underline_offset, b.underline_offset, w, mut out.underline_offset)
+        // In between it's visible as soon as one end is.
+        .Visibility => { out.text.visible = if w.t <= 0.0 { a.text.visible } else if w.t >= 1.0 { b.text.visible } else { a.text.visible || b.text.visible }; true }
+        .CaretColor => blend_maybe_color(a.text.caret_color, b.text.caret_color, w, mut out.text.caret_color)
+        .AccentColor => blend_maybe_color(a.text.accent, b.text.accent, w, mut out.text.accent)
+        .TextFillColor => blend_maybe_color(a.text.letter_fill, b.text.letter_fill, w, mut out.text.letter_fill)
+        .TextStrokeColor => blend_maybe_color(a.text.letter_stroke_color, b.text.letter_stroke_color, w, mut out.text.letter_stroke_color)
+        .ScrollbarColor => blend_bar_colors(a.text.bar_colors, b.text.bar_colors, w, mut out.text.bar_colors)
+        .Fill => blend_paint(a.text.fill, b.text.fill, w, mut out.text.fill)
+        .Stroke => blend_paint(a.text.stroke, b.text.stroke, w, mut out.text.stroke)
+        .FillOpacity => { out.text.fill_opacity = unit(between(a.text.fill_opacity, b.text.fill_opacity, w)); true }
+        .StrokeOpacity => { out.text.stroke_opacity = unit(between(a.text.stroke_opacity, b.text.stroke_opacity, w)); true }
+        .StrokeWidth => { out.text.stroke_width = above_len(blend_len(a, a.text.stroke_width, b, b.text.stroke_width, w, mut out.exprs)); true }
+        .StrokeMiterlimit => { out.text.miter_limit = above(between(a.text.miter_limit, b.text.miter_limit, w)); true }
+        .StrokeDasharray => blend_dashes(a, b, w, mut out)
+        .StrokeDashoffset => { out.text.dash_offset = blend_len(a, a.text.dash_offset, b, b.text.dash_offset, w, mut out.exprs); true }
+
+        .Top => blend_size(a, a.top, b, b.top, w, false, mut out.exprs, mut out.top)
+        .Right => blend_size(a, a.right, b, b.right, w, false, mut out.exprs, mut out.right)
+        .Bottom => blend_size(a, a.bottom, b, b.bottom, w, false, mut out.exprs, mut out.bottom)
+        .Left => blend_size(a, a.left, b, b.left, w, false, mut out.exprs, mut out.left)
+        .Width => blend_size(a, a.width, b, b.width, w, true, mut out.exprs, mut out.width)
+        .Height => blend_size(a, a.height, b, b.height, w, true, mut out.exprs, mut out.height)
+        .MinWidth => blend_size(a, a.min_width, b, b.min_width, w, true, mut out.exprs, mut out.min_width)
+        .MinHeight => blend_size(a, a.min_height, b, b.min_height, w, true, mut out.exprs, mut out.min_height)
+        .MaxWidth => blend_size(a, a.max_width, b, b.max_width, w, true, mut out.exprs, mut out.max_width)
+        .MaxHeight => blend_size(a, a.max_height, b, b.max_height, w, true, mut out.exprs, mut out.max_height)
+        .MarginTop => blend_size(a, a.margin_top, b, b.margin_top, w, false, mut out.exprs, mut out.margin_top)
+        .MarginRight => blend_size(a, a.margin_right, b, b.margin_right, w, false, mut out.exprs, mut out.margin_right)
+        .MarginBottom => blend_size(a, a.margin_bottom, b, b.margin_bottom, w, false, mut out.exprs, mut out.margin_bottom)
+        .MarginLeft => blend_size(a, a.margin_left, b, b.margin_left, w, false, mut out.exprs, mut out.margin_left)
+        .FlexBasis => blend_size(a, a.basis, b, b.basis, w, true, mut out.exprs, mut out.basis)
+        .AspectRatio => blend_ratio(a, b, w, mut out)
+        .PaddingTop => { out.padding_top = above_len(blend_len(a, a.padding_top, b, b.padding_top, w, mut out.exprs)); true }
+        .PaddingRight => { out.padding_right = above_len(blend_len(a, a.padding_right, b, b.padding_right, w, mut out.exprs)); true }
+        .PaddingBottom => { out.padding_bottom = above_len(blend_len(a, a.padding_bottom, b, b.padding_bottom, w, mut out.exprs)); true }
+        .PaddingLeft => { out.padding_left = above_len(blend_len(a, a.padding_left, b, b.padding_left, w, mut out.exprs)); true }
+        .RowGap => { out.row_gap = above_len(blend_len(a, a.row_gap, b, b.row_gap, w, mut out.exprs)); true }
+        .ColumnGap => { out.column_gap = above_len(blend_len(a, a.column_gap, b, b.column_gap, w, mut out.exprs)); true }
+        .BorderTopWidth => { out.border_top.width = above(between(a.border_top.width, b.border_top.width, w)); true }
+        .BorderRightWidth => { out.border_right.width = above(between(a.border_right.width, b.border_right.width, w)); true }
+        .BorderBottomWidth => { out.border_bottom.width = above(between(a.border_bottom.width, b.border_bottom.width, w)); true }
+        .BorderLeftWidth => { out.border_left.width = above(between(a.border_left.width, b.border_left.width, w)); true }
+        .Order => { out.order = between(a.order.to_f32(), b.order.to_f32(), w).round().to_i32(); true }
+        .FlexGrow => { out.grow = above(between(a.grow, b.grow, w)); true }
+        .FlexShrink => { out.shrink = above(between(a.shrink, b.shrink, w)); true }
+        .GridTemplateColumns => blend_tracks(a, a.columns, b, b.columns, w, mut out.exprs, mut out.columns)
+        .GridTemplateRows => blend_tracks(a, a.rows, b, b.rows, w, mut out.exprs, mut out.rows)
+        .VerticalAlign => match (a.vertical_align, b.vertical_align) {
+            (.Shift(x), .Shift(y)) => { out.vertical_align = .Shift(between(x, y, w)); true }
+            _ => false
+        }
+
+        .ZIndex => match (a.z_index, b.z_index) {
+            (.Some(x), .Some(y)) => { out.z_index = .Some(between(x.to_f32(), y.to_f32(), w).round().to_i32()); true }
+            _ => false
+        }
+        .ObjectPosition => {
+            out.object_x = blend_len(a, a.object_x, b, b.object_x, w, mut out.exprs)
+            out.object_y = blend_len(a, a.object_y, b, b.object_y, w, mut out.exprs)
+            true
+        }
+        .BorderTopColor => { out.border_top.color = blend_colors(a.border_top.color, b.border_top.color, w); true }
+        .BorderRightColor => { out.border_right.color = blend_colors(a.border_right.color, b.border_right.color, w); true }
+        .BorderBottomColor => { out.border_bottom.color = blend_colors(a.border_bottom.color, b.border_bottom.color, w); true }
+        .BorderLeftColor => { out.border_left.color = blend_colors(a.border_left.color, b.border_left.color, w); true }
+        .BorderTopLeftRadius => { out.radii.top_left = blend_corner(a, a.radii.top_left, b, b.radii.top_left, w, mut out.exprs); true }
+        .BorderTopRightRadius => { out.radii.top_right = blend_corner(a, a.radii.top_right, b, b.radii.top_right, w, mut out.exprs); true }
+        .BorderBottomRightRadius => { out.radii.bottom_right = blend_corner(a, a.radii.bottom_right, b, b.radii.bottom_right, w, mut out.exprs); true }
+        .BorderBottomLeftRadius => { out.radii.bottom_left = blend_corner(a, a.radii.bottom_left, b, b.radii.bottom_left, w, mut out.exprs); true }
+        .BackgroundColor => { out.background = blend_colors(a.background, b.background, w); true }
+        .BackgroundPositionX => blend_layers(a, a.backgrounds, b, b.backgrounds, w, .X, mut out.exprs, mut out.backgrounds)
+        .BackgroundPositionY => blend_layers(a, a.backgrounds, b, b.backgrounds, w, .Y, mut out.exprs, mut out.backgrounds)
+        .BackgroundSize => blend_layers(a, a.backgrounds, b, b.backgrounds, w, .Size, mut out.exprs, mut out.backgrounds)
+        .MaskPositionX => blend_layers(a, a.masks, b, b.masks, w, .X, mut out.exprs, mut out.masks)
+        .MaskPositionY => blend_layers(a, a.masks, b, b.masks, w, .Y, mut out.exprs, mut out.masks)
+        .MaskSize => blend_layers(a, a.masks, b, b.masks, w, .Size, mut out.exprs, mut out.masks)
+        .BoxShadow => blend_shadows(a.shadows, b.shadows, w, mut out.shadows)
+        .OutlineWidth => { out.outline.width = above(between(a.outline.width, b.outline.width, w)); true }
+        .OutlineColor => { out.outline.color = blend_colors(a.outline.color, b.outline.color, w); true }
+        .OutlineOffset => { out.outline_offset = between(a.outline_offset, b.outline_offset, w); true }
+        .TextDecorationColor => blend_maybe_color(a.decoration_color, b.decoration_color, w, mut out.decoration_color)
+        .TextDecorationThickness => blend_option(a.decoration_thickness, b.decoration_thickness, w, mut out.decoration_thickness)
+        .TransformOrigin => {
+            out.origin_x = blend_len(a, a.origin_x, b, b.origin_x, w, mut out.exprs)
+            out.origin_y = blend_len(a, a.origin_y, b, b.origin_y, w, mut out.exprs)
+            out.origin_z = between(a.origin_z, b.origin_z, w)
+            true
+        }
+        .Perspective => blend_option(a.perspective, b.perspective, w, mut out.perspective)
+        .PerspectiveOrigin => {
+            out.perspective_x = blend_len(a, a.perspective_x, b, b.perspective_x, w, mut out.exprs)
+            out.perspective_y = blend_len(a, a.perspective_y, b, b.perspective_y, w, mut out.exprs)
+            true
+        }
+        .Filter => blend_filters(a.filters, b.filters, w, mut out.filters)
+        .BackdropFilter => blend_filters(a.backdrop_filters, b.backdrop_filters, w, mut out.backdrop_filters)
+        .ClipPath => blend_clip(a, b, w, mut out)
+        .StopColor | .StopOpacity => { out.stop_color = blend_colors(a.stop_color, b.stop_color, w); true }
+        .Opacity => { out.opacity = unit(between(a.opacity, b.opacity, w)); true }
+        .Transform => { blend_transforms(a, b, w, size, mut out); true }
+        .Translate => {
+            out.translate_z = between(a.translate_z, b.translate_z, w)
+            if a.translate.is_none() && b.translate.is_none() { out.translate = .None; return true }
+            let none = (dom.Len {}, dom.Len {})
+            let (p, q) = (a.translate ?? none, b.translate ?? none)
+            let x = blend_len(a, p.0, b, q.0, w, mut out.exprs)
+            out.translate = .Some((x, blend_len(a, p.1, b, q.1, w, mut out.exprs)))
+            true
+        }
+        .Rotate => {
+            set_turn(mut out, blend_turns(own_turn(a), own_turn(b), w))
+            if a.rotate.is_none() && b.rotate.is_none() { out.rotate = .None }
+            true
+        }
+        .Scale => {
+            out.scale_z = between(a.scale_z, b.scale_z, w)
+            if a.scale.is_none() && b.scale.is_none() { out.scale = .None; return true }
+            let one: (f32, f32) = (1.0, 1.0)
+            let (p, q) = (a.scale ?? one, b.scale ?? one)
+            out.scale = .Some((between(p.0, q.0, w), between(p.1, q.1, w)))
+            true
+        }
+        _ => false
+    }
+    if !ok { flip(prop, a, b, w.t, mut out) }
+    ok
+}
+
+/// One of the two values.
+priv fn flip(prop: Prop, a: dom.Style, b: dom.Style, t: f32, mut out: dom.Style) {
+    // An element that appears or goes away is there in between.
+    let first = if prop is .Display && a.display is .None { t <= 0.0 } else if prop is .Display && b.display is .None { t < 1.0 } else { t < 0.5 }
+    if first { copy(prop, a, mut out) } else { copy(prop, b, mut out) }
+}
+
+priv fn above(x: f32) -> f32 { std.f32.max(x, 0.0) }
+priv fn unit(x: f32) -> f32 { std.f32.clamp(x, 0.0, 1.0) }
+
+/// Lengths that can't be negative. One with percentages may only show its sign in layout.
+priv fn above_len(l: dom.Len) -> dom.Len {
+    if l.expr != 0 || l.px >= 0.0 && l.pct >= 0.0 { return l }
+    if l.px <= 0.0 && l.pct <= 0.0 { dom.Len {} } else { l }
+}
+
+priv fn blend_colors(a: dom.Color, b: dom.Color, w: Way) -> dom.Color {
+    if w.sum { dom.Color { r: a.r + b.r, g: a.g + b.g, b: a.b + b.b, a: unit(a.a + b.a), modern: a.modern || b.modern } } else { mix_colors(a, b, w.t.to_f64()) }
+}
+
+priv fn blend_len(a: dom.Style, x: dom.Len, b: dom.Style, y: dom.Len, w: Way, mut exprs: Vec<dom.Expr>) -> dom.Len {
+    if x.expr == 0 && y.expr == 0 { return dom.Len { px: between(x.px, y.px, w), pct: between(x.pct, y.pct, w) } }
+    if !w.sum && same_len(a, x, b, y) { return dom.Len { expr: carry_expr(a.exprs, x.expr, mut exprs) } }
+    let p = scaled(a, x, if w.sum { 1.0 } else { 1.0 - w.t }, mut exprs)
+    let q = scaled(b, y, if w.sum { 1.0 } else { w.t }, mut exprs)
+    exprs.push(.Add(p, q))
+    dom.Len { expr: exprs.len().to_u32() }
+}
+
+/// `l` times `k` as an expression.
+priv fn scaled(from: dom.Style, l: dom.Len, k: f32, mut exprs: Vec<dom.Expr>) -> u32 {
+    if l.expr == 0 { exprs.push(.Leaf(dom.Len { px: l.px * k, pct: l.pct * k })) } else {
+        let inner = carry_expr(from.exprs, l.expr, mut exprs)
+        exprs.push(.Scale(inner, k))
+    }
+    exprs.len().to_u32()
+}
+
+priv fn blend_size(a: dom.Style, x: dom.Size, b: dom.Style, y: dom.Size, w: Way, from_zero: bool, mut exprs: Vec<dom.Expr>, mut out: dom.Size) -> bool {
+    let .Fixed(l) = x else { return false }
+    let .Fixed(m) = y else { return false }
+    let mixed = blend_len(a, l, b, m, w, mut exprs)
+    out = .Fixed(if from_zero { above_len(mixed) } else { mixed })
+    true
+}
+
+priv fn blend_corner(a: dom.Style, x: dom.Corner, b: dom.Style, y: dom.Corner, w: Way, mut exprs: Vec<dom.Expr>) -> dom.Corner {
+    let h = above_len(blend_len(a, x.x, b, y.x, w, mut exprs))
+    dom.Corner { x: h, y: above_len(blend_len(a, x.y, b, y.y, w, mut exprs)) }
+}
+
+/// Ratios blend by their logarithm, so that 1/2 and 2/1 meet at 1.
+priv fn blend_ratio(a: dom.Style, b: dom.Style, w: Way, mut out: dom.Style) -> bool {
+    let (.Some(x), .Some(y)) = (a.ratio, b.ratio) else { return false }
+    if w.sum || a.ratio_auto || b.ratio_auto || x <= 0.0 || y <= 0.0 { return false }
+    out.ratio = .Some(std.f32.exp(between(std.f32.ln(x), std.f32.ln(y), w)))
+    out.ratio_auto = false
+    true
+}
+
+priv fn blend_option(a: Option<f32>, b: Option<f32>, w: Way, mut out: Option<f32>) -> bool {
+    let (.Some(x), .Some(y)) = (a, b) else { return false }
+    out = .Some(between(x, y, w))
+    true
+}
+
+priv fn blend_maybe_color(a: Option<dom.Color>, b: Option<dom.Color>, w: Way, mut out: Option<dom.Color>) -> bool {
+    let (.Some(x), .Some(y)) = (a, b) else { return false }
+    out = .Some(blend_colors(x, y, w))
+    true
+}
+
+priv fn blend_bar_colors(a: Option<(dom.Color, dom.Color)>, b: Option<(dom.Color, dom.Color)>, w: Way, mut out: Option<(dom.Color, dom.Color)>) -> bool {
+    let (.Some(x), .Some(y)) = (a, b) else { return false }
+    out = .Some((blend_colors(x.0, y.0, w), blend_colors(x.1, y.1, w)))
+    true
+}
+
+priv fn blend_paint(a: dom.SvgPaint, b: dom.SvgPaint, w: Way, mut out: dom.SvgPaint) -> bool {
+    let .Color(x) = a else { return false }
+    let .Color(y) = b else { return false }
+    out = .Color(blend_colors(x, y, w))
+    true
+}
+
+/// Colours that can be missing. Then they are the element's `color`.
+fn may_lack_color(prop: Prop) -> bool { prop is .TextDecorationColor | .CaretColor | .TextFillColor | .TextStrokeColor }
+
+/// Whether a property that is a single colour has the element's `color`, or no value, which means the same.
+fn shows_color(prop: Prop, s: dom.Style, color: dom.Color) -> bool {
+    match prop {
+        .BorderTopColor => s.border_top.color == color
+        .BorderRightColor => s.border_right.color == color
+        .BorderBottomColor => s.border_bottom.color == color
+        .BorderLeftColor => s.border_left.color == color
+        .OutlineColor => s.outline.color == color
+        .BackgroundColor => s.background == color
+        .TextDecorationColor => (s.decoration_color ?? color) == color
+        .CaretColor => (s.text.caret_color ?? color) == color
+        .TextFillColor => (s.text.letter_fill ?? color) == color
+        .TextStrokeColor => (s.text.letter_stroke_color ?? color) == color
+        .StopColor => s.stop_color == color
+        .Fill => s.text.fill == dom.SvgPaint.Color(color)
+        .Stroke => s.text.stroke == dom.SvgPaint.Color(color)
+        _ => false
+    }
+}
+
+/// Gives a property that is a single colour another one. With `missing` only if it has none.
+fn tint(prop: Prop, mut s: dom.Style, color: dom.Color, missing: bool) {
+    if missing {
+        match prop {
+            .TextDecorationColor => { if s.decoration_color.is_none() { s.decoration_color = .Some(color) } }
+            .CaretColor => { if s.text.caret_color.is_none() { s.text.caret_color = .Some(color) } }
+            .TextFillColor => { if s.text.letter_fill.is_none() { s.text.letter_fill = .Some(color) } }
+            .TextStrokeColor => { if s.text.letter_stroke_color.is_none() { s.text.letter_stroke_color = .Some(color) } }
+            _ => {}
+        }
+        return
+    }
+    match prop {
+        .BorderTopColor => { s.border_top.color = color }
+        .BorderRightColor => { s.border_right.color = color }
+        .BorderBottomColor => { s.border_bottom.color = color }
+        .BorderLeftColor => { s.border_left.color = color }
+        .OutlineColor => { s.outline.color = color }
+        .BackgroundColor => { s.background = color }
+        .TextDecorationColor => { s.decoration_color = .Some(color) }
+        .CaretColor => { s.text.caret_color = .Some(color) }
+        .TextFillColor => { s.text.letter_fill = .Some(color) }
+        .TextStrokeColor => { s.text.letter_stroke_color = .Some(color) }
+        .StopColor => { s.stop_color = color }
+        .Fill => { s.text.fill = .Color(color) }
+        .Stroke => { s.text.stroke = .Color(color) }
+        _ => {}
+    }
+}
+
+/// The shorter list is filled up with shadows that can't be seen.
+priv fn blend_shadows(a: Vec<dom.Shadow>, b: Vec<dom.Shadow>, w: Way, mut out: Vec<dom.Shadow>) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i].inset != b[i].inset { return false } }
+    out.clear()
+    for i in 0..std.num.max(a.len(), b.len()) {
+        let x = if i < a.len() { a[i] } else { dom.Shadow { inset: b[i].inset } }
+        let y = if i < b.len() { b[i] } else { dom.Shadow { inset: a[i].inset } }
+        out.push(blend_shadow(x, y, w))
+    }
+    true
+}
+
+priv fn blend_shadow(a: dom.Shadow, b: dom.Shadow, w: Way) -> dom.Shadow {
+    dom.Shadow {
+        x: between(a.x, b.x, w), y: between(a.y, b.y, w), blur: above(between(a.blur, b.blur, w)), spread: between(a.spread, b.spread, w)
+        color: blend_colors(a.color, b.color, w), inset: a.inset
+    }
+}
+
+/// Dash lists of different lengths repeat until they fit. If that takes more dashes than this, they don't blend.
+const MOST_DASHES: u64 = 256
+
+priv fn blend_dashes(a: dom.Style, b: dom.Style, w: Way, mut out: dom.Style) -> bool {
+    let (n, m) = (a.text.dashes.len(), b.text.dashes.len())
+    if n == 0 || m == 0 { return false }
+    let all = n
+    while all % m != 0 && all <= MOST_DASHES { all += n }
+    if all > MOST_DASHES { return false }
+    out.text.dashes.clear()
+    for i in 0..all { out.text.dashes.push(above_len(blend_len(a, a.text.dashes[i % n], b, b.text.dashes[i % m], w, mut out.exprs))) }
+    true
+}
+
+/// Track lists blend when they have the same shape: `0fr` and `1fr`, but not `0fr` and `auto`.
+priv fn blend_tracks(a: dom.Style, x: Vec<dom.TrackItem>, b: dom.Style, y: Vec<dom.TrackItem>, w: Way, mut exprs: Vec<dom.Expr>, mut out: Vec<dom.TrackItem>) -> bool {
+    if x.len() == 0 || x.len() != y.len() { return false }
+    for i in 0..x.len() {
+        if x[i] is .One(p) {
+            if y[i] is .One(q) { if like_breadth(p.min, q.min) && like_breadth(p.max, q.max) { continue } }
+            return false
+        }
+        if x[i] != y[i] { return false }
+    }
+    out.truncate(x.len())
+    for i in 0..x.len() {
+        let mixed: Option<dom.Track> = .None
+        if x[i] is .One(p) {
+            if y[i] is .One(q) {
+                let min = blend_breadth(a, p.min, b, q.min, w, mut exprs)
+                mixed = .Some(dom.Track { min, max: blend_breadth(a, p.max, b, q.max, w, mut exprs) })
+            }
+        }
+        if mixed is .Some(track) { if i < out.len() { out[i] = .One(track) } else { out.push(.One(track)) } }
+        else if i == out.len() { out.push(x[i].clone()) }
+        else if out[i] != x[i] { out[i] = x[i].clone() }
+    }
+    true
+}
+
+priv fn like_breadth(a: dom.Breadth, b: dom.Breadth) -> bool {
+    match (a, b) { (.Fixed(_), .Fixed(_)) => true, (.Fr(_), .Fr(_)) => true, (.FitContent(_), .FitContent(_)) => true, _ => a == b }
+}
+
+priv fn blend_breadth(a: dom.Style, x: dom.Breadth, b: dom.Style, y: dom.Breadth, w: Way, mut exprs: Vec<dom.Expr>) -> dom.Breadth {
+    match (x, y) {
+        (.Fixed(l), .Fixed(m)) => .Fixed(above_len(blend_len(a, l, b, m, w, mut exprs)))
+        (.FitContent(l), .FitContent(m)) => .FitContent(above_len(blend_len(a, l, b, m, w, mut exprs)))
+        (.Fr(p), .Fr(q)) => .Fr(above(between(p, q, w)))
+        _ => x
+    }
+}
+
+/// Positions and sizes of layers. The lists repeat.
+priv fn blend_layers(a: dom.Style, x: Vec<dom.Backdrop>, b: dom.Style, y: Vec<dom.Backdrop>, w: Way, part: LayerPart, mut exprs: Vec<dom.Expr>, mut out: Vec<dom.Backdrop>) -> bool {
+    if x.len() == 0 || y.len() == 0 { return false }
+    for i in 0..out.len() {
+        let (j, k) = (i % x.len(), i % y.len())
+        match part {
+            .X => { out[i].x = blend_len(a, x[j].x, b, y[k].x, w, mut exprs) }
+            .Y => { out[i].y = blend_len(a, x[j].y, b, y[k].y, w, mut exprs) }
+            _ => {
+                if x[j].size == y[k].size && a.exprs.len() + b.exprs.len() == 0 && !w.sum { out[i].size = x[j].size; continue }
+                let .Of(m, n) = x[j].size else { return false }
+                let .Of(m2, n2) = y[k].size else { return false }
+                let (h, v) = (m, n)
+                if m == m2 && !(m is .Fixed(_)) {} else if !blend_size(a, m, b, m2, w, true, mut exprs, mut h) { return false }
+                if n == n2 && !(n is .Fixed(_)) {} else if !blend_size(a, n, b, n2, w, true, mut exprs, mut v) { return false }
+                out[i].size = .Of(h, v)
+            }
+        }
+    }
+    true
+}
+
+/// What a filter is when it does nothing.
+priv fn idle_filter(like: dom.Filter) -> dom.Filter {
+    match like {
+        .Blur(_) => .Blur(0.0), .Brightness(_) => .Brightness(1.0), .Contrast(_) => .Contrast(1.0), .Grayscale(_) => .Grayscale(0.0), .HueRotate(_) => .HueRotate(0.0)
+        .Invert(_) => .Invert(0.0), .Opacity(_) => .Opacity(1.0), .Saturate(_) => .Saturate(1.0), .Sepia(_) => .Sepia(0.0), .DropShadow(_) => .DropShadow(dom.Shadow {})
+    }
+}
+
+/// `one` is what gets taken away from a sum of two values that do nothing at 1.
+priv fn blend_filter(a: dom.Filter, b: dom.Filter, w: Way) -> Option<dom.Filter> {
+    let one: f32 = if w.sum { 1.0 } else { 0.0 }
+    match (a, b) {
+        (.Blur(x), .Blur(y)) => .Some(.Blur(above(between(x, y, w)))), (.Brightness(x), .Brightness(y)) => .Some(.Brightness(above(between(x, y, w) - one)))
+        (.Contrast(x), .Contrast(y)) => .Some(.Contrast(above(between(x, y, w) - one))), (.Grayscale(x), .Grayscale(y)) => .Some(.Grayscale(unit(between(x, y, w))))
+        (.HueRotate(x), .HueRotate(y)) => .Some(.HueRotate(between(x, y, w))), (.Invert(x), .Invert(y)) => .Some(.Invert(unit(between(x, y, w))))
+        (.Opacity(x), .Opacity(y)) => .Some(.Opacity(unit(between(x, y, w) - one))), (.Saturate(x), .Saturate(y)) => .Some(.Saturate(above(between(x, y, w) - one)))
+        (.Sepia(x), .Sepia(y)) => .Some(.Sepia(unit(between(x, y, w)))), (.DropShadow(x), .DropShadow(y)) => .Some(.DropShadow(blend_shadow(x, y, w)))
+        _ => .None
+    }
+}
+
+priv fn blend_filters(a: Vec<dom.Filter>, b: Vec<dom.Filter>, w: Way, mut out: Vec<dom.Filter>) -> bool {
+    out.clear()
+    for i in 0..std.num.max(a.len(), b.len()) {
+        let x = if i < a.len() { a[i] } else { idle_filter(b[i]) }
+        let y = if i < b.len() { b[i] } else { idle_filter(a[i]) }
+        let .Some(f) = blend_filter(x, y, w) else { return false }
+        out.push(f)
+    }
+    true
+}
+
+priv fn blend_radius(a: dom.Style, x: Option<dom.Len>, b: dom.Style, y: Option<dom.Len>, w: Way, mut exprs: Vec<dom.Expr>) -> Option<dom.Len> {
+    let (.Some(l), .Some(m)) = (x, y) else { return .None }
+    .Some(above_len(blend_len(a, l, b, m, w, mut exprs)))
+}
+
+/// Shapes blend with shapes of the same kind.
+priv fn blend_clip(a: dom.Style, b: dom.Style, w: Way, mut out: dom.Style) -> bool {
+    let shape: dom.ClipPath = match (a.clip_path, b.clip_path) {
+        (.Inset { top, right, bottom, left, round }, .Inset { top: top2, right: right2, bottom: bottom2, left: left2, round: round2 }) => {
+            let t = blend_len(a, top, b, top2, w, mut out.exprs)
+            let r = blend_len(a, right, b, right2, w, mut out.exprs)
+            let u = blend_len(a, bottom, b, bottom2, w, mut out.exprs)
+            let l = blend_len(a, left, b, left2, w, mut out.exprs)
+            let c = dom.Corners {}
+            c.top_left = blend_corner(a, round.top_left, b, round2.top_left, w, mut out.exprs)
+            c.top_right = blend_corner(a, round.top_right, b, round2.top_right, w, mut out.exprs)
+            c.bottom_right = blend_corner(a, round.bottom_right, b, round2.bottom_right, w, mut out.exprs)
+            c.bottom_left = blend_corner(a, round.bottom_left, b, round2.bottom_left, w, mut out.exprs)
+            .Inset { top: t, right: r, bottom: u, left: l, round: c }
+        }
+        (.Circle { r, x, y }, .Circle { r: r2, x: x2, y: y2 }) => {
+            if r.is_none() != r2.is_none() { return false }
+            let radius = blend_radius(a, r, b, r2, w, mut out.exprs)
+            let h = blend_len(a, x, b, x2, w, mut out.exprs)
+            .Circle { r: radius, x: h, y: blend_len(a, y, b, y2, w, mut out.exprs) }
+        }
+        (.Ellipse { rx, ry, x, y }, .Ellipse { rx: rx2, ry: ry2, x: x2, y: y2 }) => {
+            if rx.is_none() != rx2.is_none() || ry.is_none() != ry2.is_none() { return false }
+            let p = blend_radius(a, rx, b, rx2, w, mut out.exprs)
+            let q = blend_radius(a, ry, b, ry2, w, mut out.exprs)
+            let h = blend_len(a, x, b, x2, w, mut out.exprs)
+            .Ellipse { rx: p, ry: q, x: h, y: blend_len(a, y, b, y2, w, mut out.exprs) }
+        }
+        (.Polygon { rule, points }, .Polygon { rule: rule2, points: points2 }) => {
+            if rule != rule2 || points.len() != points2.len() { return false }
+            let list: Vec<dom.Corner> = match move std.mem.replace(mut out.clip_path, .None) { .Polygon { points: old, .. } => move old, _ => [] }
+            list.clear()
+            for i in 0..points.len() {
+                let x = blend_len(a, points[i].x, b, points2[i].x, w, mut out.exprs)
+                list.push(dom.Corner { x, y: blend_len(a, points[i].y, b, points2[i].y, w, mut out.exprs) })
+            }
+            .Polygon { rule, points: move list }
+        }
+        _ => return false
+    }
+    out.clip_path = move shape
+    true
+}
+
+// Transforms
+
+const IDLE_3D: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+
+/// The function that does nothing, of the same kind.
+priv fn idle_transform(like: dom.Transform) -> dom.Transform {
+    match like {
+        .Translate(_, _, _) => .Translate(dom.Len {}, dom.Len {}, 0.0), .Scale(_, _, _) => .Scale(1.0, 1.0, 1.0), .Rotate(_) => .Rotate(0.0), .RotateX(_) => .RotateX(0.0)
+        .RotateY(_) => .RotateY(0.0), .Rotate3d(x, y, z, _) => .Rotate3d(x, y, z, 0.0), .Skew(_, _) => .Skew(0.0, 0.0), .Perspective(_) => .Perspective(0.0)
+        .Matrix(_) => .Matrix(dom.Affine {}), .Matrix3d(_) => .Matrix3d(IDLE_3D)
+    }
+}
+
+/// Functions of the same kind blend one by one. From the first pair that isn't, the rest blends as matrices.
+priv fn blend_transforms(a: dom.Style, b: dom.Style, w: Way, size: (f32, f32), mut out: dom.Style) {
+    out.transforms.clear()
+    for i in 0..std.num.max(a.transforms.len(), b.transforms.len()) {
+        let x = if i < a.transforms.len() { a.transforms[i] } else { idle_transform(b.transforms[i]) }
+        let y = if i < b.transforms.len() { b.transforms[i] } else { idle_transform(a.transforms[i]) }
+        if blend_transform(a, x, b, y, w, mut out.exprs) is .Some(f) { out.transforms.push(f); continue }
+        if blend_matrices(matrix_from(a, i, size), matrix_from(b, i, size), w) is .Some(m) { out.transforms.push(matrix_function(m)); return }
+        // With a matrix that can't be undone nothing blends, not even what comes before it.
+        out.transforms.clear()
+        string_together(if w.t < 0.5 { a } else { b }, mut out)
+        return
+    }
+}
+
+/// Adds the transforms of `from` to those of `out`.
+priv fn string_together(from: dom.Style, mut out: dom.Style) { for f in from.transforms { out.transforms.push(carry_transform(from, f, mut out.exprs)) } }
+
+priv fn blend_transform(a: dom.Style, x: dom.Transform, b: dom.Style, y: dom.Transform, w: Way, mut exprs: Vec<dom.Expr>) -> Option<dom.Transform> {
+    // Sums start from 1 where that is what does nothing.
+    let one: f32 = if w.sum { 1.0 } else { 0.0 }
+    match (x, y) {
+        (.Translate(p, q, r), .Translate(p2, q2, r2)) => {
+            let h = blend_len(a, p, b, p2, w, mut exprs)
+            .Some(.Translate(h, blend_len(a, q, b, q2, w, mut exprs), between(r, r2, w)))
+        }
+        (.Scale(p, q, r), .Scale(p2, q2, r2)) => .Some(.Scale(between(p, p2, w) - one, between(q, q2, w) - one, between(r, r2, w) - one))
+        (.Rotate(p), .Rotate(q)) => .Some(.Rotate(between(p, q, w)))
+        (.RotateX(p), .RotateX(q)) => .Some(.RotateX(between(p, q, w)))
+        (.RotateY(p), .RotateY(q)) => .Some(.RotateY(between(p, q, w)))
+        (.Skew(p, q), .Skew(p2, q2)) => .Some(.Skew(between(p, p2, w), between(q, q2, w)))
+        (.Matrix(_), .Matrix(_)) | (.Matrix3d(_), .Matrix3d(_)) => {
+            .Some(if blend_matrices(matrix_of(a, x, (0.0, 0.0)), matrix_of(b, y, (0.0, 0.0)), w) is .Some(m) { matrix_function(m) } else if w.t < 0.5 { x } else { y })
+        }
+        // How fast things shrink with depth. 0 stands for no perspective at all.
+        (.Perspective(p), .Perspective(q)) => {
+            let near = between(if p == 0.0 { 0.0 } else { 1.0 / p }, if q == 0.0 { 0.0 } else { 1.0 / q }, w)
+            .Some(.Perspective(if near <= 0.0 { 0.0 } else { 1.0 / near }))
+        }
+        _ => {
+            let (.Some(p), .Some(q)) = (turn_of(x), turn_of(y)) else { return .None }
+            let t = blend_turns(p, q, w)
+            .Some(.Rotate3d(t.x, t.y, t.z, t.angle))
+        }
+    }
+}
+
+/// A turn around an axis of length 1.
+@derive(Copy) struct Turn { x: f32 = 0.0, y: f32 = 0.0, z: f32 = 1.0, angle: f32 = 0.0 }
+
+fn turn_about(x: f32, y: f32, z: f32, angle: f32) -> Turn {
+    let long = (x * x + y * y + z * z).sqrt()
+    // Around the z axis it's always the same way round.
+    if x == 0.0 && y == 0.0 { return Turn { angle: if z > 0.0 { angle } else if z < 0.0 { -angle } else { 0.0 } } }
+    Turn { x: x / long, y: y / long, z: z / long, angle }
+}
+
+fn turn_of(t: dom.Transform) -> Option<Turn> {
+    match t {
+        .Rotate(angle) => .Some(Turn { angle })
+        .RotateX(angle) => .Some(Turn { x: 1.0, z: 0.0, angle })
+        .RotateY(angle) => .Some(Turn { y: 1.0, z: 0.0, angle })
+        .Rotate3d(x, y, z, angle) => .Some(turn_about(x, y, z, angle))
+        _ => .None
+    }
+}
+
+/// Around the same axis the angles blend. Otherwise it's the shortest way from one orientation to the other.
+priv fn blend_turns(a: Turn, b: Turn, w: Way) -> Turn {
+    let (p, q) = (a, b)
+    if p.angle == 0.0 { p = Turn { angle: 0.0, ..q } } else if q.angle == 0.0 { q = Turn { angle: 0.0, ..p } }
+    if (p.x - q.x).abs() + (p.y - q.y).abs() + (p.z - q.z).abs() < 0.0001 { return Turn { angle: between(p.angle, q.angle, w), ..p } }
+    let r = blend_quaternions(quaternion_about(p), quaternion_about(q), w)
+    let (x, y, z) = (r[0], r[1], r[2])
+    let long = (x * x + y * y + z * z).sqrt()
+    if long < 0.00001 { return Turn {} }
+    Turn { x: to_f32(x / long), y: to_f32(y / long), z: to_f32(z / long), angle: to_f32(std.f64.atan2(long, r[3]) * 360.0 / std.f64.PI) }
+}
+
+priv fn quaternion_about(t: Turn) -> [f64; 4] {
+    let half = t.angle.to_f64() * std.f64.PI / 360.0
+    [t.x.to_f64() * half.sin(), t.y.to_f64() * half.sin(), t.z.to_f64() * half.sin(), half.cos()]
+}
+
+/// `rotate` of a style.
+priv fn own_turn(s: dom.Style) -> Turn { if s.rotate is .Some(angle) { Turn { x: s.axis_x, y: s.axis_y, z: s.axis_z, angle } } else { Turn {} } }
+
+/// Sets `rotate` of a style.
+fn set_turn(mut s: dom.Style, t: Turn) {
+    s.rotate = .Some(t.angle)
+    s.axis_x = t.x
+    s.axis_y = t.y
+    s.axis_z = t.z
+}
+
+// Adding
+
+/// What `prop` comes to when an animation puts `over` on top of `under` (animation-composition). With `gather` (accumulate)
+/// transforms and filters add up one by one instead of being strung together. Values that don't add up count alone.
+pub fn pile(prop: Prop, under: dom.Style, over: dom.Style, gather: bool, mut out: dom.Style) {
+    match prop {
+        .Transform => {
+            if gather { blend_transforms(under, over, Way { sum: true }, (0.0, 0.0), mut out); return }
+            out.transforms.clear()
+            string_together(under, mut out)
+            string_together(over, mut out)
+        }
+        .Filter => pile_filters(under.filters, over.filters, gather, mut out.filters)
+        .BackdropFilter => pile_filters(under.backdrop_filters, over.backdrop_filters, gather, mut out.backdrop_filters)
+        .BoxShadow => { out.shadows.clear(); out.shadows.append_copy(under.shadows); out.shadows.append_copy(over.shadows) }
+        .TextShadow => { out.text.text_shadow.clear(); out.text.text_shadow.append_copy(under.text.text_shadow); out.text.text_shadow.append_copy(over.text.text_shadow) }
+        .Scale => {
+            let one: (f32, f32) = (1.0, 1.0)
+            let (p, q) = (under.scale ?? one, over.scale ?? one)
+            out.scale = .Some((p.0 * q.0, p.1 * q.1))
+            out.scale_z = under.scale_z * over.scale_z
+        }
+        _ => { let _ = blend(prop, under, over, Way { sum: true }, (0.0, 0.0), mut out) }
+    }
+}
+
+priv fn pile_filters(under: Vec<dom.Filter>, over: Vec<dom.Filter>, gather: bool, mut out: Vec<dom.Filter>) {
+    if gather && blend_filters(under, over, Way { sum: true }, mut out) { return }
+    out.clear()
+    out.append_copy(under)
+    out.append_copy(over)
+}
